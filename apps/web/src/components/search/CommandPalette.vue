@@ -141,142 +141,196 @@ watch(
     data-kind="command-palette"
     @click.self="emit('close')"
   >
-    <div
-      class="flex flex-col w-full"
-      :style="{
-        maxWidth: '540px',
-        maxHeight: '60vh',
-        background: 'var(--c-panel)',
-        border: '1px solid var(--c-border-strong)',
-        overflow: 'hidden',
-      }"
-    >
-      <div
-        class="flex items-center"
-        :style="{ gap: '9px', padding: '13px 15px', borderBottom: '1px solid var(--c-border)' }"
-      >
-        <Icon name="search" :size="18" :style="{ color: 'var(--c-muted)', flex: '0 0 auto' }" />
-        <input
-          ref="inputEl"
-          type="text"
-          placeholder="Search documents, tasks, or jump to…"
-          :value="queryText"
-          :style="{
-            flex: 1,
-            minWidth: 0,
-            background: 'transparent',
-            border: 'none',
-            outline: 'none',
-            color: 'var(--c-foreground)',
-            fontFamily: 'var(--font-mono)',
-            fontSize: 'var(--fs-xl)',
-          }"
-          @input="onInput"
-          @keydown="onKeydown"
-        >
-      </div>
-
-      <div class="flex-1 overflow-y-auto" :style="{ minHeight: 0, padding: '6px 0' }">
-        <template v-for="(entry, i) in entries" :key="entry.kind === 'action' ? `a-${entry.action.id}` : `h-${entry.hit.id}`">
-          <SectionLabel v-if="i === firstActionIndex">Actions</SectionLabel>
-          <SectionLabel v-if="i === firstHitIndex">Results</SectionLabel>
-
-          <button
-            type="button"
-            class="atl-pal-row flex w-full items-center gap-3 text-left"
-            :data-active="i === activeIndex ? 'true' : 'false'"
-            :style="{
-              padding: '9px 13px',
-              cursor: 'pointer',
-              background: i === activeIndex ? 'var(--c-selection)' : 'transparent',
-              boxShadow: i === activeIndex ? 'inset 2px 0 0 var(--c-primary)' : 'none',
-            }"
-            @mouseenter="activeIndex = i"
-            @click="selectEntry(entry)"
+    <div class="atl-pal-float w-full">
+      <div class="atl-pal atl-cut-overlay flex flex-col w-full">
+        <div class="atl-pal-input">
+          <Icon name="search" :size="18" :style="{ color: 'var(--c-primary)', flex: '0 0 auto' }" />
+          <input
+            ref="inputEl"
+            type="text"
+            placeholder="Search documents, tasks, or jump to…"
+            :value="queryText"
+            @input="onInput"
+            @keydown="onKeydown"
           >
-            <template v-if="entry.kind === 'action'">
-              <Icon
-                :name="ACTION_ICONS[entry.action.kind]"
-                :size="15"
-                :style="{ color: i === activeIndex ? 'var(--c-primary)' : 'var(--c-muted)', flex: '0 0 auto' }"
-              />
-              <span :style="{ fontSize: 'var(--fs-base)', color: 'var(--c-foreground)', flex: 1 }">
-                {{ entry.action.label }}
-              </span>
-            </template>
-
-            <template v-else>
-              <Icon
-                :name="entry.hit.kind === 'task' ? 'square-check-big' : 'file-text'"
-                :size="15"
-                :style="{ color: i === activeIndex ? 'var(--c-primary)' : 'var(--c-muted)', flex: '0 0 auto' }"
-              />
-              <span class="flex-1 min-w-0">
-                <span class="block truncate" :title="entry.hit.title" :style="{ fontSize: 'var(--fs-base)', color: 'var(--c-foreground)' }">{{ entry.hit.title }}</span>
-                <!-- eslint-disable-next-line vue/no-v-html -- sanitizeSnippet allows only <mark> (REQ-W25) -->
-                <span
-                  v-if="entry.hit.snippet"
-                  class="atl-pal-snip block truncate"
-                  :style="{ fontSize: 'var(--fs-xs)', color: 'var(--c-muted)', marginTop: '1px' }"
-                  v-html="snippetHtml(entry.hit)"
-                />
-              </span>
-              <span
-                :style="{ fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-xs)', color: 'var(--c-muted)', flex: '0 0 auto' }"
-              >{{ hitTag(entry.hit) }}</span>
-            </template>
-          </button>
-        </template>
-
-        <div
-          v-if="showEmpty"
-          :style="{ padding: '24px 13px', textAlign: 'center', fontSize: 'var(--fs-sm)', color: 'var(--c-muted)' }"
-        >
-          No results for "{{ queryText }}"
+          <span v-if="hasQuery && entries.length > 0" class="atl-pal-count">{{ activeIndex + 1 }} / {{ entries.length }}</span>
+          <Kbd>Esc</Kbd>
         </div>
-      </div>
 
-      <div
-        class="flex items-center"
-        :style="{ gap: '12px', padding: '8px 14px', borderTop: '1px solid var(--c-border)', fontSize: 'var(--fs-sm)', color: 'var(--c-muted)' }"
-      >
-        <span class="flex items-center" :style="{ gap: '5px' }">
-          <Kbd>↑↓</Kbd>
-          navigate
-        </span>
-        <span class="flex items-center" :style="{ gap: '5px' }">
-          <Icon name="enter" :size="13" />
-          open
-        </span>
-        <span class="flex items-center" :style="{ gap: '5px' }">
-          <Kbd>esc</Kbd>
-          close
-        </span>
-        <span :style="{ flex: 1 }" />
-        <span
-          class="flex items-center"
-          :style="{
-            gap: '5px',
-            fontFamily: 'var(--font-mono)',
-            fontSize: 'var(--fs-xs)',
-            color: 'var(--c-agent)',
-            border: '1px solid var(--c-agent-border)',
-            background: 'var(--c-agent-bg)',
-            padding: '2px 8px',
-          }"
-        >
-          <span class="atl-pulse" :style="{ width: '6px', height: '6px', borderRadius: 'var(--r-full)', background: 'var(--c-agent)', flex: '0 0 auto' }" />
-          AI-first
-        </span>
+        <div class="flex-1 overflow-y-auto" :style="{ minHeight: 0, padding: '6px 0' }">
+          <template v-for="(entry, i) in entries" :key="entry.kind === 'action' ? `a-${entry.action.id}` : `h-${entry.hit.id}`">
+            <SectionLabel v-if="i === firstActionIndex" style="padding: 12px 18px 6px;">Actions</SectionLabel>
+            <SectionLabel v-if="i === firstHitIndex" style="padding: 12px 18px 6px;">Results</SectionLabel>
+
+            <button
+              type="button"
+              class="atl-pal-row flex w-full items-center text-left"
+              :class="{ on: i === activeIndex }"
+              :data-active="i === activeIndex ? 'true' : 'false'"
+              @mouseenter="activeIndex = i"
+              @click="selectEntry(entry)"
+            >
+              <template v-if="entry.kind === 'action'">
+                <Icon
+                  :name="ACTION_ICONS[entry.action.kind]"
+                  :size="15"
+                  :style="{ color: i === activeIndex ? 'var(--c-primary)' : 'var(--c-muted)', flex: '0 0 auto' }"
+                />
+                <span :style="{ fontSize: 'var(--fs-sm)', flex: 1 }">
+                  {{ entry.action.label }}
+                </span>
+              </template>
+
+              <template v-else>
+                <Icon
+                  :name="entry.hit.kind === 'task' ? 'square-check-big' : 'file-text'"
+                  :size="15"
+                  :style="{ color: i === activeIndex ? 'var(--c-primary)' : 'var(--c-muted)', flex: '0 0 auto' }"
+                />
+                <span class="flex-1 min-w-0">
+                  <span class="block truncate" :title="entry.hit.title" :style="{ fontSize: 'var(--fs-sm)' }">{{ entry.hit.title }}</span>
+                  <!-- eslint-disable-next-line vue/no-v-html -- sanitizeSnippet allows only <mark> (REQ-W25) -->
+                  <span
+                    v-if="entry.hit.snippet"
+                    class="atl-pal-snip block truncate"
+                    :style="{ fontSize: 'var(--fs-xs)', color: 'var(--c-muted)', marginTop: '1px' }"
+                    v-html="snippetHtml(entry.hit)"
+                  />
+                </span>
+                <span
+                  :style="{ fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-label)', fontWeight: 'var(--fw-medium)', color: 'var(--c-muted)', flex: '0 0 auto' }"
+                >{{ hitTag(entry.hit) }}</span>
+              </template>
+            </button>
+          </template>
+
+          <div
+            v-if="showEmpty"
+            :style="{ padding: '24px 18px', textAlign: 'center', fontSize: 'var(--fs-sm)', color: 'var(--c-muted)' }"
+          >
+            No results for "{{ queryText }}"
+          </div>
+        </div>
+
+        <div class="atl-pal-foot">
+          <span><Kbd>↑↓</Kbd>navigate</span>
+          <span><Kbd>↵</Kbd>open</span>
+          <span><Kbd>esc</Kbd>close</span>
+          <span :style="{ flex: 1 }" />
+          <span
+            class="atl-cut-keycap"
+            :style="{
+              gap: '6px',
+              height: '22px',
+              padding: '0 8px',
+              color: 'var(--c-agent)',
+              boxShadow: 'inset 0 0 0 1px var(--c-agent-border)',
+              background: 'var(--c-agent-bg)',
+            }"
+          >
+            <span class="atl-pulse" :style="{ width: '6px', height: '6px', clipPath: 'polygon(50% 0, 100% 50%, 50% 100%, 0 50%)', background: 'var(--c-agent)', flex: '0 0 auto' }" />
+            AI-first
+          </span>
+        </div>
       </div>
     </div>
   </div>
 </template>
 
 <style scoped>
+/* The soft shadow sits on a wrapper: on the chamfered panel it would be clipped. */
+.atl-pal-float {
+  max-width: 640px;
+  filter: drop-shadow(0 18px 40px rgba(0, 0, 0, 0.5));
+}
+
+.atl-pal {
+  max-height: 60vh;
+  background: var(--c-panel);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+}
+
+.atl-pal-input {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 56px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--c-border);
+}
+
+.atl-pal-input input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--c-strong);
+  font-family: var(--font-ui);
+  font-size: var(--fs-lg);
+}
+
+.atl-pal-input input:focus-visible {
+  box-shadow: none;
+}
+
+.atl-pal-input input::placeholder {
+  color: var(--c-muted);
+}
+
+.atl-pal-count {
+  font-family: var(--font-mono);
+  font-size: var(--fs-label);
+  font-weight: var(--fw-medium);
+  color: var(--c-muted);
+}
+
+.atl-pal-row {
+  position: relative;
+  gap: 12px;
+  min-height: 38px;
+  padding: 0 18px;
+  border: none;
+  background: transparent;
+  color: var(--c-foreground);
+  cursor: pointer;
+}
+
+.atl-pal-row.on {
+  background: var(--c-wash-item);
+  color: var(--c-strong);
+}
+
+.atl-pal-row.on::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: var(--bw-emphasis);
+  background: var(--c-primary);
+}
+
+.atl-pal-foot {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  height: 40px;
+  padding: 0 18px;
+  border-top: 1px solid var(--c-border);
+  font-size: var(--fs-xs);
+  color: var(--c-muted);
+}
+
+.atl-pal-foot > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
 .atl-pal-snip :deep(mark) {
   background: color-mix(in srgb, var(--c-warning) 25%, transparent);
-  color: var(--c-foreground);
+  color: var(--c-strong);
   padding: 0 2px;
 }
 </style>

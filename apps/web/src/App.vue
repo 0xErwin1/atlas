@@ -118,3 +118,10 @@ onBeforeUnmount(() => {
   />
   <ShortcutsHelpDialog :open="ui.shortcutsHelpOpen" @close="ui.closeShortcutsHelp()" />
 </template>
+
+<style>
+/* The desk: islands float on it, and so does anything the shell does not cover. */
+body {
+  background-color: var(--c-desk);
+}
+</style>

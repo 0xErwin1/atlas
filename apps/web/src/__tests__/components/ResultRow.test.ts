@@ -65,6 +65,6 @@ describe('ResultRow (REQ-W25)', () => {
     const wrapper = mount(ResultRow, { props: { hit: docHit(), active: true } });
     const btn = wrapper.get('[data-kind="search-result"]');
     expect(btn.attributes('data-active')).toBe('true');
-    expect(btn.attributes('style')).toContain('var(--c-selection)');
+    expect(btn.classes()).toContain('on');
   });
 });

@@ -151,11 +151,11 @@ function onSortableMove(event: DragAutoScrollMoveEvent, originalEvent: Event): v
     <div
       v-if="!editing"
       class="atl-col-head flex items-center"
-      style="gap: 8px; padding: 7px 2px 9px;"
+      style="gap: 8px; height: 30px; padding: 0 4px 0 8px; margin-bottom: 8px; background: var(--c-panel);"
     >
       <span
         class="atl-col-name"
-        style="font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: var(--fw-semibold); letter-spacing: var(--ls-label); text-transform: uppercase; color: var(--c-foreground); cursor: text;"
+        style="font-family: var(--font-mono); font-size: var(--fs-label); font-weight: var(--fw-bold); letter-spacing: 0.08em; text-transform: uppercase; color: var(--c-strong); cursor: text;"
         title="Double-click to edit"
         @dblclick="startEdit"
       >
@@ -163,7 +163,7 @@ function onSortableMove(event: DragAutoScrollMoveEvent, originalEvent: Event): v
       </span>
       <span
         class="atl-col-count"
-        style="font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--c-muted);"
+        style="font-family: var(--font-mono); font-size: var(--fs-label); font-weight: var(--fw-medium); color: var(--c-muted);"
       >
         {{ tasks.length }}
       </span>
@@ -303,7 +303,7 @@ function onSortableMove(event: DragAutoScrollMoveEvent, originalEvent: Event): v
 
 .atl-col-picker {
   align-self: flex-start;
-  border: 1px solid var(--c-border);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
   background: var(--c-raised);
 }
 
@@ -312,11 +312,13 @@ function onSortableMove(event: DragAutoScrollMoveEvent, originalEvent: Event): v
   min-width: 0;
   height: 28px;
   padding: 0 8px;
-  background: var(--c-raised);
-  border: 1px solid var(--c-primary);
+  background: var(--c-input);
+  border: none;
+  box-shadow: var(--shadow-ring);
+  clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
   font-size: var(--fs-sm);
   font-weight: var(--fw-semibold);
-  color: var(--c-foreground);
+  color: var(--c-strong);
   outline: none;
 }
 
@@ -345,11 +347,13 @@ function onSortableMove(event: DragAutoScrollMoveEvent, originalEvent: Event): v
   min-width: 0;
   height: 32px;
   padding: 0 9px;
-  background: var(--c-raised);
-  border: 1px solid var(--c-border);
-  font-size: var(--fs-base);
-  font-family: var(--font-mono);
-  color: var(--c-foreground);
+  background: var(--c-input);
+  border: none;
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
+  font-size: var(--fs-field);
+  font-family: var(--font-ui);
+  color: var(--c-strong);
   outline: none;
 }
 
@@ -362,6 +366,6 @@ function onSortableMove(event: DragAutoScrollMoveEvent, originalEvent: Event): v
 }
 
 .atl-quick-add:focus {
-  border-color: var(--c-primary);
+  box-shadow: var(--shadow-ring);
 }
 </style>

@@ -13,14 +13,13 @@ function ruleBody(source: string, selector: string): string {
 }
 
 describe('shared field focus rings', () => {
-  it('draws the tokenized external ring on standalone controls without changing geometry', () => {
+  it('draws the tokenized inset ring on standalone controls without changing geometry', () => {
     const focusedControls = ruleBody(
       baseCss,
       'input:focus-visible,\ntextarea:focus-visible,\nselect:focus-visible',
     );
 
     expect(focusedControls).toContain('box-shadow: var(--shadow-ring)');
-    expect(focusedControls).not.toContain('inset');
     expect(focusedControls).not.toContain('border-width');
   });
 
@@ -31,5 +30,13 @@ describe('shared field focus rings', () => {
     expect(focusedBox).toContain('box-shadow: var(--shadow-ring)');
     expect(focusedBox).not.toContain('border-color');
     expect(focusedInput).toContain('box-shadow: none');
+  });
+});
+
+describe('focus ring inside a chamfer', () => {
+  it('is an inset shadow, which a clip-path cannot cut off', () => {
+    const tokens = readFileSync(resolve(process.cwd(), 'src/theme/tokens.css'), 'utf8');
+    expect(tokens).toMatch(/--shadow-ring:\s*inset 0 0 0 var\(--bw-focus\) var\(--c-ring\);/);
+    expect(ruleBody(baseCss, ':focus-visible')).toContain('box-shadow: var(--shadow-ring)');
   });
 });

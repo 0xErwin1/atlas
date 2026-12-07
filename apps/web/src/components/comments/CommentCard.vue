@@ -235,7 +235,7 @@ async function confirmDelete(): Promise<void> {
     <div class="flex items-center" style="gap: 8px;">
       <Avatar :name="authorName" :agent="authorIsAgent" :size="22" />
       <span
-        style="font-family: var(--font-mono); font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--c-foreground);"
+        style="font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--c-strong);"
       >
         {{ authorName }}
       </span>
@@ -252,8 +252,8 @@ async function confirmDelete(): Promise<void> {
         type="button"
         aria-label="Comment actions"
         title="Comment actions"
-        class="shrink-0 cursor-pointer opacity-0 group-hover:opacity-100 focus-visible:opacity-100 flex items-center justify-center"
-        style="width: 22px; height: 22px; border: 1px solid var(--c-border); border-radius: var(--r-sm); background: var(--c-secondary); color: var(--c-muted);"
+        class="atl-cut-keycap shrink-0 cursor-pointer opacity-0 group-hover:opacity-100 focus-visible:opacity-100 flex items-center justify-center"
+        style="width: 22px; height: 22px; border: none; background: var(--c-secondary); color: var(--c-muted);"
         @click="menu.openAt($event)"
       >
         <Icon name="ellipsis" :size="13" />

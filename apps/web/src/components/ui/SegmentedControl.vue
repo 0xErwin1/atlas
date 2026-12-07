@@ -18,7 +18,7 @@ defineEmits<{
 </script>
 
 <template>
-  <div class="atl-seg">
+  <div class="atl-seg atl-cut-control">
     <button
       v-for="option in options"
       :key="option.value"
@@ -41,7 +41,7 @@ defineEmits<{
   display: inline-flex;
   align-items: center;
   background: var(--c-input);
-  border: 1px solid var(--c-border);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
   padding: 2px;
   gap: 2px;
 }
@@ -50,20 +50,25 @@ defineEmits<{
   display: flex;
   align-items: center;
   gap: 6px;
-  height: var(--h-button);
-  padding: 0 11px;
+  justify-content: center;
+  height: var(--h-segment);
+  min-width: 28px;
+  padding: 0 10px;
   border: none;
   background: transparent;
   cursor: pointer;
-  font-size: var(--fs-base);
+  font-size: var(--fs-xs);
   font-weight: var(--fw-medium);
   color: var(--c-muted);
 }
 
+.atl-seg-opt:hover {
+  background: var(--c-hover);
+  color: var(--c-strong);
+}
+
 .atl-seg-opt.on {
-  font-weight: var(--fw-semibold);
-  color: var(--c-foreground);
-  background: var(--c-selection);
-  box-shadow: inset 0 0 0 1px var(--c-border);
+  color: var(--c-strong);
+  background: var(--c-raised);
 }
 </style>

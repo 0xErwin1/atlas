@@ -66,37 +66,15 @@ const menuItems = computed<MenuItem[]>(() => {
 </script>
 
 <template>
-  <div
-    class="flex items-end"
-    style="
-      height: var(--h-header);
-      flex: 0 0 var(--h-header);
-      background-color: var(--c-panel);
-      border-bottom: 1px solid var(--c-border);
-      padding: 0 4px;
-      gap: 2px;
-    "
-  >
+  <div class="atl-tabstrip" role="tablist">
     <div
       v-for="tab in tabs"
       :key="tab.id"
-      class="atl-tab inline-flex items-center"
+      class="atl-tab atl-tab-item atl-cut-input"
+      :class="{ on: tab.active === true }"
       :title="tab.name"
       role="tab"
       :aria-selected="tab.active === true"
-      :style="`
-        gap: 8px;
-        height: var(--h-tab);
-        padding: 0 8px 0 10px;
-        background: ${tab.active ? 'var(--c-background)' : 'transparent'};
-        color: ${tab.active ? 'var(--c-foreground)' : 'var(--c-muted)'};
-        font-weight: ${tab.active ? 'var(--fw-semibold)' : 'var(--fw-medium)'};
-        font-size: var(--fs-sm);
-        cursor: pointer;
-        box-shadow: ${tab.active ? 'inset 0 -2px 0 var(--c-primary)' : 'none'};
-        max-width: 200px;
-        min-width: 110px;
-      `"
       @click="$emit('select', tab.id)"
       @contextmenu.prevent.stop="openTabMenu($event, tab.id)"
     >
@@ -104,7 +82,7 @@ const menuItems = computed<MenuItem[]>(() => {
       <span class="flex-1 truncate">{{ tab.name }}</span>
       <span
         v-if="tab.dirty"
-        style="width: 6px; height: 6px; background: var(--c-primary); flex-shrink: 0;"
+        class="atl-tab-dirty"
         aria-hidden="true"
       />
       <span
@@ -119,10 +97,67 @@ const menuItems = computed<MenuItem[]>(() => {
       </span>
     </div>
 
-    <div class="flex items-center" style="margin-left: auto; gap: 4px; padding-right: 4px; align-self: center;">
+    <div class="flex items-center" style="margin-left: auto; gap: 4px; padding-right: 4px;">
       <slot name="right" />
     </div>
 
     <ContextMenu :open="menuOpen" :x="menuX" :y="menuY" :items="menuItems" @close="closeMenu" />
   </div>
 </template>
+
+<style scoped>
+/* Tabs sit on the island header: the active tab is a raised chamfered tile
+   with a 2px accent underline. */
+.atl-tabstrip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--h-header);
+  flex: 0 0 var(--h-header);
+  padding: 0 8px 0 10px;
+}
+
+.atl-tab-item {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: var(--h-tab);
+  min-width: 110px;
+  max-width: 200px;
+  padding: 0 8px 0 10px;
+  color: var(--c-muted);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+}
+
+.atl-tab-item:hover {
+  background: var(--c-hover);
+  color: var(--c-strong);
+}
+
+.atl-tab-item.on {
+  background: var(--c-raised);
+  color: var(--c-strong);
+  font-weight: var(--fw-semibold);
+}
+
+.atl-tab-item.on::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: var(--bw-emphasis);
+  background: var(--c-primary);
+}
+
+.atl-tab-dirty {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  background: var(--c-warning);
+  clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+}
+</style>

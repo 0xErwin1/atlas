@@ -1,7 +1,7 @@
 import { EditorView } from '@codemirror/view';
 
 /**
- * CodeMirror 6 theme for the Atlas markdown editor, wired to the Ayu-dark design
+ * CodeMirror 6 theme for the Atlas markdown editor, wired to the Bolt design
  * tokens (`src/theme/tokens.css`). The editor is a document surface, not a form
  * field: transparent background, no border, no focus ring.
  *
@@ -72,44 +72,69 @@ export const atlasMarkdownThemeSpec: Record<string, Record<string, string>> = {
   },
 
   // Headings: size by level, bold, foreground.
-  '.cm-atlas-h1': { fontSize: '1.8em', fontWeight: 'var(--fw-bold)', lineHeight: '1.3' },
-  '.cm-atlas-h2': { fontSize: '1.55em', fontWeight: 'var(--fw-bold)', lineHeight: '1.3' },
-  '.cm-atlas-h3': { fontSize: '1.35em', fontWeight: 'var(--fw-bold)', lineHeight: '1.3' },
-  '.cm-atlas-h4': { fontSize: '1.2em', fontWeight: 'var(--fw-bold)', lineHeight: '1.3' },
-  '.cm-atlas-h5': { fontSize: '1.08em', fontWeight: 'var(--fw-bold)', lineHeight: '1.3' },
+  // On the Bolt scale against the 15px body: title 20, xl 18, then body size.
+  '.cm-atlas-h1': {
+    fontSize: '1.333em',
+    fontWeight: 'var(--fw-bold)',
+    lineHeight: 'var(--lh-tight)',
+    color: 'var(--c-strong)',
+  },
+  '.cm-atlas-h2': {
+    fontSize: '1.2em',
+    fontWeight: 'var(--fw-bold)',
+    lineHeight: 'var(--lh-tight)',
+    color: 'var(--c-strong)',
+  },
+  '.cm-atlas-h3': {
+    fontSize: '1.1em',
+    fontWeight: 'var(--fw-bold)',
+    lineHeight: 'var(--lh-tight)',
+    color: 'var(--c-strong)',
+  },
+  '.cm-atlas-h4': {
+    fontSize: '1em',
+    fontWeight: 'var(--fw-bold)',
+    lineHeight: 'var(--lh-tight)',
+    color: 'var(--c-strong)',
+  },
+  '.cm-atlas-h5': { fontSize: '1em', fontWeight: 'var(--fw-semibold)', lineHeight: 'var(--lh-tight)' },
   '.cm-atlas-h6': { fontSize: '1em', fontWeight: 'var(--fw-bold)', color: 'var(--c-muted)' },
 
   // Inline emphasis.
-  '.cm-atlas-strong': { fontWeight: 'var(--fw-bold)', color: 'var(--c-foreground)' },
+  '.cm-atlas-strong': { fontWeight: 'var(--fw-bold)', color: 'var(--c-strong)' },
   '.cm-atlas-em': { fontStyle: 'italic' },
   '.cm-atlas-strike': { textDecoration: 'line-through', color: 'var(--c-muted)' },
 
-  // Inline code: a subtle chip with a dimmed-amber body, quieter than the
-  // primary amber so it reads as code without competing with links/emphasis.
+  // Inline code: a raised chip in strong text.
   '.cm-atlas-code': {
     fontFamily: 'var(--font-mono)',
-    backgroundColor: 'var(--c-input)',
-    color: 'var(--c-primary-active)',
-    padding: '1px 5px',
+    fontSize: 'var(--fs-field)',
+    fontWeight: 'var(--fw-medium)',
+    backgroundColor: 'var(--c-raised)',
+    color: 'var(--c-strong)',
+    padding: '1px 6px',
   },
 
   // Fenced code block. Each line carries `cm-atlas-fenced` (shared background +
   // side borders and horizontal padding, so the code never touches the edges);
-  // the first/last lines add the top/bottom padding, borders and rounded
-  // corners that close the block into one padded box.
+  // the first/last lines add the top/bottom padding and borders that close the
+  // block into one box. It sits on the panel layer with a quiet edge, as Bolt
+  // draws a code block.
   '.cm-atlas-fenced': {
-    backgroundColor: 'var(--c-raised)',
+    backgroundColor: 'var(--c-panel)',
     fontFamily: 'var(--font-mono)',
-    padding: '0 14px',
+    fontSize: 'var(--fs-field)',
+    lineHeight: '1.65',
+    padding: '0 16px',
     borderLeft: '1px solid var(--c-border)',
     borderRight: '1px solid var(--c-border)',
   },
   '.cm-atlas-fenced-first': {
-    paddingTop: '10px',
+    paddingTop: '12px',
     borderTop: '1px solid var(--c-border)',
   },
   '.cm-atlas-fenced-last': {
-    paddingBottom: '10px',
+    paddingBottom: '12px',
     borderBottom: '1px solid var(--c-border)',
   },
 
@@ -258,8 +283,8 @@ export const atlasMarkdownThemeSpec: Record<string, Record<string, string>> = {
     position: 'relative',
   },
   '.cm-atlas-checkbox:checked': {
-    backgroundColor: 'var(--c-primary)',
-    borderColor: 'var(--c-primary)',
+    backgroundColor: 'var(--c-primary-fill)',
+    borderColor: 'var(--c-primary-fill)',
   },
   '.cm-atlas-checkbox:checked::after': {
     content: '""',
@@ -283,8 +308,14 @@ export const atlasMarkdownThemeSpec: Record<string, Record<string, string>> = {
 
   // Links and wikilinks.
   '.cm-atlas-link': { color: 'var(--c-info)', cursor: 'pointer' },
-  '.cm-atlas-wikilink': { color: 'var(--c-info)', cursor: 'pointer' },
-  '.cm-atlas-wikilink:hover': { textDecoration: 'underline' },
+  '.cm-atlas-wikilink': {
+    color: 'var(--c-info)',
+    cursor: 'pointer',
+    textDecoration: 'underline',
+    textDecorationColor: 'color-mix(in srgb, var(--c-info) 45%, transparent)',
+    textUnderlineOffset: '3px',
+  },
+  '.cm-atlas-wikilink:hover': { textDecorationColor: 'var(--c-info)' },
   '.cm-atlas-wikilink-raw': { color: 'var(--c-info)' },
   // Wikilink whose target does not resolve. The class is applied by the
   // decorator once target resolution is wired; until then nothing emits it.

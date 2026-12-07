@@ -21,7 +21,7 @@ withDefaults(
       <span
         class="truncate"
         :style="`
-          color: ${i === parts.length - 1 ? 'var(--c-foreground)' : 'var(--c-muted)'};
+          color: ${i === parts.length - 1 ? 'var(--c-strong)' : 'var(--c-muted)'};
           font-weight: ${i === parts.length - 1 ? 'var(--fw-semibold)' : 'var(--fw-normal)'};
         `"
       >
@@ -29,7 +29,7 @@ withDefaults(
       </span>
       <span
         v-if="i < parts.length - 1"
-        style="color: var(--c-border);"
+        style="color: var(--c-line-2);"
         aria-hidden="true"
       >
         /

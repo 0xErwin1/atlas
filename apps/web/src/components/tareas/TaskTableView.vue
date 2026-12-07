@@ -288,9 +288,9 @@ function dueLabel(readableId: string): string {
   height: 34px;
   padding: 0 0 0 0;
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   color: var(--c-muted);
   text-align: left;

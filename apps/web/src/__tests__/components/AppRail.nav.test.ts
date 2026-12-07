@@ -87,6 +87,18 @@ describe('AppRail unified navigation', () => {
     expect(wrapper.get('[aria-label="Acta"]').attributes('aria-current')).toBeUndefined();
   });
 
+  it('marks the Settings button current only on the settings route', () => {
+    routeState.name = 'settings';
+    const onSettings = mount(AppRail);
+    expect(onSettings.get('[aria-label="Settings"]').attributes('aria-current')).toBe('page');
+    expect(onSettings.get('[aria-label="Settings"]').classes()).toContain('on');
+
+    routeState.name = 'notes';
+    const onNotes = mount(AppRail);
+    expect(onNotes.get('[aria-label="Settings"]').attributes('aria-current')).toBeUndefined();
+    expect(onNotes.get('[aria-label="Settings"]').classes()).not.toContain('on');
+  });
+
   it('navigates the unified entry to the notes route', async () => {
     const wrapper = mount(AppRail);
 

@@ -159,7 +159,7 @@ defineExpose({ openNewPage, refresh });
            load; the tree is only revealed once every space has settled. -->
       <div v-show="allSpacesReady" class="notes-sidebar-body">
         <div class="notes-sidebar-scroll" role="region" aria-label="Sidebar content">
-          <SectionLabel>Spaces</SectionLabel>
+          <SectionLabel inset>Spaces</SectionLabel>
           <NotesSpace
             v-for="(project, index) in workspace.projects"
             :key="spaceKey(project)"
@@ -173,7 +173,7 @@ defineExpose({ openNewPage, refresh });
 
         <footer class="notes-sidebar-actions" aria-label="Sidebar actions">
           <div>
-            <SectionLabel>Workspace</SectionLabel>
+            <SectionLabel inset>Workspace</SectionLabel>
             <Row
               label="Files"
               icon="paperclip"
@@ -244,27 +244,34 @@ defineExpose({ openNewPage, refresh });
 
 .notes-sidebar-actions {
   flex-shrink: 0;
-  border-top: 1px solid var(--c-border);
 }
 
 .notes-sidebar-footer {
   display: flex;
   align-items: center;
   gap: 6px;
-  width: 100%;
-  height: 30px;
-  margin-top: 6px;
-  padding: 0 10px;
+  height: var(--h-compact);
+  margin: 8px 0 8px 8px;
+  padding: 0 9px;
   border: none;
   background: transparent;
   color: var(--c-muted);
   cursor: pointer;
-  font-size: var(--fs-sm);
+  font-size: var(--fs-xs);
   font-weight: var(--fw-medium);
   text-align: left;
+  clip-path: polygon(
+    var(--cut-control) 0,
+    100% 0,
+    100% calc(100% - var(--cut-control)),
+    calc(100% - var(--cut-control)) 100%,
+    0 100%,
+    0 var(--cut-control)
+  );
 }
 
 .notes-sidebar-footer:hover {
-  color: var(--c-foreground);
+  background: var(--c-hover);
+  color: var(--c-strong);
 }
 </style>

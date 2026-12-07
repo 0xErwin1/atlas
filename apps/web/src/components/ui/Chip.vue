@@ -8,9 +8,9 @@ export type ChipTone = 'info' | 'success' | 'warning' | 'danger' | 'agent' | 'ne
 /** A tone is one token washed into the surface, drawn on, and outlined. */
 function washOf(token: string): { bg: string; color: string; border: string } {
   return {
-    bg: `color-mix(in srgb, var(${token}) 12%, transparent)`,
+    bg: `color-mix(in srgb, var(${token}) 14%, transparent)`,
     color: `var(${token})`,
-    border: `color-mix(in srgb, var(${token}) 40%, transparent)`,
+    border: 'transparent',
   };
 }
 
@@ -21,9 +21,9 @@ const TONE_STYLES: Record<ChipTone, { bg: string; color: string; border: string 
   danger: washOf('--c-danger'),
   agent: washOf('--c-agent'),
   neutral: {
-    bg: 'color-mix(in srgb, var(--c-foreground) 6%, transparent)',
+    bg: 'color-mix(in srgb, var(--c-strong) 10%, transparent)',
     color: 'var(--c-foreground)',
-    border: 'var(--c-border)',
+    border: 'transparent',
   },
 };
 
@@ -58,17 +58,18 @@ const style = computed(() => {
 
 <template>
   <span
-    class="inline-flex items-center shrink-0 select-none"
+    class="atl-cut-keycap inline-flex items-center shrink-0 select-none"
     :style="{
-      gap: '5px',
-      padding: '1px 6px',
+      gap: '4px',
+      height: '18px',
+      padding: '0 6px',
       backgroundColor: style.bg,
-      border: `1px solid ${style.border}`,
+      boxShadow: style.border === 'transparent' ? 'none' : `inset 0 0 0 1px ${style.border}`,
       color: style.color,
       fontFamily: 'var(--font-mono)',
       fontSize: 'var(--fs-label)',
-      fontWeight: 'var(--fw-semibold)',
-      lineHeight: '16px',
+      fontWeight: 'var(--fw-medium)',
+      lineHeight: '1',
       whiteSpace: 'nowrap',
       ...(truncate ? { maxWidth: '100%', minWidth: '0', overflow: 'hidden' } : {}),
     }"

@@ -53,21 +53,9 @@ const selectedLabel = (): string => selectedOption()?.label ?? props.placeholder
     <template #trigger="{ open, toggle }">
       <button
         type="button"
-        class="inline-flex items-center cursor-pointer select-none"
+        class="atl-dd atl-dd-trigger atl-cut-input"
+        :class="{ 'atl-dd-trigger--open': open }"
         :disabled="disabled"
-        :style="`
-          height: var(--h-button);
-          gap: 7px;
-          padding: 0 9px;
-          border-radius: var(--r-md);
-          background-color: var(--c-raised);
-          border: 1px solid var(--c-border);
-          color: var(--c-foreground);
-          font-family: var(--font-mono);
-          font-size: var(--fs-sm);
-          font-weight: var(--fw-medium);
-          ${disabled ? 'opacity: 0.45; cursor: not-allowed;' : ''}
-        `"
         @click="toggle"
       >
         <Icon
@@ -78,7 +66,8 @@ const selectedLabel = (): string => selectedOption()?.label ?? props.placeholder
         />
         <span
           v-else-if="selectedOption()?.dot"
-          :style="{ width: '7px', height: '7px', borderRadius: 'var(--r-full)', background: selectedOption()!.dot, flex: '0 0 auto' }"
+          class="atl-dd-dot"
+          :style="{ background: selectedOption()!.dot }"
         />
         <Icon v-else-if="icon" :name="icon" :size="13" style="color: var(--c-muted); flex: 0 0 auto;" />
         <span>{{ selectedLabel() }}</span>
@@ -105,28 +94,20 @@ const selectedLabel = (): string => selectedOption()?.label ?? props.placeholder
           role="option"
           :aria-selected="opt.value === modelValue"
           :aria-disabled="opt.disabled"
-          class="flex items-center cursor-pointer"
-          :style="`
-            height: var(--h-compact);
-            padding: 0 9px;
-            border-radius: var(--r-sm);
-            white-space: nowrap;
-            font-size: var(--fs-sm);
-            font-family: var(--font-mono);
-            ${opt.disabled ? 'opacity: 0.45; cursor: not-allowed;' : ''}
-            ${opt.value === modelValue ? 'background-color: var(--c-selection); color: var(--c-foreground);' : 'color: var(--c-foreground);'}
-          `"
+          class="atl-mi atl-dd-option"
+          :class="{ on: opt.value === modelValue, disabled: opt.disabled }"
           @click="selectOption(opt), !opt.disabled && close()"
         >
           <Icon
             v-if="opt.icon"
             :name="opt.icon"
             :size="13"
-            :style="{ color: opt.iconColor ?? 'var(--c-muted)', flex: '0 0 auto', marginRight: '7px' }"
+            :style="{ color: opt.iconColor ?? 'var(--c-muted)', flex: '0 0 auto' }"
           />
           <span
             v-else-if="opt.dot"
-            :style="{ width: '7px', height: '7px', borderRadius: 'var(--r-full)', background: opt.dot, flex: '0 0 auto', marginRight: '7px' }"
+            class="atl-dd-dot"
+            :style="{ background: opt.dot }"
           />
           {{ opt.label }}
         </li>
@@ -134,3 +115,49 @@ const selectedLabel = (): string => selectedOption()?.label ?? props.placeholder
     </template>
   </Popover>
 </template>
+
+<style scoped>
+.atl-dd-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--h-input);
+  padding: 0 10px;
+  border: none;
+  background: var(--c-input);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  color: var(--c-strong);
+  font-family: var(--font-ui);
+  font-size: var(--fs-field);
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+  user-select: none;
+}
+
+.atl-dd-trigger:hover:not(:disabled) {
+  background: var(--c-input);
+}
+
+.atl-dd-trigger--open,
+.atl-dd-trigger:focus-visible {
+  box-shadow: var(--shadow-ring);
+}
+
+.atl-dd-trigger:disabled {
+  opacity: var(--opacity-disabled);
+  cursor: not-allowed;
+}
+
+.atl-dd-option {
+  height: var(--h-menu-row);
+  padding: 0 14px;
+}
+
+/* A status dot is a diamond, as in the status bar. */
+.atl-dd-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+}
+</style>

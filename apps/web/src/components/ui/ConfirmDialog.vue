@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import type { BtnVariant } from '@/components/ui/Btn.vue';
 import Btn from '@/components/ui/Btn.vue';
 import Icon from '@/components/ui/Icon.vue';
+import Kbd from '@/components/ui/Kbd.vue';
 import { useOverlayEscape } from '@/composables/useOverlayEscape';
 
 export type ConfirmTone = 'danger' | 'warning' | 'primary';
@@ -52,7 +53,6 @@ const emit = defineEmits<{
 interface ToneStyle {
   accent: string;
   wash: string;
-  border: string;
   variant: BtnVariant;
   icon: string;
 }
@@ -60,22 +60,19 @@ interface ToneStyle {
 const TONE: Record<ConfirmTone, ToneStyle> = {
   danger: {
     accent: 'var(--c-danger)',
-    wash: 'color-mix(in srgb, var(--c-danger) 12%, transparent)',
-    border: 'color-mix(in srgb, var(--c-danger) 45%, transparent)',
+    wash: 'color-mix(in srgb, var(--c-danger) 14%, transparent)',
     variant: 'danger',
     icon: 'trash-2',
   },
   warning: {
-    accent: 'var(--c-primary)',
-    wash: 'color-mix(in srgb, var(--c-warning) 12%, transparent)',
-    border: 'color-mix(in srgb, var(--c-warning) 45%, transparent)',
+    accent: 'var(--c-warning)',
+    wash: 'color-mix(in srgb, var(--c-warning) 14%, transparent)',
     variant: 'primary',
     icon: 'triangle-alert',
   },
   primary: {
     accent: 'var(--c-info)',
-    wash: 'color-mix(in srgb, var(--c-info) 12%, transparent)',
-    border: 'color-mix(in srgb, var(--c-info) 45%, transparent)',
+    wash: 'color-mix(in srgb, var(--c-info) 14%, transparent)',
     variant: 'primary',
     icon: 'info',
   },
@@ -110,93 +107,89 @@ useOverlayEscape(
       style="background: var(--c-overlay); z-index: 300; padding: 24px;"
       @mousedown.self="emit('cancel')"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        :style="{
-          width: `${width}px`,
-          maxWidth: '100%',
-          background: 'var(--c-raised)',
-          border: '1px solid var(--c-border-strong)',
-          overflow: 'hidden',
-          fontFamily: 'var(--font-ui)',
-        }"
-      >
-        <div class="flex items-start" style="gap: 12px; padding: 16px 16px 0;">
-          <span
-            class="flex items-center justify-center shrink-0"
-            :style="{
-              width: '32px',
-              height: '32px',
-              borderRadius: 'var(--r-md)',
-              color: toneStyle.accent,
-              background: toneStyle.wash,
-              border: `1px solid ${toneStyle.border}`,
-            }"
-          >
-            <Icon :name="badgeIcon" :size="17" />
-          </span>
+      <div class="atl-dialog-float" :style="{ width: `${width}px`, maxWidth: '100%' }">
+        <div role="dialog" aria-modal="true" class="atl-dialog-frame atl-cut-modal" style="font-family: var(--font-ui);">
+          <div class="atl-dialog-island atl-cut-card">
+            <div class="flex items-start" style="gap: 14px; padding: 20px 20px 0;">
+              <span
+                class="atl-cut-input flex items-center justify-center shrink-0"
+                :style="{
+                  width: '32px',
+                  height: '32px',
+                  color: toneStyle.accent,
+                  background: toneStyle.wash,
+                }"
+              >
+                <Icon :name="badgeIcon" :size="17" />
+              </span>
 
-          <div class="flex-1 min-w-0" style="padding-top: 1px;">
-            <h2 style="font-size: var(--fs-lg); font-weight: var(--fw-bold); color: var(--c-foreground); margin: 0;">
-              {{ title }}
-            </h2>
-            <p
-              v-if="message"
-              style="font-size: var(--fs-base); line-height: 1.5; color: var(--c-muted); margin: 5px 0 0;"
+              <div class="flex-1 min-w-0" style="padding-top: 1px;">
+                <h2 style="font-size: var(--fs-lg); font-weight: var(--fw-bold); line-height: 1.3; color: var(--c-strong); margin: 0;">
+                  {{ title }}
+                </h2>
+                <p
+                  v-if="message"
+                  style="font-size: var(--fs-base); line-height: 1.5; color: var(--c-muted); margin: 6px 0 0;"
+                >
+                  {{ message }}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                data-test="close"
+                class="atl-gbtn atl-cut-control shrink-0"
+                title="Close"
+                aria-label="Close"
+                @click="emit('cancel')"
+              >
+                <Icon name="x" :size="14" />
+              </button>
+            </div>
+
+            <div
+              v-if="detail"
+              data-test="detail"
+              class="atl-cut-keycap flex items-center"
+              style="margin: 12px 20px 0; padding: 0 8px; height: 22px; gap: 6px; align-self: flex-start; width: fit-content; max-width: calc(100% - 40px); background: color-mix(in srgb, var(--c-strong) 10%, transparent); font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--c-foreground); white-space: nowrap; overflow: hidden;"
             >
-              {{ message }}
-            </p>
+              <Icon :name="detailIcon" :size="12" style="color: var(--c-muted); flex: 0 0 auto;" />
+              <span style="flex: 1; overflow: hidden; text-overflow: ellipsis;">{{ detail }}</span>
+            </div>
+
+            <label
+              v-if="confirmationText"
+              class="flex flex-col"
+              style="gap: 6px; margin: 12px 20px 0; font-size: var(--fs-sm); color: var(--c-muted);"
+            >
+              Type <code style="color: var(--c-strong); font-family: var(--font-mono);">{{ confirmationText }}</code> to confirm
+              <input v-model="confirmationValue" class="atl-confirm-input atl-cut-input" autocomplete="off" />
+            </label>
+
+            <div
+              v-if="note"
+              data-test="note"
+              class="flex"
+              style="gap: 8px; margin: 12px 20px 0; font-size: var(--fs-sm); line-height: 1.5; color: var(--c-muted);"
+            >
+              <Icon name="triangle-alert" :size="14" :style="{ color: toneStyle.accent, flex: '0 0 auto', marginTop: '1px' }" />
+              <span>{{ note }}</span>
+            </div>
+
+            <div style="height: 22px;" aria-hidden="true" />
           </div>
 
-          <button
-            type="button"
-            data-test="close"
-            class="inline-flex items-center justify-center shrink-0 cursor-pointer"
-            style="width: 22px; height: 22px; border: none; background: transparent; color: var(--c-muted); border-radius: var(--r-sm);"
-            title="Close"
-            aria-label="Close"
-            @click="emit('cancel')"
-          >
-            <Icon name="x" :size="14" />
-          </button>
-        </div>
-
-        <div
-          v-if="detail"
-          data-test="detail"
-          class="flex items-center"
-          style="margin: 12px 16px 0; padding: 7px 10px; gap: 8px; background: var(--c-background); border: 1px solid var(--c-border); border-radius: var(--r-md); font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--c-foreground); white-space: nowrap; overflow: hidden;"
-        >
-          <Icon :name="detailIcon" :size="13" style="color: var(--c-muted); flex: 0 0 auto;" />
-          <span style="flex: 1; overflow: hidden; text-overflow: ellipsis;">{{ detail }}</span>
-        </div>
-
-        <label
-          v-if="confirmationText"
-          class="flex flex-col"
-          style="gap: 6px; margin: 12px 16px 0; font-size: var(--fs-sm); color: var(--c-muted);"
-        >
-          Type <code style="color: var(--c-foreground);">{{ confirmationText }}</code> to confirm
-          <input v-model="confirmationValue" class="atl-confirm-input" autocomplete="off" />
-        </label>
-
-        <div
-          v-if="note"
-          data-test="note"
-          class="flex"
-          style="gap: 8px; margin: 12px 16px 0; font-size: var(--fs-sm); line-height: 1.5; color: var(--c-muted);"
-        >
-          <Icon name="triangle-alert" :size="14" :style="{ color: toneStyle.accent, flex: '0 0 auto', marginTop: '1px' }" />
-          <span>{{ note }}</span>
-        </div>
-
-        <div class="flex justify-end" style="gap: 8px; padding: 18px 16px 16px;">
-          <Btn variant="secondary" data-test="cancel" @click="emit('cancel')">{{ cancelLabel }}</Btn>
-          <Btn :variant="toneStyle.variant" data-test="confirm" :disabled="!confirmationMatches" @click="emit('confirm')">
-            <Icon v-if="confirmIcon" :name="confirmIcon" :size="14" />
-            {{ confirmLabel }}
-          </Btn>
+          <!-- The footer sits on the desk below the island, as in the design. -->
+          <div class="flex justify-end" style="gap: 8px; padding: 10px 0 2px;">
+            <Btn variant="secondary" data-test="cancel" @click="emit('cancel')">
+              {{ cancelLabel }}
+              <template #kbd><Kbd>Esc</Kbd></template>
+            </Btn>
+            <Btn :variant="toneStyle.variant" data-test="confirm" :disabled="!confirmationMatches" @click="emit('confirm')">
+              <Icon v-if="confirmIcon" :name="confirmIcon" :size="14" />
+              {{ confirmLabel }}
+            </Btn>
+          </div>
         </div>
       </div>
     </div>
@@ -204,12 +197,35 @@ useOverlayEscape(
 </template>
 
 <style scoped>
+/* The soft overlay shadow is a drop-shadow on a wrapper: a shadow on the
+   chamfered frame itself would be clipped away with the corners. */
+.atl-dialog-float {
+  filter: drop-shadow(0 18px 40px rgba(0, 0, 0, 0.5));
+}
+
+.atl-dialog-frame {
+  padding: 8px;
+  background: var(--c-desk);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+}
+
+.atl-dialog-island {
+  background: var(--c-panel);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-island-edge);
+  overflow: hidden;
+}
+
 .atl-confirm-input {
-  height: 30px;
-  padding: 0 8px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--r-sm);
-  background: var(--c-background);
-  color: var(--c-foreground);
+  height: var(--h-input);
+  padding: 0 10px;
+  border: none;
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  background: var(--c-input);
+  color: var(--c-strong);
+  font-size: var(--fs-field);
+}
+
+.atl-confirm-input:focus-visible {
+  box-shadow: var(--shadow-ring);
 }
 </style>

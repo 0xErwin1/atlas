@@ -42,9 +42,9 @@ describe('ContextSidebar', () => {
     expect(handle.attributes('aria-orientation')).toBe('vertical');
     expect(handle.attributes('aria-valuemin')).toBe('218');
     expect(handle.attributes('aria-valuemax')).toBe('480');
-    expect(handle.attributes('aria-valuenow')).toBe('218');
-    expect(aside.attributes('style')).toContain('width: 218px');
-    expect(aside.attributes('style')).toContain('flex: 0 0 218px');
+    expect(handle.attributes('aria-valuenow')).toBe('290');
+    expect(aside.attributes('style')).toContain('width: 290px');
+    expect(aside.attributes('style')).toContain('flex: 0 0 290px');
   });
 
   it('clamps pointer resizing and ignores unrelated pointers', async () => {
@@ -53,7 +53,7 @@ describe('ContextSidebar', () => {
     await startResize(wrapper, 1);
     window.dispatchEvent(pointerEvent('pointermove', 2, 500));
     await wrapper.vm.$nextTick();
-    expect(separator(wrapper).attributes('aria-valuenow')).toBe('218');
+    expect(separator(wrapper).attributes('aria-valuenow')).toBe('290');
 
     window.dispatchEvent(pointerEvent('pointermove', 1, 500));
     await wrapper.vm.$nextTick();
@@ -84,7 +84,7 @@ describe('ContextSidebar', () => {
     expect(document.body.style.userSelect).toBe('text');
 
     window.dispatchEvent(pointerEvent('pointermove', 1, 400));
-    expect(separator(wrapper).attributes('aria-valuenow')).toBe('218');
+    expect(separator(wrapper).attributes('aria-valuenow')).toBe('290');
 
     await startResize(wrapper, 3);
     window.dispatchEvent(new Event('blur'));
@@ -101,10 +101,10 @@ describe('ContextSidebar', () => {
     const handle = separator(wrapper);
 
     await handle.trigger('keydown', { key: 'ArrowRight' });
-    expect(handle.attributes('aria-valuenow')).toBe('234');
+    expect(handle.attributes('aria-valuenow')).toBe('306');
 
     await handle.trigger('keydown', { key: 'ArrowDown' });
-    expect(handle.attributes('aria-valuenow')).toBe('218');
+    expect(handle.attributes('aria-valuenow')).toBe('290');
 
     await handle.trigger('keydown', { key: 'Home' });
     expect(handle.attributes('aria-valuenow')).toBe('218');
@@ -123,6 +123,6 @@ describe('ContextSidebar', () => {
     first.unmount();
 
     const second = mountSidebar();
-    expect(separator(second).attributes('aria-valuenow')).toBe('218');
+    expect(separator(second).attributes('aria-valuenow')).toBe('290');
   });
 });

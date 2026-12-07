@@ -184,13 +184,27 @@ const labelColors = useLabelColorsStore();
   cursor: pointer;
 }
 
+.atl-tl-row {
+  position: relative;
+  border-bottom: 1px solid var(--c-row-divider);
+}
+
 .atl-tl-row:hover {
-  background: var(--c-raised);
+  background: var(--c-hover);
 }
 
 .atl-tl-row.selected {
-  background: var(--c-selection);
-  box-shadow: inset 2px 0 0 var(--c-primary);
+  background: var(--c-wash-item);
+}
+
+.atl-tl-row.selected::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: var(--bw-emphasis);
+  background: var(--c-primary);
 }
 
 .atl-tl-pick {
@@ -244,8 +258,8 @@ const labelColors = useLabelColorsStore();
 }
 
 .atl-tl-expand:hover {
-  color: var(--c-foreground);
-  background: var(--c-raised);
+  color: var(--c-strong);
+  background: var(--c-hover);
 }
 
 .atl-tl-expand.open {
@@ -262,8 +276,8 @@ const labelColors = useLabelColorsStore();
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--fs-lg);
-  color: var(--c-foreground);
+  font-size: var(--fs-sm);
+  color: var(--c-strong);
 }
 
 .atl-tl-title.muted {
@@ -295,7 +309,7 @@ const labelColors = useLabelColorsStore();
 }
 
 .atl-tl-prio-inner:hover {
-  background: var(--c-raised);
+  background: var(--c-hover);
 }
 
 .atl-tl-prio-empty {
@@ -314,7 +328,8 @@ const labelColors = useLabelColorsStore();
 .atl-tl-est {
   text-align: right;
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-label);
+  font-weight: var(--fw-medium);
   color: var(--c-muted);
 }
 

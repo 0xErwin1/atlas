@@ -303,9 +303,9 @@ function submit(): void {
 
 .atl-nv-label {
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   color: var(--c-muted);
   margin-bottom: 5px;
@@ -317,7 +317,7 @@ function submit(): void {
   gap: 2px;
   padding: 2px;
   background: var(--c-input);
-  border: 1px solid var(--c-border);
+  border: 1px solid var(--c-line-2);
 }
 
 .atl-nv-segbtn {
@@ -349,7 +349,7 @@ function submit(): void {
   height: 26px;
   padding: 0 8px;
   background: var(--c-input);
-  border: 1px solid var(--c-border);
+  border: 1px solid var(--c-line-2);
   color: var(--c-foreground);
   font-size: var(--fs-xs);
   cursor: pointer;

@@ -45,13 +45,12 @@ const authorInitials = computed(() => props.hit.title);
     class="atl-result flex w-full text-left items-start"
     data-kind="search-result"
     :data-active="active ? 'true' : 'false'"
+    :class="{ on: active }"
     :style="{
       gap: '11px',
       padding: '11px 13px',
       cursor: 'pointer',
-      borderBottom: '1px solid var(--c-border)',
-      background: active ? 'var(--c-selection)' : 'transparent',
-      boxShadow: active ? 'inset 2px 0 0 var(--c-primary)' : 'none',
+      borderBottom: '1px solid var(--c-row-divider)',
     }"
   >
     <Icon
@@ -69,9 +68,9 @@ const authorInitials = computed(() => props.hit.title);
         class="block truncate"
         :title="hit.title"
         :style="{
-          fontSize: 'var(--fs-lg)',
+          fontSize: 'var(--fs-sm)',
           fontWeight: 'var(--fw-semibold)',
-          color: 'var(--c-foreground)',
+          color: 'var(--c-strong)',
           marginBottom: '3px',
         }"
       >
@@ -87,7 +86,7 @@ const authorInitials = computed(() => props.hit.title);
         class="block"
         data-testid="snippet"
         :style="{
-          fontSize: 'var(--fs-base)',
+          fontSize: 'var(--fs-xs)',
           color: 'var(--c-muted)',
           lineHeight: '1.4',
           marginBottom: '6px',
@@ -118,6 +117,28 @@ const authorInitials = computed(() => props.hit.title);
 </template>
 
 <style scoped>
+.atl-result {
+  position: relative;
+}
+
+.atl-result:hover {
+  background: var(--c-hover);
+}
+
+.atl-result.on {
+  background: var(--c-wash-item);
+}
+
+.atl-result.on::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: var(--bw-emphasis);
+  background: var(--c-primary);
+}
+
 .atl-result :deep(mark) {
   background: color-mix(in srgb, var(--c-warning) 25%, transparent);
   color: var(--c-foreground);

@@ -18,6 +18,7 @@ defineProps<{
       style="
         width: 78px;
         color: var(--c-muted);
+        font-size: var(--fs-xs);
         font-weight: var(--fw-normal);
       "
     >
@@ -26,7 +27,7 @@ defineProps<{
 
     <span
       class="flex-1 min-w-0 flex items-center flex-wrap"
-      style="gap: 6px; color: var(--c-foreground);"
+      style="gap: 6px; color: var(--c-strong);"
     >
       <slot />
     </span>
