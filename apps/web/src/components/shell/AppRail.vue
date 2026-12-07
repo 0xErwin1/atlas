@@ -140,6 +140,8 @@ async function confirmHardRefresh(): Promise<void> {
       title="Settings"
       aria-label="Settings"
       class="atl-rail-btn atl-cut-input"
+      :class="{ on: route.name === 'settings' }"
+      :aria-current="route.name === 'settings' ? 'page' : undefined"
       @click="openSettings()"
     >
       <Icon name="settings" :size="18" />

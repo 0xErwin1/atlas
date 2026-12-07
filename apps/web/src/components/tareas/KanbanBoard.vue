@@ -162,7 +162,7 @@ const menuItems = computed(() => {
     <div
       ref="scrollEl"
       class="flex flex-1 overflow-x-auto min-w-0"
-      :style="`gap: 22px; padding: 18px 16px; ${isMobile ? 'scroll-snap-type: x mandatory; scroll-padding-left: 16px;' : ''}`"
+      :style="`gap: 10px; padding: 14px 12px; ${isMobile ? 'scroll-snap-type: x mandatory; scroll-padding-left: 16px;' : ''}`"
       @scroll.passive="onBoardScroll"
     >
       <KanbanColumn
