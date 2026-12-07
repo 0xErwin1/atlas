@@ -504,7 +504,7 @@ defineExpose({
 }
 
 .notes-tree-add:hover {
-  background: var(--c-raised);
+  background: var(--c-hover);
   color: var(--c-foreground);
 }
 
@@ -518,7 +518,7 @@ defineExpose({
 }
 
 .tree-dnd.selected {
-  background: var(--c-selection);
+  background: var(--c-wash-item);
 }
 
 .notes-inline-input {
@@ -526,11 +526,23 @@ defineExpose({
   height: 28px;
   padding: 0 6px;
   background: var(--c-input);
-  border: 1px solid var(--c-border);
-  border-radius: var(--r-sm);
-  font-size: var(--fs-sm);
-  font-family: var(--font-mono);
-  color: var(--c-foreground);
+  border: none;
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  clip-path: polygon(
+    var(--cut-control) 0,
+    100% 0,
+    100% calc(100% - var(--cut-control)),
+    calc(100% - var(--cut-control)) 100%,
+    0 100%,
+    0 var(--cut-control)
+  );
+  font-size: var(--fs-field);
+  font-family: var(--font-ui);
+  color: var(--c-strong);
   outline: none;
+}
+
+.notes-inline-input:focus-visible {
+  box-shadow: var(--shadow-ring);
 }
 </style>

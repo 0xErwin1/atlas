@@ -62,27 +62,17 @@ function backlinkRow(link: Backlink): BacklinkRow {
 }
 
 const rows = computed(() => props.backlinks.map(backlinkRow));
-
-const heading = computed(() => {
-  const n = props.backlinks.length;
-  return `${n} linked reference${n === 1 ? '' : 's'}`;
-});
 </script>
 
 <template>
   <div>
-    <div
-      style="
-        font-size: var(--fs-label);
-        font-weight: var(--fw-semibold);
-        letter-spacing: var(--ls-label);
-        font-family: var(--font-mono);
-  text-transform: uppercase;
-        color: var(--c-muted);
-        margin-bottom: 8px;
-      "
-    >
-      {{ heading }}
+    <div class="atl-backlinks-head">
+      <Icon name="link" :size="14" style="color: var(--c-primary); flex-shrink: 0;" />
+      <span class="atl-label">Backlinks</span>
+      <span class="atl-backlinks-rule" aria-hidden="true" />
+      <span class="atl-mono" style="font-size: var(--fs-label); color: var(--c-muted);">
+        {{ backlinks.length }}
+      </span>
     </div>
 
     <LoadingState v-if="status === 'pending' && backlinks.length === 0" label="Loading backlinks…" />
@@ -105,31 +95,50 @@ const heading = computed(() => {
       v-for="link in rows"
       :key="link.id"
       type="button"
-      class="atl-card w-full text-left"
+      class="atl-backlink w-full text-left"
       :data-backlink-id="link.id"
       :disabled="link.documentSlug === null && link.taskReadableId === null"
-      style="
-        display: block;
-        width: 100%;
-        padding: 8px 10px;
-        margin-bottom: 8px;
-        border: 1px solid var(--c-border);
-        border-radius: var(--r-sm);
-        background: var(--c-raised);
-        cursor: pointer;
-      "
       @click="link.documentSlug !== null ? emit('navigate', link.documentSlug) : link.taskReadableId !== null && emit('navigate-task', link.taskReadableId)"
     >
       <div
         class="flex items-center"
-        style="gap: 6px; margin-bottom: 4px; font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--c-foreground);"
+        style="gap: 7px; margin-bottom: 3px; font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--c-strong);"
       >
         <Icon name="file" :size="14" style="color: var(--c-muted); flex-shrink: 0;" />
         <span class="flex-1 truncate">{{ link.label }}</span>
       </div>
-      <div style="font-size: var(--fs-xs); line-height: 1.5; color: var(--c-muted);">
+      <div style="padding-left: 21px; font-size: var(--fs-xs); line-height: 1.4; color: var(--c-foreground);">
         {{ link.detail }}
       </div>
     </button>
   </div>
 </template>
+
+<style scoped>
+.atl-backlinks-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.atl-backlinks-rule {
+  flex: 1;
+  height: 1px;
+  background: var(--c-border);
+}
+
+.atl-backlink {
+  display: block;
+  width: 100%;
+  padding: 9px 8px;
+  border: none;
+  border-bottom: 1px solid var(--c-row-divider);
+  background: transparent;
+  cursor: pointer;
+}
+
+.atl-backlink:hover:not(:disabled) {
+  background: var(--c-hover);
+}
+</style>

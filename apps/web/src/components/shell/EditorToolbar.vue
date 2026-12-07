@@ -28,11 +28,13 @@ function openShare() {
   <div
     class="flex items-center"
     style="
+      box-sizing: content-box;
       height: var(--h-toolbar);
       flex: 0 0 var(--h-toolbar);
-      gap: 10px;
-      padding: 0 8px 0 12px;
+      gap: 8px;
+      padding: 3px 10px 3px 16px;
       background-color: var(--c-panel);
+      border-top: 1px solid var(--c-border);
       border-bottom: 1px solid var(--c-border);
     "
   >

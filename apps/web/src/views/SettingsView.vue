@@ -294,8 +294,8 @@ watch(
 .atl-settings-nav {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 8px;
+  gap: 4px;
+  padding: 0 0 6px;
 }
 
 .atl-settings-group {
@@ -305,38 +305,48 @@ watch(
 }
 
 .atl-settings-group-label {
-  padding: 4px 10px;
-  font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  padding: 8px 16px 6px;
+  font-stretch: var(--stretch-display);
+  font-size: var(--fs-label-sm);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
+  line-height: 1.2;
   text-transform: uppercase;
   color: var(--c-muted);
 }
 
 .atl-navitem {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 9px;
-  height: 30px;
-  padding: 0 10px;
+  gap: 8px;
+  height: var(--h-row);
+  padding: 0 16px;
   border: none;
   background: transparent;
   cursor: pointer;
-  font-size: var(--fs-base);
-  font-weight: var(--fw-medium);
-  color: var(--c-muted);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-normal);
+  color: var(--c-foreground);
 }
 
 .atl-navitem:hover {
-  background: var(--c-raised);
+  background: var(--c-hover);
 }
 
 .atl-navitem.on {
-  font-weight: var(--fw-semibold);
-  color: var(--c-foreground);
-  background: var(--c-selection);
-  box-shadow: inset 2px 0 0 var(--c-primary);
+  background: var(--c-wash-item);
+  color: var(--c-strong);
+}
+
+.atl-navitem.on::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: var(--bw-emphasis);
+  background: var(--c-primary);
 }
 
 .atl-settings-content {

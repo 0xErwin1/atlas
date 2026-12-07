@@ -499,11 +499,11 @@ const inlinePaddingLeft = computed(() => `${8 + (props.depth + 2) * treeDepthSte
 }
 
 .tree-dnd.selected {
-  background: var(--c-selection);
+  background: var(--c-wash-item);
 }
 
 .tree-dnd.drop-target {
-  background: var(--c-selection);
+  background: var(--c-wash-drop);
   box-shadow: inset 0 0 0 1px var(--c-primary);
 }
 
@@ -512,11 +512,23 @@ const inlinePaddingLeft = computed(() => `${8 + (props.depth + 2) * treeDepthSte
   height: 28px;
   padding: 0 6px;
   background: var(--c-input);
-  border: 1px solid var(--c-border);
-  border-radius: var(--r-sm);
-  font-size: var(--fs-sm);
-  font-family: var(--font-mono);
-  color: var(--c-foreground);
+  border: none;
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  clip-path: polygon(
+    var(--cut-control) 0,
+    100% 0,
+    100% calc(100% - var(--cut-control)),
+    calc(100% - var(--cut-control)) 100%,
+    0 100%,
+    0 var(--cut-control)
+  );
+  font-size: var(--fs-field);
+  font-family: var(--font-ui);
+  color: var(--c-strong);
   outline: none;
+}
+
+.note-inline-input:focus-visible {
+  box-shadow: var(--shadow-ring);
 }
 </style>
