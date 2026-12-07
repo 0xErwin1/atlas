@@ -422,7 +422,7 @@ const unscheduled = computed<TaskSummaryDto[]>(() =>
 .atl-cal-daynum.today {
   font-weight: var(--fw-bold);
   color: var(--c-primary-fg);
-  background: var(--c-primary);
+  background: var(--c-primary-fill);
 }
 
 .atl-cal-chip {

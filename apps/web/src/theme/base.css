@@ -61,7 +61,7 @@ select:focus-visible {
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--c-selection) transparent;
+  scrollbar-color: var(--c-scrollbar) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -74,18 +74,135 @@ select:focus-visible {
 }
 
 *::-webkit-scrollbar-thumb {
-  background: var(--c-selection);
+  background: var(--c-scrollbar);
   border: 2px solid transparent;
   background-clip: padding-box;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background: var(--c-muted);
+  background: var(--c-scrollbar-hover);
   background-clip: padding-box;
 }
 
 *::-webkit-scrollbar-corner {
   background: transparent;
+}
+
+::selection {
+  background: var(--c-text-selection);
+}
+
+/* ── Bolt utilities ──────────────────────────────────────────────────── */
+
+/* Chamfer: cut the top-left and bottom-right corners at 45 degrees. clip-path
+   removes anything drawn outside the polygon, so a border or a focus ring has
+   to be an inset box-shadow (see .atl-edge and --shadow-ring), never an
+   outline or an outer shadow. */
+.atl-cut-keycap {
+  --atl-cut: var(--cut-keycap);
+}
+.atl-cut-control {
+  --atl-cut: var(--cut-control);
+}
+.atl-cut-input {
+  --atl-cut: var(--cut-input);
+}
+.atl-cut-button-lg {
+  --atl-cut: var(--cut-button-lg);
+}
+.atl-cut-overlay {
+  --atl-cut: var(--cut-overlay);
+}
+.atl-cut-card {
+  --atl-cut: var(--cut-card);
+}
+.atl-cut-modal {
+  --atl-cut: var(--cut-modal);
+}
+.atl-cut,
+.atl-cut-keycap,
+.atl-cut-control,
+.atl-cut-input,
+.atl-cut-button-lg,
+.atl-cut-overlay,
+.atl-cut-card,
+.atl-cut-modal {
+  clip-path: polygon(
+    var(--atl-cut) 0,
+    100% 0,
+    100% calc(100% - var(--atl-cut)),
+    calc(100% - var(--atl-cut)) 100%,
+    0 100%,
+    0 var(--atl-cut)
+  );
+}
+
+/* Edges drawn inside the box so the chamfer clips nothing. The focus ring
+   replaces the edge while the element is focused. */
+.atl-edge {
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+}
+.atl-edge-quiet {
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-border);
+}
+.atl-edge-island {
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-island-edge);
+}
+.atl-edge:focus-visible,
+.atl-edge-quiet:focus-visible,
+.atl-edge-island:focus-visible {
+  box-shadow: var(--shadow-ring);
+}
+
+/* Keycap: a key hint set in mono inside buttons, inputs and menus. */
+.atl-kbd {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-keycap);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--c-muted);
+  background: color-mix(in srgb, var(--c-strong) 8%, transparent);
+  box-shadow: inset 0 -1px 0 var(--c-line-2);
+  clip-path: polygon(
+    var(--cut-keycap) 0,
+    100% 0,
+    100% calc(100% - var(--cut-keycap)),
+    calc(100% - var(--cut-keycap)) 100%,
+    0 100%,
+    0 var(--cut-keycap)
+  );
+}
+
+/* Display face: the same Archivo file at its widest axis. */
+.atl-display {
+  font-stretch: var(--stretch-display);
+}
+
+/* Section label: expanded, uppercase, tracked; muted unless `.accent`. */
+.atl-label {
+  font-stretch: var(--stretch-display);
+  font-size: var(--fs-label);
+  font-weight: var(--fw-label);
+  letter-spacing: var(--ls-label);
+  line-height: 1.2;
+  text-transform: uppercase;
+  color: var(--c-muted);
+}
+.atl-label.accent {
+  color: var(--c-primary);
+}
+.atl-label.compact {
+  font-size: var(--fs-label-sm);
+}
+
+/* Mono data (ids, counts, values). */
+.atl-mono {
+  font-family: var(--font-mono);
 }
 
 /* ── shell + notes interaction primitives (hover/active states) ──────── */
@@ -166,8 +283,8 @@ select:focus-visible {
   gap: 6px;
   height: var(--h-button);
   padding: 0 11px;
-  background: var(--c-primary);
-  border: 1px solid var(--c-primary);
+  background: var(--c-primary-fill);
+  border: 1px solid var(--c-primary-fill);
   color: var(--c-primary-fg);
   font-family: var(--font-ui);
   font-size: var(--fs-sm);

@@ -449,7 +449,7 @@ async function doDelete(): Promise<void> {
 }
 
 .atl-cf-btn.primary {
-  background: var(--c-primary);
+  background: var(--c-primary-fill);
   color: var(--c-primary-fg);
   border-color: transparent;
   font-weight: var(--fw-semibold);

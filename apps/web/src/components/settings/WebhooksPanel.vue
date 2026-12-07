@@ -734,8 +734,8 @@ watch(ws, (slug) => {
 }
 
 .atl-switch--on {
-  background: var(--c-primary);
-  border-color: var(--c-primary);
+  background: var(--c-primary-fill);
+  border-color: var(--c-primary-fill);
 }
 
 .atl-switch:disabled {

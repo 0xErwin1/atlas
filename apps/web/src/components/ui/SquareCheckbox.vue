@@ -41,7 +41,7 @@ function onChange(event: Event): void {
 
 <style scoped>
 .atl-square-checkbox {
-  --atl-square-accent: var(--c-primary);
+  --atl-square-accent: var(--c-primary-fill);
   --atl-square-check: var(--c-primary-fg);
 
   appearance: none;

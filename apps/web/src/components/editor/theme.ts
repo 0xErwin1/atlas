@@ -258,8 +258,8 @@ export const atlasMarkdownThemeSpec: Record<string, Record<string, string>> = {
     position: 'relative',
   },
   '.cm-atlas-checkbox:checked': {
-    backgroundColor: 'var(--c-primary)',
-    borderColor: 'var(--c-primary)',
+    backgroundColor: 'var(--c-primary-fill)',
+    borderColor: 'var(--c-primary-fill)',
   },
   '.cm-atlas-checkbox:checked::after': {
     content: '""',

@@ -393,7 +393,7 @@ function clear(close: () => void): void {
 
 .atl-dp-day--selected,
 .atl-dp-day--selected:hover {
-  background: var(--c-primary);
+  background: var(--c-primary-fill);
   color: var(--c-primary-fg);
 }
 

@@ -23,7 +23,7 @@ defineEmits<{
 // on a greyscale or e-ink panel.
 const VARIANT_STYLES: Record<BtnVariant, string> = {
   primary:
-    'background-color: var(--c-primary); color: var(--c-primary-fg); border: 1px solid var(--c-primary); font-weight: var(--fw-semibold);',
+    'background-color: var(--c-primary-fill); color: var(--c-primary-fg); border: 1px solid var(--c-primary-fill); font-weight: var(--fw-semibold);',
   secondary:
     'background-color: transparent; color: var(--c-foreground); border: 1px solid var(--c-border); font-weight: var(--fw-medium);',
   ghost:

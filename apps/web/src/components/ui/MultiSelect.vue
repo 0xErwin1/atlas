@@ -64,7 +64,7 @@ const chosen = (): MultiSelectOption[] => props.options.filter((o) => model.valu
           fontSize: 'var(--fs-xs)',
           color: 'var(--c-foreground)',
           background: 'var(--c-input)',
-          border: `1px solid ${open ? 'var(--c-primary)' : 'var(--c-border)'}`,
+          border: `1px solid ${open ? 'var(--c-primary-fill)' : 'var(--c-border)'}`,
           borderRadius: 'var(--r-lg)',
         }"
         @click="togglePopover"
@@ -133,8 +133,8 @@ const chosen = (): MultiSelectOption[] => props.options.filter((o) => model.valu
             :style="{
               width: '13px',
               height: '13px',
-              border: `1px solid ${isSelected(opt.value) ? 'var(--c-primary)' : 'var(--c-border)'}`,
-              background: isSelected(opt.value) ? 'var(--c-primary)' : 'transparent',
+              border: `1px solid ${isSelected(opt.value) ? 'var(--c-primary-fill)' : 'var(--c-border)'}`,
+              background: isSelected(opt.value) ? 'var(--c-primary-fill)' : 'transparent',
               color: 'var(--c-primary-fg)',
             }"
           >

@@ -140,7 +140,7 @@ const diagnostics = computed(() => {
             padding: 0 10px;
             border-radius: var(--r-md);
             border: 1px solid transparent;
-            background-color: var(--c-primary);
+            background-color: var(--c-primary-fill);
             color: var(--c-primary-fg);
             font-family: var(--font-mono);
             font-size: var(--fs-sm);
@@ -223,7 +223,7 @@ const diagnostics = computed(() => {
           padding: 0 10px;
           border-radius: var(--r-md);
           border: 1px solid transparent;
-          background-color: var(--c-primary);
+          background-color: var(--c-primary-fill);
           color: var(--c-primary-fg);
           font-family: var(--font-mono);
           font-size: var(--fs-sm);
