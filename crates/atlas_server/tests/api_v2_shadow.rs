@@ -1,8 +1,9 @@
 //! Shadow authorization (`v2-e7-s2`): with the shadow on, every response
-//! is byte-identical to the shadow-off response for the same request, on a
-//! fixed matrix of Acta routes and outcomes (allow, 404 for a non-member,
-//! 404 for a missing resource, 403 for an unscoped key); with the shadow
-//! off, the probe never activates, so no V2 question is built.
+//! is byte-identical to the shadow-off response for the same request apart
+//! from its per-request `request_id`, on a fixed matrix of Acta routes and
+//! outcomes (allow, 404 for a non-member, 404 for a missing resource, 403
+//! for an unscoped key); with the shadow off, the probe never activates, so
+//! no V2 question is built.
 //!
 //! The shadow's own outcome is observed through its log line and counter,
 //! never through the response: the mismatch test drives the router on the
@@ -21,9 +22,7 @@ mod support;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use metrics_exporter_prometheus::PrometheusBuilder;
@@ -36,20 +35,15 @@ use tracing_subscriber::registry::LookupSpan;
 
 use atlas_api::dtos::CreateProjectRequest;
 use atlas_api::dtos::documents::CreateDocumentRequest;
-use atlas_core::capabilities::{
-    CapabilityError, ProviderCatalog, ResourceExistence, ResourceFacts, ResourceProvider,
-};
-use atlas_core::ids::{PrincipalId, PrincipalSetId, ResourceRef};
-use atlas_custos::authorize::{AuthorizationService, AuthorizationSettings, ProviderSet};
 use atlas_custos::capability::Capability;
 use atlas_custos::entities::identity::{ApiKeyType, NewApiKey};
-use atlas_custos::eval::DenyMode;
-use atlas_custos_postgres::repos::authorize::{PgAuthorizationFactsStore, PgGroupMembershipSource};
 use atlas_custos_postgres::repos::identity::{ApiKeyRepo, PgApiKeyRepo};
+use atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo;
 use atlas_server::auth::tokens::{generate_api_key, hash_token};
-use atlas_server::authz::v2_service::{TokioSleeper, validation_catalog};
+use atlas_server::authz::policy::NewPermissionGrant;
 use atlas_server::authz::v2_shadow::{SHADOW_TOTAL, ShadowProbe};
 use atlas_server::config::ShadowMode;
+use atlas_server::persistence::repos::PermissionGrantRepo;
 use atlas_server::state::AppState;
 
 /// One request of the matrix: the bearer token to present and the relative
@@ -60,7 +54,8 @@ struct Probe {
     path: String,
 }
 
-/// `(status, body)` of `GET /api/v2/acta/<path>` with `token`.
+/// `(status, body)` of `GET /api/v2/acta/<path>` with `token`, the body
+/// without its per-request `request_id` (see [`without_request_id`]).
 async fn fetch(server: &support::TestServer, token: &str, path: &str) -> (u16, String) {
     let response = reqwest::Client::new()
         .get(api_url(server.base_url(), "acta", path))
@@ -71,7 +66,20 @@ async fn fetch(server: &support::TestServer, token: &str, path: &str) -> (u16, S
     let status = response.status().as_u16();
     let body = response.text().await.expect("body");
 
-    (status, body)
+    (status, without_request_id(&body))
+}
+
+/// `body` with the top-level `request_id` of a JSON object removed, the
+/// only field that differs between two requests by construction; any other
+/// body is returned byte for byte.
+fn without_request_id(body: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Object(mut object)) => {
+            object.remove("request_id");
+            serde_json::Value::Object(object).to_string()
+        }
+        _ => body.to_string(),
+    }
 }
 
 async fn spawn(db: &support::TestDb, mode: ShadowMode) -> support::TestServer {
@@ -85,7 +93,8 @@ async fn spawn(db: &support::TestDb, mode: ShadowMode) -> support::TestServer {
 
 /// Builds the request matrix against a fresh server so both servers share
 /// the same database rows: a workspace owner, a non-member, an agent key
-/// without any read scope, an existing project and a missing document.
+/// granted the workspace but without the projects read scope, an existing
+/// project and a missing document.
 async fn matrix(server: &support::TestServer, db: &support::TestDb) -> Vec<Probe> {
     let (owner_client, ws, owner) =
         support::login_user_with_workspace(server, db, "shadow-owner").await;
@@ -107,7 +116,7 @@ async fn matrix(server: &support::TestServer, db: &support::TestDb) -> Vec<Probe
 
     let raw_key = generate_api_key();
     let ctx = support::ctx(&ws, &owner);
-    PgApiKeyRepo {
+    let key = PgApiKeyRepo {
         conn: db.conn().clone(),
     }
     .create(
@@ -126,6 +135,28 @@ async fn matrix(server: &support::TestServer, db: &support::TestDb) -> Vec<Probe
     )
     .await
     .expect("create api key");
+
+    // A workspace-scoped agent key reaches the workspace only through a
+    // grant there; without one V1 conceals the workspace (404) before the
+    // scope check could refuse it (403).
+    PgPermissionGrantRepo {
+        conn: db.conn().clone(),
+    }
+    .upsert(NewPermissionGrant {
+        workspace_id: atlas_custos::WorkspaceScope(ws.id.0),
+        user_id: None,
+        api_key_id: Some(key.id),
+        group_id: None,
+        resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
+            &atlas_acta::permissions::ResourceRef::Workspace,
+            ws.id,
+        ),
+        role: atlas_server::authz::ResourceRole::Viewer,
+        created_by_user_id: Some(owner.id),
+        created_by_api_key_id: None,
+    })
+    .await
+    .expect("grant the key the workspace");
 
     let owner_token = owner_client.token().expect("owner token").to_string();
     let outsider_token = outsider_client.token().expect("outsider token").to_string();
@@ -226,82 +257,6 @@ async fn the_probe_activates_only_when_the_shadow_is_on_and_the_route_declares_a
     db.teardown().await;
 }
 
-/// An Acta provider for which every canonical reference exists at the root:
-/// the shadow's question reaches the evaluator with real V2 rows (none for
-/// the actor) instead of failing on the missing product provider.
-struct EveryActaResourceExists;
-
-#[async_trait]
-impl ResourceProvider for EveryActaResourceExists {
-    async fn validate_ref(&self, _resource: &ResourceRef) -> Result<bool, CapabilityError> {
-        Ok(true)
-    }
-
-    async fn path_of(&self, _resource: &ResourceRef) -> Result<Vec<ResourceRef>, CapabilityError> {
-        Ok(Vec::new())
-    }
-
-    async fn ancestors(
-        &self,
-        _resource: &ResourceRef,
-    ) -> Result<Vec<ResourceRef>, CapabilityError> {
-        Ok(Vec::new())
-    }
-
-    async fn members_of(&self, _set: &PrincipalSetId) -> Result<Vec<PrincipalId>, CapabilityError> {
-        Ok(Vec::new())
-    }
-
-    async fn catalog(&self) -> Result<ProviderCatalog, CapabilityError> {
-        Ok(ProviderCatalog {
-            resource_kinds: Vec::new(),
-            actions: Vec::new(),
-            role_definitions: Vec::new(),
-            principal_sets: Vec::new(),
-            role_definitions_v2: Vec::new(),
-        })
-    }
-
-    async fn resource_facts(
-        &self,
-        resources: &[ResourceRef],
-    ) -> Result<Vec<ResourceFacts>, CapabilityError> {
-        Ok(resources
-            .iter()
-            .map(|resource| ResourceFacts {
-                resource: resource.clone(),
-                existence: ResourceExistence::Exists,
-                path: None,
-            })
-            .collect())
-    }
-}
-
-/// `state` in `Metrics` mode with an authorization service whose Acta
-/// provider is [`EveryActaResourceExists`], over the real V2 stores.
-fn shadowed_state(state: AppState, db: &support::TestDb) -> AppState {
-    let settings = AuthorizationSettings {
-        catalog: validation_catalog(&state.registry).expect("catalog"),
-        deny_mode: DenyMode::Disabled,
-        provider_timeout: Duration::from_millis(500),
-    };
-    let service = AuthorizationService::new(
-        ProviderSet::new().with("acta", Arc::new(EveryActaResourceExists)),
-        PgAuthorizationFactsStore {
-            conn: db.conn().clone(),
-        },
-        PgGroupMembershipSource {
-            conn: db.conn().clone(),
-        },
-        Arc::new(TokioSleeper),
-        settings,
-    );
-
-    state
-        .with_authorization_service(Arc::new(service))
-        .with_shadow_mode(ShadowMode::Metrics)
-}
-
 /// A `tracing_subscriber::Layer` that records the fields of every
 /// `authz.v2_shadow` event, as `span_fields.rs` does for the `http` span.
 #[derive(Clone, Default)]
@@ -364,6 +319,9 @@ fn series(rendered: &str, operation: &str, outcome: &str) -> bool {
 /// `v1_allow_v2_not_found` mismatch (an existing target with no effective
 /// action is `not_found` to the evaluator). A read of a missing document
 /// refuses before any target is resolved and is recorded as `skipped`.
+///
+/// The service is the one `AppState` builds, so the registry's Acta provider
+/// supplies the document's real ancestry to the evaluator.
 #[tokio::test]
 async fn a_v1_allow_without_a_v2_grant_is_counted_and_logged_as_a_mismatch() {
     let db = support::TestDb::create().await.expect("TestDb::create");
@@ -402,8 +360,19 @@ async fn a_v1_allow_without_a_v2_grant_is_counted_and_logged_as_a_mismatch() {
 
     let state = AppState::for_test(db.conn().clone())
         .await
-        .expect("AppState::for_test");
-    let app = atlas_server::app(shadowed_state(state, &db));
+        .expect("AppState::for_test")
+        .with_shadow_mode(ShadowMode::Metrics);
+    let app = atlas_server::app(state);
+    let document_path = format!("/workspaces/{}/documents/{slug}", ws.slug);
+
+    // One read before the recorder and the subscriber are installed pays the
+    // cold start (fresh pool connections, first provider lookups), which can
+    // exceed the shadow's 100 ms budget on a loaded host and would record
+    // `v2_unavailable` instead of the comparison under test.
+    assert_eq!(
+        get_on_thread(app.clone(), &token, &document_path).await,
+        StatusCode::OK
+    );
 
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
@@ -412,12 +381,7 @@ async fn a_v1_allow_without_a_v2_grant_is_counted_and_logged_as_a_mismatch() {
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
 
-    let allowed = get_on_thread(
-        app.clone(),
-        &token,
-        &format!("/workspaces/{}/documents/{slug}", ws.slug),
-    )
-    .await;
+    let allowed = get_on_thread(app.clone(), &token, &document_path).await;
     assert_eq!(allowed, StatusCode::OK, "V1 still decides the response");
 
     let missing = get_on_thread(
