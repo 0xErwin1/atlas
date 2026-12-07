@@ -142,7 +142,7 @@ defineExpose({ focus: (): void => inputRef.value?.focus() });
   height: var(--h-input);
   padding: 0 10px;
   background: var(--c-input);
-  border: 1px solid var(--c-border);
+  border: 1px solid var(--c-line-2);
 }
 
 .atl-refadd-input {

@@ -687,9 +687,9 @@ const rowHandlers = {
   padding: 0 12px 0 10px;
   height: 28px;
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   color: var(--c-muted);
   border-bottom: 1px solid var(--c-border);

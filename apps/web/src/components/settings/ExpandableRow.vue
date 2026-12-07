@@ -61,8 +61,10 @@ function onRowClick(): void {
 .atl-erow {
   display: flex;
   align-items: center;
+  position: relative;
+  min-height: 36px;
   padding: 0 12px;
-  border-top: 1px solid var(--c-border-strong);
+  border-bottom: 1px solid var(--c-row-divider);
   transition: background 0.1s;
 }
 
@@ -71,11 +73,24 @@ function onRowClick(): void {
 }
 
 .atl-erow:hover {
-  background: var(--c-raised);
+  background: var(--c-hover);
 }
 
-.atl-erow--expanded {
-  background: var(--c-raised);
+/* An open row takes the row wash and a 2px accent bar; its panel continues the wash. */
+.atl-erow--expanded,
+.atl-erow--expanded:hover {
+  background: var(--c-wash-row);
+  border-bottom-color: transparent;
+}
+
+.atl-erow--expanded::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: var(--bw-emphasis);
+  background: var(--c-primary);
 }
 
 .atl-erow-actions {
@@ -90,22 +105,24 @@ function onRowClick(): void {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--c-border);
-  background: transparent;
-  color: var(--c-foreground);
+  height: var(--h-compact);
+  padding: 0 9px;
+  border: none;
+  background: var(--c-secondary);
+  clip-path: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
+  color: var(--c-strong);
   cursor: pointer;
-  font-size: var(--fs-sm);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
 }
 
 .atl-rowact:hover {
-  background: var(--c-background);
+  background: var(--c-secondary-hover);
 }
 
 .atl-erow-panel {
-  border-top: 1px solid var(--c-border-strong);
-  background: var(--c-background);
+  border-bottom: 1px solid var(--c-border);
+  background: var(--c-wash-row);
   padding: 12px 40px;
 }
 </style>

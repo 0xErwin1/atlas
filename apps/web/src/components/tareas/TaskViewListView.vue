@@ -449,9 +449,9 @@ function onAssigneePick(task: TaskSummaryDto, value: string): void {
   column-gap: 10px;
   padding: 0 12px 0 10px;
   height: var(--h-header);
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
   text-transform: uppercase;
   color: var(--c-muted);

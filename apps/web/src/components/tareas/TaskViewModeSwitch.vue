@@ -53,9 +53,9 @@ function pick(mode: TaskViewMode, close: () => void): void {
           style="
             padding: 4px 6px 6px;
             font-size: var(--fs-label);
-            font-weight: var(--fw-semibold);
+            font-weight: var(--fw-label);
             letter-spacing: var(--ls-label);
-            font-family: var(--font-mono);
+            font-stretch: var(--stretch-display);
   text-transform: uppercase;
             color: var(--c-muted);
           "
@@ -108,7 +108,7 @@ function pick(mode: TaskViewMode, close: () => void): void {
   position: relative;
   width: 56px;
   height: 38px;
-  border: 1px solid var(--c-border);
+  border: 1px solid var(--c-line-2);
   background: var(--c-background);
   overflow: hidden;
 }

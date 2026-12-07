@@ -225,8 +225,8 @@ function attach(hit: SearchHitDto): void {
 <style scoped>
 .atl-sub-head {
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
-  font-family: var(--font-mono);
+  font-weight: var(--fw-label);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   letter-spacing: var(--ls-label);
   color: var(--c-muted);

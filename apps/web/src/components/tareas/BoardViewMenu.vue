@@ -79,9 +79,9 @@ async function onSubmitView(payload: { name: string; filters: TaskViewFiltersDto
         <div
           style="
             font-size: var(--fs-label);
-            font-weight: var(--fw-semibold);
+            font-weight: var(--fw-label);
             letter-spacing: var(--ls-label);
-            font-family: var(--font-mono);
+            font-stretch: var(--stretch-display);
   text-transform: uppercase;
             color: var(--c-muted);
             padding: 4px 12px 5px;
