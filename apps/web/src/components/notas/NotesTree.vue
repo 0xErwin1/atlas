@@ -382,6 +382,7 @@ defineExpose({
           @dragstart.stop="doc.slug !== null && onDragStart({ type: 'doc', id: doc.slug }, $event)"
         >
           <Row
+            dense
             :label="doc.title"
             icon="file"
             :depth="1"
@@ -425,6 +426,7 @@ defineExpose({
           @dragstart.stop="onDragStart({ type: 'board', id: board.id }, $event)"
         >
           <Row
+            dense
             :label="board.name"
             icon="columns-3"
             :depth="1"
@@ -519,6 +521,11 @@ defineExpose({
 
 .tree-dnd.selected {
   background: var(--c-wash-item);
+}
+
+/* The row carries its own wash when active; keep a single layer. */
+.tree-dnd.selected :deep(.atl-row-main.on) {
+  background: transparent;
 }
 
 .notes-inline-input {

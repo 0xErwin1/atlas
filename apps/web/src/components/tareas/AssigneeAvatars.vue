@@ -107,6 +107,7 @@ const overflowNames = computed<string>(() => ordered.value.slice(props.max).map(
 
 <style scoped>
 .atl-assignee-me {
+  border-radius: var(--r-full);
   box-shadow: 0 0 0 1.5px var(--c-primary);
 }
 

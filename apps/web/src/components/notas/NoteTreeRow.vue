@@ -329,6 +329,7 @@ const inlinePaddingLeft = computed(() => `${8 + (props.depth + 2) * treeDepthSte
       @drop.prevent.stop="onFolderDrop"
     >
       <Row
+        dense
         :label="folder.name"
         :icon="expanded ? 'folder-open' : 'folder'"
         :depth="depth + 1"
@@ -398,6 +399,7 @@ const inlinePaddingLeft = computed(() => `${8 + (props.depth + 2) * treeDepthSte
           @dragstart.stop="doc.slug !== null && onDragStart({ type: 'doc', id: doc.slug }, $event)"
         >
           <Row
+            dense
             :label="doc.title"
             icon="file"
             :depth="depth + 2"
@@ -443,6 +445,7 @@ const inlinePaddingLeft = computed(() => `${8 + (props.depth + 2) * treeDepthSte
           @dragstart.stop="onDragStart({ type: 'board', id: board.id }, $event)"
         >
           <Row
+            dense
             :label="board.name"
             icon="columns-3"
             :lock="board.archived"
@@ -500,6 +503,11 @@ const inlinePaddingLeft = computed(() => `${8 + (props.depth + 2) * treeDepthSte
 
 .tree-dnd.selected {
   background: var(--c-wash-item);
+}
+
+/* The row carries its own wash when active; keep a single layer. */
+.tree-dnd.selected :deep(.atl-row-main.on) {
+  background: transparent;
 }
 
 .tree-dnd.drop-target {

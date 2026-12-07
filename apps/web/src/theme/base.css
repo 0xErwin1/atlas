@@ -479,7 +479,7 @@ select:focus-visible {
   box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
 }
 .atl-card.on {
-  background: var(--c-wash-item);
+  background: linear-gradient(var(--c-wash-item), var(--c-wash-item)), var(--c-raised);
   box-shadow: inset 0 0 0 var(--bw-thin) color-mix(in srgb, var(--c-primary) 55%, transparent);
 }
 .atl-card.on::before {
