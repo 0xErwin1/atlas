@@ -3,6 +3,7 @@ import { computed, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import AppRail from '@/components/shell/AppRail.vue';
 import ContextSidebar from '@/components/shell/ContextSidebar.vue';
+import DesktopFrame from '@/components/shell/DesktopFrame.vue';
 import GlobalDialogs from '@/components/shell/GlobalDialogs.vue';
 import MobileTabBar from '@/components/shell/MobileTabBar.vue';
 import Icon from '@/components/ui/Icon.vue';
@@ -116,11 +117,7 @@ function openSearch(): void {
     <GlobalDialogs />
   </div>
 
-  <div
-    v-else
-    class="flex"
-    style="height: 100vh; overflow: hidden; background-color: var(--c-background);"
-  >
+  <DesktopFrame v-else>
     <AppRail />
 
     <ContextSidebar v-if="!ui.sidebarCollapsed">
@@ -134,16 +131,16 @@ function openSearch(): void {
           :disabled="sidebarRefreshing"
           @click="refreshSidebar"
         >
-          <Icon name="refresh-cw" :size="14" :class="{ 'sidebar-refresh-spin': sidebarRefreshing }" />
+          <Icon name="refresh-cw" :size="15" :class="{ 'sidebar-refresh-spin': sidebarRefreshing }" />
         </button>
         <button type="button" class="atl-gbtn" title="Search" aria-label="Search" @click="openSearch">
-          <Icon name="search" :size="14" />
+          <Icon name="search" :size="15" />
         </button>
       </template>
       <NotesSidebar ref="sidebarRef" />
     </ContextSidebar>
 
-    <div class="flex flex-col flex-1 min-w-0">
+    <div class="atl-island atl-cut-card flex-1">
       <TabStrip
         v-if="docsTabs.length > 0"
         :tabs="docsTabs"
@@ -156,7 +153,7 @@ function openSearch(): void {
       >
         <template #right>
           <button type="button" class="atl-gbtn" title="New page" aria-label="New page" @click="openNewPage">
-            <Icon name="plus" :size="13" />
+            <Icon name="plus" :size="15" />
           </button>
           <button
             type="button"
@@ -165,7 +162,7 @@ function openSearch(): void {
             aria-label="Command palette"
             @click="ui.openPalette()"
           >
-            <Icon name="command" :size="13" />
+            <Icon name="command" :size="15" />
           </button>
         </template>
       </TabStrip>
@@ -176,7 +173,7 @@ function openSearch(): void {
     </div>
 
     <GlobalDialogs />
-  </div>
+  </DesktopFrame>
 </template>
 
 <style scoped>

@@ -95,152 +95,96 @@ async function confirmHardRefresh(): Promise<void> {
 </script>
 
 <template>
-  <nav
-    class="flex flex-col items-center"
-    style="
-      width: 40px;
-      flex: 0 0 40px;
-      background-color: var(--c-panel);
-      border-right: 1px solid var(--c-border);
-      height: 100%;
-    "
-    aria-label="App navigation"
-  >
-    <div
-      class="flex items-center justify-center"
-      style="height: 40px; color: var(--c-foreground);"
-      title="Atlas"
-    >
-      <Icon name="atlas-glyph" :size="18" :stroke-width="1.9" />
+  <nav class="atl-rail" aria-label="App navigation">
+    <div class="atl-rail-btn atl-cut-input atl-rail-logo" title="Atlas">
+      <Icon name="atlas-glyph" :size="20" :stroke-width="1.9" />
     </div>
-
-    <div
-      aria-hidden="true"
-      style="width: 20px; height: 1px; background: var(--c-border); margin-bottom: 6px;"
-    />
 
     <button
       type="button"
       :title="sidebarToggleLabel"
       :aria-label="sidebarToggleLabel"
-      class="atl-railitem flex items-center justify-center"
-      style="
-        width: 40px;
-        height: var(--h-header);
-        border: none;
-        cursor: pointer;
-        background: transparent;
-        color: var(--c-muted);
-      "
+      class="atl-rail-btn atl-cut-input"
       @click="ui.toggleSidebar()"
     >
-      <Icon name="panel-left" :size="14" />
+      <Icon name="panel-left" :size="18" />
     </button>
 
-    <div class="flex flex-col" style="width: 100%;">
-      <button
-        v-for="item in items"
-        :key="item.id"
-        type="button"
-        :title="item.label"
-        :aria-label="item.label"
-        :aria-current="isActive(item) ? 'page' : undefined"
-        class="atl-railitem flex items-center justify-center"
-        :class="{ on: isActive(item) }"
-        :style="`
-          width: 40px;
-          height: 40px;
-          border: none;
-          cursor: pointer;
-          background-color: ${isActive(item) ? 'var(--c-selection)' : 'transparent'};
-          box-shadow: ${isActive(item) ? 'inset 2px 0 0 var(--c-primary)' : 'none'};
-          color: ${isActive(item) ? 'var(--c-primary)' : 'var(--c-muted)'};
-        `"
-        @click="navigate(item)"
-      >
-        <Icon :name="item.icon" :size="16" :stroke-width="isActive(item) ? 2 : 1.8" />
-      </button>
+    <button
+      v-for="item in items"
+      :key="item.id"
+      type="button"
+      :title="item.label"
+      :aria-label="item.label"
+      :aria-current="isActive(item) ? 'page' : undefined"
+      class="atl-rail-btn atl-cut-input"
+      :class="{ on: isActive(item) }"
+      @click="navigate(item)"
+    >
+      <Icon :name="item.icon" :size="18" :stroke-width="isActive(item) ? 2 : 1.8" />
+    </button>
 
-      <button
-        v-if="showNavigationError"
-        type="button"
-        :title="discovery.error ?? 'Navigation unavailable'"
-        aria-label="Retry loading navigation"
-        class="atl-railitem flex items-center justify-center"
-        style="
-          width: 40px;
-          height: 40px;
-          border: none;
-          cursor: pointer;
-          background: transparent;
-          color: var(--c-danger);
-        "
-        @click="discovery.retry()"
-      >
-        <Icon name="alert-triangle" :size="16" />
-      </button>
-    </div>
+    <button
+      v-if="showNavigationError"
+      type="button"
+      :title="discovery.error ?? 'Navigation unavailable'"
+      aria-label="Retry loading navigation"
+      class="atl-rail-btn atl-cut-input danger"
+      @click="discovery.retry()"
+    >
+      <Icon name="alert-triangle" :size="18" />
+    </button>
 
-    <div style="flex: 1;" />
+    <button
+      type="button"
+      title="Settings"
+      aria-label="Settings"
+      class="atl-rail-btn atl-cut-input"
+      @click="openSettings()"
+    >
+      <Icon name="settings" :size="18" />
+    </button>
 
-    <div class="flex flex-col items-center" style="gap: 8px; padding-bottom: 10px;">
-      <LiveConnectionStatus v-if="workspace.activeWorkspaceSlug" :ws="workspace.activeWorkspaceSlug" />
+    <div class="atl-rail-spacer" />
 
-      <button
-        type="button"
-        title="Settings"
-        aria-label="Settings"
-        class="atl-railitem flex items-center justify-center"
-        style="
-          width: 40px;
-          height: var(--h-header);
-          border: none;
-          cursor: pointer;
-          background: transparent;
-          color: var(--c-muted);
-        "
-        @click="openSettings()"
-      >
-        <Icon name="settings" :size="15" />
-      </button>
+    <LiveConnectionStatus v-if="workspace.activeWorkspaceSlug" :ws="workspace.activeWorkspaceSlug" variant="dot" />
 
-      <Popover placement="right-end">
-        <template #trigger="{ open, toggle }">
-          <button
-            type="button"
-            title="Account"
-            aria-label="Account"
-            :aria-expanded="open"
-            style="border: none; background: transparent; padding: 0; cursor: pointer; display: block;"
-            @click="toggle"
-          >
-            <Avatar :name="userInitials" :size="24" :agent="auth.apiKeyWarning" />
-          </button>
-        </template>
+    <Popover placement="right-end">
+      <template #trigger="{ open, toggle }">
+        <button
+          type="button"
+          title="Account"
+          aria-label="Account"
+          :aria-expanded="open"
+          class="atl-rail-account"
+          @click="toggle"
+        >
+          <Avatar :name="userInitials" :size="24" :agent="auth.apiKeyWarning" />
+        </button>
+      </template>
 
-        <template #default="{ close }">
-          <div class="atl-account-content">
-            <div class="atl-account-id">
-              <div class="atl-account-name">{{ auth.user?.username ?? 'Account' }}</div>
-              <div class="atl-account-sub">Signed in</div>
-            </div>
-            <div class="atl-account-sep" aria-hidden="true" />
-            <button type="button" role="menuitem" class="atl-account-item" @click="openSettings(), close()">
-              <Icon name="settings" :size="14" />
-              Settings
-            </button>
-            <button type="button" role="menuitem" class="atl-account-item" data-action="hard-refresh" @click="requestHardRefresh(), close()">
-              <Icon name="refresh-cw" :size="14" />
-              Refresh data
-            </button>
-            <button type="button" role="menuitem" class="atl-account-item danger" @click="handleLogout(), close()">
-              <Icon name="log-out" :size="14" />
-              Log out
-            </button>
+      <template #default="{ close }">
+        <div class="atl-account-content">
+          <div class="atl-account-id">
+            <div class="atl-account-name">{{ auth.user?.username ?? 'Account' }}</div>
+            <div class="atl-account-sub">Signed in</div>
           </div>
-        </template>
-      </Popover>
-    </div>
+          <div class="atl-account-sep" aria-hidden="true" />
+          <button type="button" role="menuitem" class="atl-account-item" @click="openSettings(), close()">
+            <Icon name="settings" :size="14" />
+            Settings
+          </button>
+          <button type="button" role="menuitem" class="atl-account-item" data-action="hard-refresh" @click="requestHardRefresh(), close()">
+            <Icon name="refresh-cw" :size="14" />
+            Refresh data
+          </button>
+          <button type="button" role="menuitem" class="atl-account-item danger" @click="handleLogout(), close()">
+            <Icon name="log-out" :size="14" />
+            Log out
+          </button>
+        </div>
+      </template>
+    </Popover>
 
     <ConfirmDialog
       :open="hardRefreshOpen"
@@ -256,6 +200,65 @@ async function confirmHardRefresh(): Promise<void> {
 </template>
 
 <style scoped>
+.atl-rail {
+  display: flex;
+  flex: 0 0 var(--shell-rail);
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: var(--shell-rail);
+  height: 100%;
+  padding: 4px 0 8px;
+}
+
+.atl-rail-btn {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--shell-rail-button);
+  height: var(--shell-rail-button);
+  border: none;
+  background: transparent;
+  color: var(--c-muted);
+  cursor: pointer;
+}
+
+.atl-rail-btn:hover {
+  background: var(--c-hover);
+  color: var(--c-strong);
+}
+
+.atl-rail-btn.on {
+  background: var(--c-wash-item);
+  color: var(--c-primary);
+}
+
+.atl-rail-btn.danger {
+  color: var(--c-danger);
+}
+
+.atl-rail-logo {
+  color: var(--c-primary);
+  cursor: default;
+}
+
+.atl-rail-logo:hover {
+  background: transparent;
+  color: var(--c-primary);
+}
+
+.atl-rail-spacer {
+  flex: 1;
+}
+
+.atl-rail-account {
+  display: block;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
 .atl-account-content {
   min-width: 180px;
   padding: 5px;
@@ -298,7 +301,7 @@ async function confirmHardRefresh(): Promise<void> {
 }
 
 .atl-account-item:hover {
-  background: var(--c-raised);
+  background: var(--c-hover);
 }
 
 .atl-account-item.on {
