@@ -88,7 +88,7 @@ watch(ws, loadViews);
 
 <template>
   <div>
-    <SectionLabel>Views</SectionLabel>
+    <SectionLabel inset>Views</SectionLabel>
 
     <Row
       v-for="view in PREDEFINED_VIEWS"

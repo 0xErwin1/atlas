@@ -159,7 +159,7 @@ defineExpose({ openNewPage, refresh });
            load; the tree is only revealed once every space has settled. -->
       <div v-show="allSpacesReady" class="notes-sidebar-body">
         <div class="notes-sidebar-scroll" role="region" aria-label="Sidebar content">
-          <SectionLabel>Spaces</SectionLabel>
+          <SectionLabel inset>Spaces</SectionLabel>
           <NotesSpace
             v-for="(project, index) in workspace.projects"
             :key="spaceKey(project)"
@@ -173,7 +173,7 @@ defineExpose({ openNewPage, refresh });
 
         <footer class="notes-sidebar-actions" aria-label="Sidebar actions">
           <div>
-            <SectionLabel>Workspace</SectionLabel>
+            <SectionLabel inset>Workspace</SectionLabel>
             <Row
               label="Files"
               icon="paperclip"

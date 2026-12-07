@@ -7,8 +7,10 @@ withDefaults(
     accent?: boolean;
     /** The 10px sidebar size. */
     compact?: boolean;
+    /** Sidebar inset: 16px sides and a taller top, as in the Bolt sidebar. */
+    inset?: boolean;
   }>(),
-  { flush: false, accent: false, compact: false },
+  { flush: false, accent: false, compact: false, inset: false },
 );
 </script>
 
@@ -16,7 +18,7 @@ withDefaults(
   <div
     class="atl-label select-none"
     :class="{ accent, compact }"
-    :style="{ padding: flush ? '10px 0 4px' : '10px 10px 4px' }"
+    :style="{ padding: flush ? '10px 0 4px' : inset ? '14px 16px 6px' : '10px 10px 4px' }"
   >
     <slot />
   </div>

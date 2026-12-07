@@ -16,6 +16,8 @@ const props = withDefaults(
     lock?: boolean;
     right?: string | null;
     disabled?: boolean;
+    /** Tree row height (26px) instead of the standard row height (28px). */
+    dense?: boolean;
     /** Overrides the icon color; when unset the icon follows the active/muted default. */
     iconColor?: string;
     /** Show a kebab (⋯) button on hover that emits `menu` to open a context menu. */
@@ -36,6 +38,7 @@ const props = withDefaults(
     lock: false,
     right: null,
     disabled: false,
+    dense: false,
     iconColor: undefined,
     menu: false,
     menuIcon: 'more-horizontal',
@@ -66,7 +69,7 @@ const iconColor = computed(() => props.iconColor ?? (props.active ? 'var(--c-pri
     :aria-current="active ? 'true' : undefined"
     :style="`
       gap: 6px;
-      height: var(--h-row);
+      height: var(${dense ? '--h-tree-row' : '--h-row'});
       padding-left: ${paddingLeft};
       padding-right: 8px;
       border: none;

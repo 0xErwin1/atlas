@@ -982,6 +982,7 @@ defineExpose({
 <template>
   <div>
     <Row
+      dense
       :label="project.name"
        :icon="expanded ? 'layers-3' : 'layers'"
       chevron
