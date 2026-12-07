@@ -1,0 +1,49 @@
+{
+  "title": "Bolt styles for Atlas",
+  "brief": "One direction — Bolt, DBFlux's design system, with Atlas teal accent — shown across Atlas's real screens (notes dark/light, tasks, settings, overlays, primitives) for review before implementation. Matched to the DBFlux screenshots (chamfered islands on a desk, accent bars, keycaps, status chips on the desk), not invented from tokens. Exception to the no-external-asset rule: Archivo and JetBrains Mono are vendored beside the artboards in design/bolt-styles/fonts/ (OFL texts included) and loaded with relative @font-face urls, because the visual fidelity depends on those faces; system fallbacks remain and there is no external URL.",
+  "feature": "odd/tasks/bolt-styles.md",
+  "artboards": [
+    {
+      "file": "01-notes-dark.html",
+      "title": "Notes · dark",
+      "tradeoff": "The reference screen: full Bolt shell with an editor and a Backlinks dock; reads like DBFlux, with Atlas teal replacing byzantium. Denser than today's web UI.",
+      "width": 1600,
+      "height": 900
+    },
+    {
+      "file": "02-tasks-dark.html",
+      "title": "Tasks board · dark",
+      "tradeoff": "Kanban with 3px status rules and raised cards plus a docked detail pane; the pane eats ~380px, so columns narrow to ~200px and titles must stay short.",
+      "width": 1600,
+      "height": 900
+    },
+    {
+      "file": "03-settings-dark.html",
+      "title": "Settings · dark",
+      "tradeoff": "Grouped nav with accent bar and a table with row actions and an inline ExpandableRow; no footer actions, the status bar on the desk is the footer.",
+      "width": 1600,
+      "height": 900
+    },
+    {
+      "file": "04-overlays-dark.html",
+      "title": "Overlays · dark",
+      "tradeoff": "Command palette, document context menu and a danger ConfirmDialog over the dimmed workspace; three states shown together for review, never co-present in the app.",
+      "width": 1600,
+      "height": 900
+    },
+    {
+      "file": "05-notes-light.html",
+      "title": "Notes · light",
+      "tradeoff": "Same screen as 01 in Bolt light; accent fill stays deep teal, accent text/wash switch to the same teal.",
+      "width": 1600,
+      "height": 900
+    },
+    {
+      "file": "06-components.html",
+      "title": "Primitives sheet",
+      "tradeoff": "Every Bolt primitive in dark with a light strip; dense by design, a spec sheet rather than a layout.",
+      "width": 1600,
+      "height": 900
+    }
+  ]
+}
