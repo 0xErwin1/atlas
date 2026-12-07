@@ -8,14 +8,14 @@
 
 <template>
   <span
-    class="inline-flex items-center select-none"
+    class="atl-cut-keycap inline-flex items-center select-none"
     :style="{
       gap: '6px',
-      padding: '2px 8px',
-      borderRadius: 'var(--r-md)',
+      height: '22px',
+      padding: '0 8px',
       color: 'var(--c-agent)',
       background: 'var(--c-agent-bg)',
-      border: '1px solid var(--c-agent-border)',
+      boxShadow: 'inset 0 0 0 1px var(--c-agent-border)',
       fontFamily: 'var(--font-mono)',
       fontSize: 'var(--fs-xs)',
       fontWeight: 'var(--fw-medium)',
@@ -27,7 +27,7 @@
       :style="{
         width: '6px',
         height: '6px',
-        borderRadius: 'var(--r-full)',
+        clipPath: 'polygon(50% 0, 100% 50%, 50% 100%, 0 50%)',
         background: 'var(--c-agent)',
       }"
     />

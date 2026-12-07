@@ -134,7 +134,7 @@ function focusInput(): void {
 </script>
 
 <template>
-  <div class="atl-taginput" :class="{ focused }" @click="focusInput">
+  <div class="atl-taginput atl-cut-control" :class="{ focused }" @click="focusInput">
     <template v-for="tag in model" :key="tag">
       <Popover v-if="onRecolor" placement="bottom-start">
         <template #trigger="{ toggle }">
@@ -198,7 +198,7 @@ function focusInput(): void {
         @keydown.esc.prevent="onBlur"
       />
 
-      <div v-if="showPanel" class="atl-taginput-panel" role="listbox">
+      <div v-if="showPanel" class="atl-taginput-panel atl-cut-overlay" role="listbox">
         <button
           v-for="(opt, i) in filtered"
           :key="opt"
@@ -240,7 +240,6 @@ function focusInput(): void {
   padding: 3px 5px;
   background: transparent;
   border: 1px solid transparent;
-  border-radius: var(--r-lg);
   cursor: text;
   transition:
     background 0.12s,
@@ -301,8 +300,7 @@ function focusInput(): void {
   overflow-y: auto;
   padding: 3px;
   background: var(--c-raised);
-  border: 1px solid var(--c-border);
-  border-radius: var(--r-md);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
 }
 
 .atl-taginput-option {
@@ -323,7 +321,8 @@ function focusInput(): void {
 
 .atl-taginput-option:hover,
 .atl-taginput-option.active {
-  background: var(--c-input);
+  background: var(--c-wash-item);
+  color: var(--c-strong);
 }
 
 .atl-taginput-option.create {
@@ -334,6 +333,6 @@ function focusInput(): void {
   width: 6px;
   height: 6px;
   flex: 0 0 auto;
-  border-radius: var(--r-full);
+  clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
 }
 </style>

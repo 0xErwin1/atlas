@@ -1,14 +1,21 @@
 <script setup lang="ts">
 export type BtnVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
+export type BtnSize = 'sm' | 'md' | 'lg';
 
 withDefaults(
   defineProps<{
     variant?: BtnVariant;
+    /** `sm` is the 24px compact button, `lg` the 44px call to action. */
+    size?: BtnSize;
+    /** Square icon-only button: the slot holds a single icon. */
+    icon?: boolean;
     disabled?: boolean;
     type?: 'button' | 'submit' | 'reset';
   }>(),
   {
     variant: 'secondary',
+    size: 'md',
+    icon: false,
     disabled: false,
     type: 'button',
   },
@@ -17,41 +24,128 @@ withDefaults(
 defineEmits<{
   click: [event: MouseEvent];
 }>();
-
-// The destructive variant is the only one drawn with a doubled border: it has
-// to stay distinguishable from `secondary` after the colour is stripped away,
-// on a greyscale or e-ink panel.
-const VARIANT_STYLES: Record<BtnVariant, string> = {
-  primary:
-    'background-color: var(--c-primary-fill); color: var(--c-primary-fg); border: 1px solid var(--c-primary-fill); font-weight: var(--fw-semibold);',
-  secondary:
-    'background-color: transparent; color: var(--c-foreground); border: 1px solid var(--c-border); font-weight: var(--fw-medium);',
-  ghost:
-    'background-color: transparent; color: var(--c-muted); border: 1px solid transparent; font-weight: var(--fw-medium);',
-  danger:
-    'background-color: transparent; color: var(--c-danger); border: 2px solid var(--c-danger); font-weight: var(--fw-semibold);',
-};
 </script>
 
 <template>
   <button
     :type="type"
     :disabled="disabled"
-    class="inline-flex items-center justify-center shrink-0 cursor-pointer select-none"
-    :style="`
-      height: var(--h-button);
-      gap: 6px;
-      padding: 0 11px;
-      font-family: var(--font-ui);
-      font-size: var(--fs-base);
-      font-weight: var(--fw-medium);
-      line-height: 1;
-      transition: background-color 0.1s;
-      ${VARIANT_STYLES[variant]}
-      ${disabled ? 'opacity: 0.45; cursor: not-allowed;' : ''}
-    `"
+    class="atl-btn"
+    :class="[
+      `atl-btn--${variant}`,
+      `atl-btn--${size}`,
+      size === 'lg' ? 'atl-cut-button-lg' : 'atl-cut-control',
+      { 'atl-btn--icon': icon },
+    ]"
     @click="!disabled && $emit('click', $event)"
   >
     <slot />
+    <!-- Key hint shown inside the button, as a mono keycap. -->
+    <span v-if="$slots.kbd" class="atl-btn-kbds"><slot name="kbd" /></span>
   </button>
 </template>
+
+<style scoped>
+.atl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 8px;
+  height: var(--h-button);
+  padding: 0 12px;
+  border: none;
+  background: var(--c-secondary);
+  color: var(--c-strong);
+  font-family: var(--font-ui);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.1s;
+}
+
+.atl-btn:hover {
+  background: var(--c-secondary-hover);
+}
+
+.atl-btn--sm {
+  height: var(--h-compact);
+  padding: 0 9px;
+  gap: 6px;
+  font-size: var(--fs-xs);
+}
+
+.atl-btn--lg {
+  height: var(--h-button-lg);
+  padding: 0 18px;
+  font-weight: var(--fw-semibold);
+}
+
+.atl-btn--icon {
+  width: var(--h-button);
+  padding: 0;
+  color: var(--c-muted);
+}
+
+.atl-btn--icon.atl-btn--sm {
+  width: var(--h-compact);
+}
+
+.atl-btn--icon:hover {
+  color: var(--c-strong);
+}
+
+.atl-btn--primary {
+  background: var(--c-primary-fill);
+  color: var(--c-primary-fg);
+  font-weight: var(--fw-semibold);
+}
+
+.atl-btn--primary:hover {
+  background: var(--c-primary-fill-hover);
+}
+
+.atl-btn--primary:active {
+  background: var(--c-primary-fill-active);
+}
+
+.atl-btn--ghost {
+  background: transparent;
+  color: var(--c-muted);
+}
+
+.atl-btn--ghost:hover {
+  background: var(--c-hover);
+  color: var(--c-strong);
+}
+
+.atl-btn--danger {
+  background: var(--c-danger);
+  color: var(--c-on-semantic);
+  font-weight: var(--fw-semibold);
+}
+
+.atl-btn--danger:hover {
+  background: color-mix(in srgb, var(--c-danger) 88%, var(--c-strong));
+}
+
+.atl-btn:disabled {
+  opacity: var(--opacity-disabled);
+  cursor: not-allowed;
+}
+
+.atl-btn-kbds {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.atl-btn--primary .atl-btn-kbds :deep(.atl-kbd),
+.atl-btn--danger .atl-btn-kbds :deep(.atl-kbd) {
+  background: rgba(0, 0, 0, 0.28);
+  color: rgba(255, 255, 255, 0.78);
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.14);
+}
+</style>

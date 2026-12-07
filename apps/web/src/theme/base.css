@@ -119,6 +119,10 @@ select:focus-visible {
 .atl-cut-modal {
   --atl-cut: var(--cut-modal);
 }
+.atl-gbtn {
+  --atl-cut: var(--cut-keycap);
+}
+.atl-gbtn,
 .atl-cut,
 .atl-cut-keycap,
 .atl-cut-control,
@@ -205,8 +209,9 @@ select:focus-visible {
   font-family: var(--font-mono);
 }
 
-/* ── shell + notes interaction primitives (hover/active states) ──────── */
+/* ── shared interaction primitives (Bolt) ───────────────────────────── */
 
+/* Flat icon button: transparent, hover wash, chamfered keycap corner. */
 .atl-gbtn {
   display: inline-flex;
   align-items: center;
@@ -223,84 +228,129 @@ select:focus-visible {
   font-family: var(--font-ui);
 }
 .atl-gbtn:hover {
-  background: color-mix(in srgb, var(--c-foreground) 6%, transparent);
-  color: var(--c-foreground);
+  background: var(--c-hover);
+  color: var(--c-strong);
 }
 .atl-gbtn.on {
+  background: var(--c-wash-item);
   color: var(--c-primary);
 }
 
-/* Editor mode control — segmented widen / source / rendered toggle. */
+/* Segmented control (editor widen / source / rendered). Pressed = raised tile. */
 .atl-seg {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  background: var(--c-panel);
-  border: 1px solid var(--c-border);
+  background: var(--c-input);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
   padding: 2px;
+  --atl-cut: var(--cut-control);
+  clip-path: polygon(
+    var(--atl-cut) 0,
+    100% 0,
+    100% calc(100% - var(--atl-cut)),
+    calc(100% - var(--atl-cut)) 100%,
+    0 100%,
+    0 var(--atl-cut)
+  );
 }
 .atl-segb {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: var(--h-compact);
+  min-width: 28px;
+  height: var(--h-segment);
   border: none;
   background: transparent;
   color: var(--c-muted);
   cursor: pointer;
 }
 .atl-segb:hover {
-  background: color-mix(in srgb, var(--c-foreground) 7%, transparent);
-  color: var(--c-foreground);
+  background: var(--c-hover);
+  color: var(--c-strong);
 }
 .atl-segb.on {
-  background: var(--c-selection);
-  color: var(--c-foreground);
+  background: var(--c-raised);
+  color: var(--c-strong);
 }
 .atl-segb.accent.on {
-  background: color-mix(in srgb, var(--c-primary) 16%, transparent);
+  background: var(--c-wash-item);
   color: var(--c-primary);
 }
 
-/* Comment thread controls — shared by task and document comment threads. */
+/* Comment thread controls: shared by task and document comment threads. */
 .atl-comment-btn {
+  --atl-cut: var(--cut-control);
   height: var(--h-button);
-  padding: 0 11px;
-  background: transparent;
-  border: 1px solid var(--c-border);
-  color: var(--c-foreground);
+  padding: 0 12px;
+  background: var(--c-secondary);
+  border: none;
+  color: var(--c-strong);
   font-family: var(--font-ui);
   font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
   cursor: pointer;
+  clip-path: polygon(
+    var(--atl-cut) 0,
+    100% 0,
+    100% calc(100% - var(--atl-cut)),
+    calc(100% - var(--atl-cut)) 100%,
+    0 100%,
+    0 var(--atl-cut)
+  );
 }
 .atl-comment-btn:hover {
-  background: color-mix(in srgb, var(--c-foreground) 6%, transparent);
+  background: var(--c-secondary-hover);
 }
 .atl-comment-submit {
+  --atl-cut: var(--cut-control);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   height: var(--h-button);
-  padding: 0 11px;
+  padding: 0 12px;
   background: var(--c-primary-fill);
-  border: 1px solid var(--c-primary-fill);
+  border: none;
   color: var(--c-primary-fg);
   font-family: var(--font-ui);
   font-size: var(--fs-sm);
   font-weight: var(--fw-semibold);
   cursor: pointer;
+  clip-path: polygon(
+    var(--atl-cut) 0,
+    100% 0,
+    100% calc(100% - var(--atl-cut)),
+    calc(100% - var(--atl-cut)) 100%,
+    0 100%,
+    0 var(--atl-cut)
+  );
+}
+.atl-comment-submit:hover:not(:disabled) {
+  background: var(--c-primary-fill-hover);
 }
 .atl-comment-submit:disabled {
-  opacity: 0.5;
+  opacity: var(--opacity-disabled);
   cursor: not-allowed;
 }
 .atl-comment-composer {
+  --atl-cut: var(--cut-input);
   margin-top: 16px;
   padding: 10px;
-  border: 1px solid var(--c-border);
-  background: var(--c-panel);
+  border: none;
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  background: var(--c-input);
   cursor: text;
+  clip-path: polygon(
+    var(--atl-cut) 0,
+    100% 0,
+    100% calc(100% - var(--atl-cut)),
+    calc(100% - var(--atl-cut)) 100%,
+    0 100%,
+    0 var(--atl-cut)
+  );
+}
+.atl-comment-composer:focus-within {
+  box-shadow: var(--shadow-ring);
 }
 
 /* Dropdown trigger (view switcher, project picker). */
@@ -308,58 +358,91 @@ select:focus-visible {
   transition: background 0.12s;
 }
 .atl-dd:hover {
-  background: var(--c-secondary-hover);
+  background: var(--c-hover);
 }
 
-/* View-menu item (board view switcher). */
-.atl-vmi {
+/* Menu / list item (30px). Selected = 2px accent bar + wash + tint icon. */
+.atl-vmi,
+.atl-mi {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 9px;
-  height: var(--h-row);
-  padding: 0 11px;
+  gap: 10px;
+  height: var(--h-menu-row);
+  padding: 0 14px;
   cursor: pointer;
-  font-size: var(--fs-base);
+  font-size: var(--fs-sm);
   font-weight: var(--fw-medium);
   color: var(--c-foreground);
   user-select: none;
   white-space: nowrap;
 }
-.atl-vmi:hover {
-  background: color-mix(in srgb, var(--c-foreground) 7%, transparent);
+.atl-vmi:hover,
+.atl-mi:hover {
+  background: var(--c-hover);
+  color: var(--c-strong);
 }
-.atl-vmi.on {
-  background: var(--c-selection);
+.atl-vmi.on,
+.atl-mi.on {
+  background: var(--c-wash-item);
+  color: var(--c-strong);
+}
+.atl-vmi.on::after,
+.atl-mi.on::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: var(--bw-emphasis);
+  background: var(--c-primary);
+  pointer-events: none;
+}
+.atl-vmi.on > svg,
+.atl-mi.on > svg {
+  color: var(--c-primary);
+}
+.atl-mi.danger {
+  color: var(--c-danger);
+}
+.atl-mi.danger:hover {
+  background: color-mix(in srgb, var(--c-danger) 12%, transparent);
+}
+.atl-mi.disabled {
+  color: var(--c-muted);
+  opacity: var(--opacity-disabled);
+  pointer-events: none;
 }
 
 .atl-railitem:hover {
-  background: color-mix(in srgb, var(--c-foreground) 5%, transparent);
-  color: var(--c-foreground);
+  background: var(--c-hover);
+  color: var(--c-strong);
 }
 .atl-railitem.on:hover {
-  background: var(--c-selection);
+  background: var(--c-wash-item);
 }
 
 .atl-ws:hover {
   border-color: var(--c-primary);
 }
 
+/* Tree / list row: square, 28px; selected = accent bar + wash. */
 .atl-row:hover {
-  background: color-mix(in srgb, var(--c-foreground) 5%, transparent);
+  background: var(--c-hover);
 }
 .atl-row.on:hover {
-  background: var(--c-selection);
+  background: var(--c-wash-item);
 }
 
 .atl-tab:hover {
-  color: var(--c-foreground);
+  color: var(--c-strong);
 }
 .atl-x:hover {
-  background: color-mix(in srgb, var(--c-foreground) 10%, transparent);
-  color: var(--c-foreground);
+  background: var(--c-hover);
+  color: var(--c-strong);
 }
 .atl-itab:hover {
-  color: var(--c-foreground);
+  color: var(--c-strong);
 }
 
 .atl-wl {
@@ -376,11 +459,38 @@ select:focus-visible {
   text-underline-offset: 2px;
 }
 
+/* Card: raised, chamfered, 1px quiet edge that brightens on hover. */
 .atl-card {
-  transition: border-color 0.12s;
+  --atl-cut: var(--cut-input);
+  position: relative;
+  background: var(--c-raised);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-border);
+  clip-path: polygon(
+    var(--atl-cut) 0,
+    100% 0,
+    100% calc(100% - var(--atl-cut)),
+    calc(100% - var(--atl-cut)) 100%,
+    0 100%,
+    0 var(--atl-cut)
+  );
+  transition: box-shadow 0.12s;
 }
 .atl-card:hover {
-  border-color: var(--c-border-strong);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+}
+.atl-card.on {
+  background: var(--c-wash-item);
+  box-shadow: inset 0 0 0 var(--bw-thin) color-mix(in srgb, var(--c-primary) 55%, transparent);
+}
+.atl-card.on::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: var(--bw-emphasis);
+  background: var(--c-primary);
+  pointer-events: none;
 }
 
 @keyframes atl-pulse {
@@ -394,34 +504,6 @@ select:focus-visible {
 }
 .atl-pulse {
   animation: atl-pulse 1.8s ease-in-out infinite;
-}
-
-.atl-mi {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  height: var(--h-row);
-  padding: 0 10px;
-  cursor: pointer;
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-medium);
-  color: var(--c-foreground);
-  user-select: none;
-  white-space: nowrap;
-}
-.atl-mi:hover {
-  background: color-mix(in srgb, var(--c-foreground) 7%, transparent);
-}
-.atl-mi.danger {
-  color: var(--c-danger);
-}
-.atl-mi.danger:hover {
-  background: color-mix(in srgb, var(--c-danger) 12%, transparent);
-}
-.atl-mi.disabled {
-  color: var(--c-muted);
-  opacity: 0.5;
-  pointer-events: none;
 }
 
 .atl-menu {

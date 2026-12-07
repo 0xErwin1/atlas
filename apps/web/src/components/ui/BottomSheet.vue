@@ -35,17 +35,17 @@ useOverlayEscape(
     <div
       role="dialog"
       :aria-label="ariaLabel || title || 'Sheet'"
-      class="atl-sheet flex flex-col"
+      class="atl-sheet atl-cut-modal flex flex-col"
       style="
         width: 100%;
         max-height: 88vh;
         background-color: var(--c-panel);
-        border-top: 1px solid var(--c-border-strong);
+        box-shadow: inset 0 0 0 var(--bw-thin) var(--c-island-edge);
         overflow: hidden;
       "
     >
       <div class="flex justify-center" style="padding: 8px 0 2px;" aria-hidden="true">
-        <div style="width: 36px; height: 3px; background: var(--c-border);" />
+        <div style="width: 36px; height: 3px; background: var(--c-line-2);" />
       </div>
 
       <div
@@ -55,7 +55,7 @@ useOverlayEscape(
       >
         <span
           class="flex-1 truncate"
-          style="font-size: var(--fs-xl); font-weight: var(--fw-bold); color: var(--c-foreground);"
+          style="font-size: var(--fs-xl); font-weight: var(--fw-bold); color: var(--c-strong);"
         >
           {{ title }}
         </span>

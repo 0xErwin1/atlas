@@ -55,17 +55,16 @@ const chosen = (): MultiSelectOption[] => props.options.filter((o) => model.valu
   <Popover placement="bottom-start" block>
     <template #trigger="{ open, toggle: togglePopover }">
       <div
-        class="flex items-center cursor-pointer select-none"
+        class="atl-cut-input flex items-center cursor-pointer select-none"
         :style="{
           gap: '5px',
           width: '100%',
-          minHeight: '26px',
-          padding: '2px 6px',
+          minHeight: 'var(--h-input)',
+          padding: '2px 8px',
           fontSize: 'var(--fs-xs)',
-          color: 'var(--c-foreground)',
+          color: 'var(--c-strong)',
           background: 'var(--c-input)',
-          border: `1px solid ${open ? 'var(--c-primary-fill)' : 'var(--c-border)'}`,
-          borderRadius: 'var(--r-lg)',
+          boxShadow: open ? 'var(--shadow-ring)' : 'inset 0 0 0 var(--bw-thin) var(--c-line-2)',
         }"
         @click="togglePopover"
       >
@@ -77,12 +76,12 @@ const chosen = (): MultiSelectOption[] => props.options.filter((o) => model.valu
             v-for="opt in chosen()"
             v-else
             :key="opt.value"
-            class="inline-flex items-center"
-            style="gap: 4px; height: 17px; padding: 0 3px 0 5px; font-size: var(--fs-xs); background: var(--c-raised); border: 1px solid var(--c-border); "
+            class="atl-cut-keycap inline-flex items-center"
+            style="gap: 4px; height: 18px; padding: 0 3px 0 6px; font-size: var(--fs-label); background: color-mix(in srgb, var(--c-strong) 10%, transparent);"
           >
             <span
               v-if="opt.dot"
-              :style="{ width: '6px', height: '6px', borderRadius: 'var(--r-full)', background: opt.dot }"
+              :style="{ width: '6px', height: '6px', clipPath: 'polygon(50% 0, 100% 50%, 50% 100%, 0 50%)', background: opt.dot }"
             />
             <Icon v-else-if="opt.icon" :name="opt.icon" :size="11" style="color: var(--c-muted); flex: 0 0 auto;" />
             {{ opt.label }}
@@ -119,22 +118,16 @@ const chosen = (): MultiSelectOption[] => props.options.filter((o) => model.valu
           :aria-disabled="opt.disabled ? 'true' : undefined"
           class="atl-mi flex items-center"
           :class="{ disabled: opt.disabled }"
-          :style="{
-            gap: '8px',
-            height: '26px',
-            padding: '0 7px',
-            fontSize: 'var(--fs-sm)',
-            cursor: opt.disabled ? 'not-allowed' : 'pointer',
-          }"
+          :style="{ cursor: opt.disabled ? 'not-allowed' : 'pointer' }"
           @click="toggle(opt.value)"
         >
           <span
-            class="inline-flex items-center justify-center shrink-0"
+            class="atl-cut-keycap inline-flex items-center justify-center shrink-0"
             :style="{
-              width: '13px',
-              height: '13px',
-              border: `1px solid ${isSelected(opt.value) ? 'var(--c-primary-fill)' : 'var(--c-border)'}`,
-              background: isSelected(opt.value) ? 'var(--c-primary-fill)' : 'transparent',
+              width: 'var(--h-checkbox)',
+              height: 'var(--h-checkbox)',
+              boxShadow: isSelected(opt.value) ? 'none' : 'inset 0 0 0 var(--bw-thin) var(--c-line-2)',
+              background: isSelected(opt.value) ? 'var(--c-primary-fill)' : 'var(--c-input)',
               color: 'var(--c-primary-fg)',
             }"
           >
@@ -142,13 +135,13 @@ const chosen = (): MultiSelectOption[] => props.options.filter((o) => model.valu
           </span>
           <span
             v-if="opt.dot"
-            :style="{ width: '6px', height: '6px', borderRadius: 'var(--r-full)', background: opt.dot, flex: '0 0 auto' }"
+            :style="{ width: '6px', height: '6px', clipPath: 'polygon(50% 0, 100% 50%, 50% 100%, 0 50%)', background: opt.dot, flex: '0 0 auto' }"
           />
           <Icon v-else-if="opt.icon" :name="opt.icon" :size="14" style="color: var(--c-muted); flex: 0 0 auto;" />
-          <span style="flex: 1; color: var(--c-foreground);">{{ opt.label }}</span>
+          <span style="flex: 1;">{{ opt.label }}</span>
           <span
             v-if="opt.disabled"
-            style="flex: 0 0 auto; font-family: var(--font-mono); font-size: var(--fs-label); font-weight: var(--fw-semibold); letter-spacing: var(--ls-label); text-transform: uppercase; color: var(--c-muted);"
+            class="atl-label" style="flex: 0 0 auto;"
           >
             Soon
           </span>

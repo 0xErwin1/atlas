@@ -36,7 +36,7 @@ function onClick(current: boolean, disabled: boolean): void {
       v-bind="$attrs"
       type="button"
       role="switch"
-      class="atl-switch"
+      class="atl-switch atl-cut-keycap"
       :class="{ 'atl-switch--on': modelValue }"
       :aria-checked="modelValue"
       :disabled="disabled"
@@ -62,40 +62,40 @@ function onClick(current: boolean, disabled: boolean): void {
 .atl-switch {
   flex: 0 0 auto;
   position: relative;
-  width: 34px;
-  height: 20px;
+  width: 32px;
+  height: 16px;
   margin-top: 1px;
   padding: 0;
-  border: 1px solid var(--c-border);
+  border: none;
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
   background: var(--c-input);
   cursor: pointer;
-  transition: background 0.15s, border-color 0.15s;
+  transition: background 0.15s;
 }
 
 .atl-switch--on {
-  background: var(--c-agent);
-  border-color: var(--c-agent);
+  background: var(--c-primary-fill);
+  box-shadow: none;
 }
 
 .atl-switch:disabled {
-  opacity: 0.55;
+  opacity: var(--opacity-disabled);
   cursor: not-allowed;
 }
 
 .atl-switch-knob {
   position: absolute;
-  top: 50%;
-  left: 2px;
-  width: 14px;
-  height: 14px;
-  background: var(--c-foreground);
-  transform: translateY(-50%);
+  top: 3px;
+  left: 3px;
+  width: 10px;
+  height: 10px;
+  background: var(--c-muted);
   transition: left 0.15s;
 }
 
 .atl-switch--on .atl-switch-knob {
-  left: 17px;
-  background: var(--c-on-agent, #fff);
+  left: 19px;
+  background: var(--c-primary-fg);
 }
 
 .atl-switch-copy {
@@ -105,7 +105,7 @@ function onClick(current: boolean, disabled: boolean): void {
 .atl-switch-label {
   font-size: var(--fs-base);
   font-weight: var(--fw-semibold);
-  color: var(--c-foreground);
+  color: var(--c-strong);
 }
 
 .atl-switch-help {

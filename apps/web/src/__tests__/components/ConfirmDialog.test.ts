@@ -49,12 +49,11 @@ describe('ConfirmDialog', () => {
 
   it('uses the danger tone (from the legacy danger prop) on the confirm button', () => {
     const wrapper = mountDialog({ danger: true });
-    expect(wrapper.get('[data-test="confirm"]').attributes('style')).toContain('var(--c-danger)');
+    expect(wrapper.get('[data-test="confirm"]').classes()).toContain('atl-btn--danger');
   });
 
   it('uses a non-danger confirm button for the warning tone', () => {
     const wrapper = mountDialog({ tone: 'warning' });
-    const style = wrapper.get('[data-test="confirm"]').attributes('style') ?? '';
-    expect(style).not.toContain('var(--c-danger)');
+    expect(wrapper.get('[data-test="confirm"]').classes()).not.toContain('atl-btn--danger');
   });
 });

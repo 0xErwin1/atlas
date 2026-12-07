@@ -11,17 +11,18 @@ withDefaults(
 
 <template>
   <span
-    class="inline-flex items-center shrink-0 select-none"
+    class="atl-cut-keycap inline-flex items-center shrink-0 select-none"
     style="
-      padding: 0 4px;
+      height: 18px;
+      padding: 0 6px;
       background-color: var(--c-agent-bg);
-      border: 1px solid var(--c-agent-border);
+      box-shadow: inset 0 0 0 1px var(--c-agent-border);
       color: var(--c-agent);
       font-family: var(--font-mono);
       font-size: var(--fs-label);
       font-weight: var(--fw-bold);
       letter-spacing: var(--ls-label);
-      line-height: 14px;
+      line-height: 1;
     "
   >
     <slot>{{ label }}</slot>

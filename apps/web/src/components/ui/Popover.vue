@@ -215,7 +215,7 @@ const PLACEMENT: Record<Placement, Record<string, string>> = {
       />
       <div
         class="atl-menu atl-popover-panel"
-        :class="{ surface }"
+        :class="[{ surface }, surface ? 'atl-cut-overlay' : '']"
         :role="role"
         :aria-label="ariaLabel"
         :style="{ ...PLACEMENT[placement], width: width || undefined }"
@@ -234,7 +234,7 @@ const PLACEMENT: Record<Placement, Record<string, string>> = {
       <div
         ref="panel"
         class="atl-menu atl-popover-panel fixed"
-        :class="{ surface }"
+        :class="[{ surface }, surface ? 'atl-cut-overlay' : '']"
         :role="role"
         :aria-label="ariaLabel"
         tabindex="-1"
@@ -291,7 +291,6 @@ const PLACEMENT: Record<Placement, Record<string, string>> = {
 
 .atl-popover-panel.surface {
   background: var(--c-raised);
-  border: 1px solid var(--c-border-strong);
-  border-radius: var(--r-md);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
 }
 </style>
