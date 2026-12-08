@@ -11,8 +11,11 @@ use tokio::io::AsyncWriteExt;
 /// Layout: `{root}/{sha[0..2]}/{sha[2..]}` — the two-character prefix keeps
 /// directory width bounded without deep nesting.
 ///
-/// Writes are atomic: bytes land in a `.tmp` file first, then renamed into
-/// place. Concurrent puts of the same content are idempotent.
+/// Writes are atomic: bytes land in a uniquely named `.tmp` file first, then
+/// renamed into place. Concurrent puts of the same content are idempotent, even
+/// across processes sharing one root: each writer owns its temp file, so none
+/// can truncate or rename another's, and renaming over an existing object
+/// replaces it with identical bytes.
 pub struct DiskAttachmentStore {
     root: PathBuf,
 }
@@ -78,35 +81,16 @@ impl AttachmentStore for DiskAttachmentStore {
                 message: format!("create prefix dir: {e}"),
             })?;
 
-        let tmp_path = dest.with_extension("tmp");
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .await
-            .map_err(|e| DomainError::Internal {
-                message: format!("open tmp file: {e}"),
-            })?;
+        let tmp_path = dest.with_extension(format!("{}.tmp", uuid::Uuid::now_v7().simple()));
+        let written = Self::write_then_rename(&tmp_path, &dest, data).await;
 
-        file.write_all(data)
-            .await
-            .map_err(|e| DomainError::Internal {
-                message: format!("write tmp file: {e}"),
-            })?;
+        if written.is_err()
+            && let Err(e) = tokio::fs::remove_file(&tmp_path).await
+        {
+            tracing::warn!(path = %tmp_path.display(), error = %e, "remove tmp attachment file");
+        }
 
-        file.flush().await.map_err(|e| DomainError::Internal {
-            message: format!("flush tmp file: {e}"),
-        })?;
-
-        drop(file);
-
-        tokio::fs::rename(&tmp_path, &dest)
-            .await
-            .map_err(|e| DomainError::Internal {
-                message: format!("rename tmp to dest: {e}"),
-            })?;
-
+        written?;
         Ok(digest)
     }
 
@@ -140,6 +124,44 @@ impl AttachmentStore for DiskAttachmentStore {
                 message: format!("delete attachment {digest}: {e}"),
             }),
         }
+    }
+}
+
+impl DiskAttachmentStore {
+    async fn write_then_rename(
+        tmp_path: &std::path::Path,
+        dest: &std::path::Path,
+        data: &[u8],
+    ) -> Result<(), DomainError> {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(tmp_path)
+            .await
+            .map_err(|e| DomainError::Internal {
+                message: format!("open tmp file: {e}"),
+            })?;
+
+        file.write_all(data)
+            .await
+            .map_err(|e| DomainError::Internal {
+                message: format!("write tmp file: {e}"),
+            })?;
+
+        file.flush().await.map_err(|e| DomainError::Internal {
+            message: format!("flush tmp file: {e}"),
+        })?;
+
+        drop(file);
+
+        tokio::fs::rename(tmp_path, dest)
+            .await
+            .map_err(|e| DomainError::Internal {
+                message: format!("rename tmp to dest: {e}"),
+            })?;
+
+        Ok(())
     }
 }
 
