@@ -100,22 +100,24 @@ defineExpose({ focus, insertAtCaret, currentMarkdown, unwrapParagraphs });
       @wikilink-query="onWikilinkQuery"
     />
 
-    <div
-      v-if="wikilinkCaret"
-      :style="{
-        position: 'fixed',
-        left: `${wikilinkCaret.left}px`,
-        top: `${wikilinkCaret.top}px`,
-        zIndex: 40,
-      }"
-    >
-      <WikiLinkSuggest
-        ref="suggestRef"
-        :ws="ws"
-        :query="wikilinkQuery"
-        :attachment-owner="attachmentOwner ?? null"
-        @select="onSuggestSelect"
-      />
-    </div>
+    <Teleport to="body">
+      <div
+        v-if="wikilinkCaret"
+        :style="{
+          position: 'fixed',
+          left: `${wikilinkCaret.left}px`,
+          top: `${wikilinkCaret.top}px`,
+          zIndex: 70,
+        }"
+      >
+        <WikiLinkSuggest
+          ref="suggestRef"
+          :ws="ws"
+          :query="wikilinkQuery"
+          :attachment-owner="attachmentOwner ?? null"
+          @select="onSuggestSelect"
+        />
+      </div>
+    </Teleport>
   </div>
 </template>

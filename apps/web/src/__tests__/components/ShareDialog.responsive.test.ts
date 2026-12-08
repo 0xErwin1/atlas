@@ -42,6 +42,7 @@ function setViewportWidth(width: number): void {
 function mountDialog() {
   return mount(ShareDialog, {
     props: { open: true, ws: 'atlas', resourceLabel: 'Doc · note' },
+    global: { stubs: { teleport: true } },
   });
 }
 

@@ -33,6 +33,7 @@ const mountDialog = (props: Partial<InstanceType<typeof ShareDialog>['$props']> 
       visibility: 'workspace',
       ...props,
     },
+    global: { stubs: { teleport: true } },
   });
 
 const member = (type: 'user' | 'api_key', id: string, display: string) => ({

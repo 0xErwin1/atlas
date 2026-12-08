@@ -69,7 +69,7 @@ describe('MoreSheet workspace switcher', () => {
   it('lists workspaces by name with slug fallback and marks the active workspace', () => {
     seedWorkspaces();
 
-    const wrapper = mount(MoreSheet, { props: { open: true } });
+    const wrapper = mount(MoreSheet, { props: { open: true }, global: { stubs: { teleport: true } } });
     const options = wrapper.findAll('[data-workspace-option]');
 
     expect(options.map((option) => option.text())).toEqual(['Atlas HQ', 'personal']);
@@ -80,7 +80,7 @@ describe('MoreSheet workspace switcher', () => {
   it('switches workspace through the shared flow and closes the sheet', async () => {
     const workspace = seedWorkspaces();
     const switchWorkspace = vi.spyOn(workspace, 'switchWorkspace');
-    const wrapper = mount(MoreSheet, { props: { open: true } });
+    const wrapper = mount(MoreSheet, { props: { open: true }, global: { stubs: { teleport: true } } });
 
     await wrapper.get('[data-workspace-option="personal"]').trigger('click');
 
@@ -111,7 +111,7 @@ describe('MoreSheet workspace switcher', () => {
     go.mockImplementation(() => {
       events.push('reload');
     });
-    const wrapper = mount(MoreSheet, { props: { open: true } });
+    const wrapper = mount(MoreSheet, { props: { open: true }, global: { stubs: { teleport: true } } });
 
     await wrapper.get('[data-action="hard-refresh"]').trigger('click');
     expect(events).toEqual([]);
@@ -139,7 +139,7 @@ describe('MoreSheet workspace switcher', () => {
       }),
     );
     setResourceCachePrincipal('user:019ef171-bbcf-7b90-9be6-5dbb382afd08');
-    const wrapper = mount(MoreSheet, { props: { open: true } });
+    const wrapper = mount(MoreSheet, { props: { open: true }, global: { stubs: { teleport: true } } });
 
     await wrapper.get('[data-action="hard-refresh"]').trigger('click');
     await wrapper.findComponent(ConfirmDialog).vm.$emit('confirm');
@@ -174,7 +174,7 @@ describe('MoreSheet workspace switcher', () => {
       }),
     );
     setResourceCachePrincipal('user:019ef171-bbcf-7b90-9be6-5dbb382afd08');
-    const wrapper = mount(MoreSheet, { props: { open: true } });
+    const wrapper = mount(MoreSheet, { props: { open: true }, global: { stubs: { teleport: true } } });
 
     await wrapper.get('[data-action="hard-refresh"]').trigger('click');
     const dialog = wrapper.findComponent(ConfirmDialog);
