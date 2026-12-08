@@ -8,6 +8,7 @@ describe('BottomSheet', () => {
     const wrapper = mount(BottomSheet, {
       props: { open: true },
       slots: { default: () => h('p', 'sheet body') },
+      global: { stubs: { teleport: true } },
     });
 
     expect(wrapper.text()).toContain('sheet body');
@@ -17,6 +18,7 @@ describe('BottomSheet', () => {
     const wrapper = mount(BottomSheet, {
       props: { open: false },
       slots: { default: () => h('p', 'sheet body') },
+      global: { stubs: { teleport: true } },
     });
 
     expect(wrapper.text()).not.toContain('sheet body');
@@ -26,13 +28,14 @@ describe('BottomSheet', () => {
   it('shows the title when provided', () => {
     const wrapper = mount(BottomSheet, {
       props: { open: true, title: 'Details' },
+      global: { stubs: { teleport: true } },
     });
 
     expect(wrapper.text()).toContain('Details');
   });
 
   it('emits close when the backdrop is clicked', async () => {
-    const wrapper = mount(BottomSheet, { props: { open: true } });
+    const wrapper = mount(BottomSheet, { props: { open: true }, global: { stubs: { teleport: true } } });
 
     await wrapper.find('[data-sheet-backdrop]').trigger('click');
 
@@ -40,7 +43,10 @@ describe('BottomSheet', () => {
   });
 
   it('emits close when the close button is clicked', async () => {
-    const wrapper = mount(BottomSheet, { props: { open: true, title: 'Details' } });
+    const wrapper = mount(BottomSheet, {
+      props: { open: true, title: 'Details' },
+      global: { stubs: { teleport: true } },
+    });
 
     await wrapper.find('[data-action="close"]').trigger('click');
 

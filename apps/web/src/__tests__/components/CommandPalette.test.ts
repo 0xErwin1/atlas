@@ -23,6 +23,7 @@ const localActions: LocalAction[] = [
 const mountPalette = () =>
   mount(CommandPalette, {
     props: { ws: 'acme', open: true, actions: localActions },
+    global: { stubs: { teleport: true } },
   });
 
 describe('CommandPalette (REQ-W23/W24)', () => {

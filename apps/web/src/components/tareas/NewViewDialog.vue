@@ -146,153 +146,155 @@ function submit(): void {
 </script>
 
 <template>
-  <div
-    v-if="open"
-    class="fixed inset-0 flex items-center justify-center"
-    style="background-color: var(--c-overlay); z-index: 60;"
-    @click.self="emit('cancel')"
-  >
+  <Teleport to="body">
     <div
-      role="dialog"
-      :aria-label="isEdit ? 'Edit view' : 'New view'"
-      style="width: 440px; max-width: calc(100vw - 32px); background-color: var(--c-panel); border: 1px solid var(--c-border-strong); border-radius: var(--r-lg); overflow: visible;"
+      v-if="open"
+      class="fixed inset-0 flex items-center justify-center"
+      style="background-color: var(--c-overlay); z-index: 60;"
+      @click.self="emit('cancel')"
     >
       <div
-        class="flex items-center"
-        style="gap: 10px; padding: 13px 16px; border-bottom: 1px solid var(--c-border);"
+        role="dialog"
+        :aria-label="isEdit ? 'Edit view' : 'New view'"
+        style="width: 440px; max-width: calc(100vw - 32px); background-color: var(--c-panel); border: 1px solid var(--c-border-strong); border-radius: var(--r-lg); overflow: visible;"
       >
-        <Icon name="layout-list" :size="17" :style="{ color: 'var(--c-foreground)' }" />
         <div
-          class="flex-1 min-w-0"
-          style="font-size: var(--fs-xl); font-weight: var(--fw-bold); color: var(--c-foreground);"
+          class="flex items-center"
+          style="gap: 10px; padding: 13px 16px; border-bottom: 1px solid var(--c-border);"
         >
-          {{ isEdit ? 'Edit view' : 'New view' }}
-        </div>
-        <button
-          type="button"
-          title="Close"
-          aria-label="Close"
-          class="atl-gbtn"
-          style="width: 26px; height: 26px;"
-          @click="emit('cancel')"
-        >
-          <Icon name="x" :size="16" />
-        </button>
-      </div>
-
-      <div class="flex flex-col" style="gap: 16px; padding: 16px;">
-        <FormField
-          v-model="name"
-          label="Name"
-          placeholder="My urgent work"
-          :error="nameError"
-          @keydown.enter.prevent="submit"
-        />
-
-        <div class="atl-nv-field">
-          <span class="atl-nv-label">Assignee</span>
-          <div class="atl-nv-seg">
-            <button
-              v-for="opt in ASSIGNEE_OPTIONS"
-              :key="opt.value"
-              type="button"
-              class="atl-nv-segbtn"
-              :class="{ active: assignee === opt.value }"
-              @click="assignee = opt.value"
-            >
-              {{ opt.label }}
-            </button>
+          <Icon name="layout-list" :size="17" :style="{ color: 'var(--c-foreground)' }" />
+          <div
+            class="flex-1 min-w-0"
+            style="font-size: var(--fs-xl); font-weight: var(--fw-bold); color: var(--c-foreground);"
+          >
+            {{ isEdit ? 'Edit view' : 'New view' }}
           </div>
+          <button
+            type="button"
+            title="Close"
+            aria-label="Close"
+            class="atl-gbtn"
+            style="width: 26px; height: 26px;"
+            @click="emit('cancel')"
+          >
+            <Icon name="x" :size="16" />
+          </button>
         </div>
 
-        <div class="atl-nv-field">
-          <span class="atl-nv-label">Created by</span>
-          <div class="atl-nv-seg">
-            <button
-              v-for="opt in ACTOR_OPTIONS"
-              :key="opt.value"
-              type="button"
-              class="atl-nv-segbtn"
-              :class="{ active: actorType === opt.value }"
-              @click="actorType = opt.value"
-            >
-              {{ opt.label }}
-            </button>
-          </div>
-        </div>
-
-        <div class="atl-nv-field">
-          <span class="atl-nv-label">Priorities</span>
-          <MultiSelect
-            v-model="priorities"
-            :options="PRIORITY_OPTIONS"
-            placeholder="Any priority"
-            icon="flag"
+        <div class="flex flex-col" style="gap: 16px; padding: 16px;">
+          <FormField
+            v-model="name"
+            label="Name"
+            placeholder="My urgent work"
+            :error="nameError"
+            @keydown.enter.prevent="submit"
           />
-        </div>
 
-        <div class="atl-nv-field">
-          <span class="atl-nv-label">Labels</span>
-          <MultiSelect
-            v-model="labels"
-            :options="labelOptions"
-            placeholder="Any label"
-            icon="tag"
-          />
-        </div>
-
-        <div class="atl-nv-field">
-          <span class="atl-nv-label">Sort</span>
-          <Popover placement="bottom-start" block>
-            <template #trigger="{ open: menuOpen, toggle }">
+          <div class="atl-nv-field">
+            <span class="atl-nv-label">Assignee</span>
+            <div class="atl-nv-seg">
               <button
+                v-for="opt in ASSIGNEE_OPTIONS"
+                :key="opt.value"
                 type="button"
-                class="atl-nv-sort"
-                :style="{ borderColor: menuOpen ? 'var(--c-primary)' : 'var(--c-border)' }"
-                @click="toggle"
+                class="atl-nv-segbtn"
+                :class="{ active: assignee === opt.value }"
+                @click="assignee = opt.value"
               >
-                <span>{{ sortLabel }}</span>
-                <Icon
-                  name="chevron-down"
-                  :size="13"
-                  :style="{
-                    flex: '0 0 auto',
-                    color: 'var(--c-muted)',
-                    transform: menuOpen ? 'rotate(180deg)' : 'none',
-                    transition: 'transform 0.1s',
-                  }"
-                />
+                {{ opt.label }}
               </button>
-            </template>
+            </div>
+          </div>
 
-            <template #default="{ close }">
-              <ul role="listbox" style="list-style: none; padding: 3px; min-width: 100%;">
-                <li
-                  v-for="opt in SORT_OPTIONS"
-                  :key="opt.value"
-                  role="option"
-                  :aria-selected="opt.value === sort"
-                  class="atl-nv-sortopt"
-                  :class="{ active: opt.value === sort }"
-                  @click="sort = opt.value, close()"
+          <div class="atl-nv-field">
+            <span class="atl-nv-label">Created by</span>
+            <div class="atl-nv-seg">
+              <button
+                v-for="opt in ACTOR_OPTIONS"
+                :key="opt.value"
+                type="button"
+                class="atl-nv-segbtn"
+                :class="{ active: actorType === opt.value }"
+                @click="actorType = opt.value"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+          </div>
+
+          <div class="atl-nv-field">
+            <span class="atl-nv-label">Priorities</span>
+            <MultiSelect
+              v-model="priorities"
+              :options="PRIORITY_OPTIONS"
+              placeholder="Any priority"
+              icon="flag"
+            />
+          </div>
+
+          <div class="atl-nv-field">
+            <span class="atl-nv-label">Labels</span>
+            <MultiSelect
+              v-model="labels"
+              :options="labelOptions"
+              placeholder="Any label"
+              icon="tag"
+            />
+          </div>
+
+          <div class="atl-nv-field">
+            <span class="atl-nv-label">Sort</span>
+            <Popover placement="bottom-start" block>
+              <template #trigger="{ open: menuOpen, toggle }">
+                <button
+                  type="button"
+                  class="atl-nv-sort"
+                  :style="{ borderColor: menuOpen ? 'var(--c-primary)' : 'var(--c-border)' }"
+                  @click="toggle"
                 >
-                  {{ opt.label }}
-                </li>
-              </ul>
-            </template>
-          </Popover>
-        </div>
-      </div>
+                  <span>{{ sortLabel }}</span>
+                  <Icon
+                    name="chevron-down"
+                    :size="13"
+                    :style="{
+                      flex: '0 0 auto',
+                      color: 'var(--c-muted)',
+                      transform: menuOpen ? 'rotate(180deg)' : 'none',
+                      transition: 'transform 0.1s',
+                    }"
+                  />
+                </button>
+              </template>
 
-      <div
-        class="flex items-center"
-        style="gap: 8px; padding: 12px 16px; border-top: 1px solid var(--c-border); justify-content: flex-end;"
-      >
-        <Btn variant="secondary" @click="emit('cancel')">Cancel</Btn>
-        <Btn variant="primary" @click="submit">{{ isEdit ? 'Save' : 'Create view' }}</Btn>
+              <template #default="{ close }">
+                <ul role="listbox" style="list-style: none; padding: 3px; min-width: 100%;">
+                  <li
+                    v-for="opt in SORT_OPTIONS"
+                    :key="opt.value"
+                    role="option"
+                    :aria-selected="opt.value === sort"
+                    class="atl-nv-sortopt"
+                    :class="{ active: opt.value === sort }"
+                    @click="sort = opt.value, close()"
+                  >
+                    {{ opt.label }}
+                  </li>
+                </ul>
+              </template>
+            </Popover>
+          </div>
+        </div>
+
+        <div
+          class="flex items-center"
+          style="gap: 8px; padding: 12px 16px; border-top: 1px solid var(--c-border); justify-content: flex-end;"
+        >
+          <Btn variant="secondary" @click="emit('cancel')">Cancel</Btn>
+          <Btn variant="primary" @click="submit">{{ isEdit ? 'Save' : 'Create view' }}</Btn>
+        </div>
       </div>
     </div>
-  </div>
+  </Teleport>
 </template>
 
 <style scoped>

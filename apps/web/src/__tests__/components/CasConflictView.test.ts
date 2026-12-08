@@ -16,6 +16,7 @@ const segments: MergeSegment[] = [
 function mountView(props: Partial<{ open: boolean; segments: MergeSegment[] }> = {}) {
   return mount(CasConflictView, {
     props: { open: true, segments, ...props },
+    global: { stubs: { teleport: true } },
   });
 }
 

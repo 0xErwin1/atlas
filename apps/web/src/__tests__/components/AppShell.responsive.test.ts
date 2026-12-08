@@ -19,6 +19,7 @@ function setViewportWidth(width: number): void {
 }
 
 const stubs = {
+  teleport: true,
   AppRail: { template: '<div data-stub="rail" />' },
   ContextSidebar: { template: '<aside data-stub="sidebar"><slot /></aside>' },
   InspectorDock: { template: '<aside data-stub="inspector" />' },

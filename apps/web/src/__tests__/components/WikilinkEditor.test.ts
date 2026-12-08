@@ -44,7 +44,11 @@ function mountEditor() {
   return mount(WikilinkEditor, {
     props: { ws: 'atlas', body: 'hello' },
     global: {
-      stubs: { MarkdownEditor: MarkdownEditorStub, WikiLinkSuggest: WikiLinkSuggestStub },
+      stubs: {
+        teleport: true,
+        MarkdownEditor: MarkdownEditorStub,
+        WikiLinkSuggest: WikiLinkSuggestStub,
+      },
     },
   });
 }

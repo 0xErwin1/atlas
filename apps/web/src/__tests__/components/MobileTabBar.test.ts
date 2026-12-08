@@ -20,7 +20,7 @@ describe('MobileTabBar', () => {
   });
 
   it('renders the four bottom tabs', () => {
-    const wrapper = mount(MobileTabBar);
+    const wrapper = mount(MobileTabBar, { global: { stubs: { teleport: true } } });
 
     for (const tab of ['notes', 'tasks', 'search', 'more']) {
       expect(wrapper.find(`[data-tab="${tab}"]`).exists()).toBe(true);
@@ -29,14 +29,14 @@ describe('MobileTabBar', () => {
 
   it('marks the active tab from the current route', () => {
     currentRoute.name = 'tasks';
-    const wrapper = mount(MobileTabBar);
+    const wrapper = mount(MobileTabBar, { global: { stubs: { teleport: true } } });
 
     expect(wrapper.find('[data-tab="tasks"]').attributes('aria-current')).toBe('page');
     expect(wrapper.find('[data-tab="notes"]').attributes('aria-current')).toBeUndefined();
   });
 
   it('navigates when a nav tab is clicked', async () => {
-    const wrapper = mount(MobileTabBar);
+    const wrapper = mount(MobileTabBar, { global: { stubs: { teleport: true } } });
 
     await wrapper.find('[data-tab="search"]').trigger('click');
 
@@ -44,7 +44,7 @@ describe('MobileTabBar', () => {
   });
 
   it('opens the More sheet without navigating', async () => {
-    const wrapper = mount(MobileTabBar);
+    const wrapper = mount(MobileTabBar, { global: { stubs: { teleport: true } } });
 
     expect(wrapper.text()).not.toContain('Log out');
 

@@ -57,37 +57,38 @@ function onChangeMode(mode: TaskViewMode): void {
 </script>
 
 <template>
-  <div
-    v-if="isModal"
-    class="atl-tv-backdrop"
-    @mousedown.self="emit('close')"
-  >
-    <div class="atl-tv-modal" @mousedown.stop>
-      <TaskDetailHeader
-        :readable-id="task.readable_id"
-        :share-label="shareLabel"
-        show-expand
-        @close="emit('close')"
-        @expand="emit('expand')"
-        @change="onChangeMode"
-        @delete="onDeleteTask"
-      />
-      <div class="atl-tv-modal-body">
-        <div class="atl-tv-scroll" style="flex: 1; padding: 20px 32px;">
-          <TaskBody
-            :task="task"
-            :ws="ws"
-            layout="wide"
-            :show-secondary="false"
-            @open-subtask="(id) => emit('open-subtask', id)"
-          />
+  <Teleport v-if="isModal" to="body">
+    <div
+      class="atl-tv-backdrop"
+      @mousedown.self="emit('close')"
+    >
+      <div class="atl-tv-modal" @mousedown.stop>
+        <TaskDetailHeader
+          :readable-id="task.readable_id"
+          :share-label="shareLabel"
+          show-expand
+          @close="emit('close')"
+          @expand="emit('expand')"
+          @change="onChangeMode"
+          @delete="onDeleteTask"
+        />
+        <div class="atl-tv-modal-body">
+          <div class="atl-tv-scroll" style="flex: 1; padding: 20px 32px;">
+            <TaskBody
+              :task="task"
+              :ws="ws"
+              layout="wide"
+              :show-secondary="false"
+              @open-subtask="(id) => emit('open-subtask', id)"
+            />
+          </div>
+          <aside class="atl-tv-modal-rail">
+            <ActivityComments :ws="ws" :readable-id="task.readable_id" pinned />
+          </aside>
         </div>
-        <aside class="atl-tv-modal-rail">
-          <ActivityComments :ws="ws" :readable-id="task.readable_id" pinned />
-        </aside>
       </div>
     </div>
-  </div>
+  </Teleport>
 
   <aside
     v-else
