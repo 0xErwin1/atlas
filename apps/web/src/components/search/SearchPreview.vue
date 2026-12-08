@@ -52,7 +52,7 @@ const activeTab = ref('preview');
         </span>
       </div>
 
-      <h2 style="font-size: var(--fs-title); font-weight: var(--fw-bold); color: var(--c-foreground); margin: 0 0 8px; line-height: 1.25;">
+      <h2 style="font-size: var(--fs-title); font-weight: var(--fw-bold); color: var(--c-strong); margin: 0 0 8px; line-height: 1.25;">
         {{ hit.title }}
       </h2>
 
@@ -101,8 +101,8 @@ const activeTab = ref('preview');
   margin: 12px 0;
   padding: 10px 12px;
   background: var(--c-raised);
-  border: 1px solid var(--c-border);
-  font-size: var(--fs-base);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-border);
+  font-size: var(--fs-sm);
   line-height: 1.5;
   color: var(--c-muted);
 }

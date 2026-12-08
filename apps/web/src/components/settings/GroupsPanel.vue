@@ -400,7 +400,7 @@ async function confirmDelete(): Promise<void> {
   height: 32px;
   padding: 0 10px;
   background-color: var(--c-input);
-  border: 1px solid var(--c-border);
+  border: 1px solid var(--c-line-2);
 }
 
 .atl-add-member-input input {

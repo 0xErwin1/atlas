@@ -330,7 +330,7 @@ async function signOut(): Promise<void> {
   font-weight: var(--fw-bold);
   letter-spacing: var(--ls-label);
   color: var(--c-muted);
-  border: 1px solid var(--c-border);
+  border: 1px solid var(--c-line-2);
   background: var(--c-background);
   padding: 1px 5px;
   font-family: var(--font-mono);
@@ -344,9 +344,9 @@ async function signOut(): Promise<void> {
 
 .atl-sec-title {
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   color: var(--c-muted);
   margin-bottom: 10px;

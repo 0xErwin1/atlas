@@ -23,7 +23,7 @@ withDefaults(
     >
       <Icon name="refresh-cw" :size="24" />
     </span>
-    <div style="font-size: var(--fs-lg); color: var(--c-muted); font-family: var(--font-mono);">
+    <div style="font-size: var(--fs-sm); color: var(--c-muted); font-family: var(--font-ui);">
       {{ label }}
     </div>
   </div>

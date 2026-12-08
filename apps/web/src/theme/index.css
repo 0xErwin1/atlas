@@ -5,24 +5,37 @@
 
 @theme {
   /* Colors */
+  --color-desk: var(--c-desk);
   --color-background: var(--c-background);
   --color-panel: var(--c-panel);
   --color-raised: var(--c-raised);
   --color-tiles: var(--c-tiles);
+  --color-strong: var(--c-strong);
   --color-foreground: var(--c-foreground);
   --color-muted: var(--c-muted);
   --color-border: var(--c-border);
+  --color-line-2: var(--c-line-2);
+  --color-row-divider: var(--c-row-divider);
+  --color-island-edge: var(--c-island-edge);
+  --color-hover: var(--c-hover);
   --color-selection: var(--c-selection);
 
   --color-primary: var(--c-primary);
   --color-primary-hover: var(--c-primary-hover);
   --color-primary-active: var(--c-primary-active);
   --color-primary-fg: var(--c-primary-fg);
+  --color-primary-fill: var(--c-primary-fill);
+  --color-primary-fill-hover: var(--c-primary-fill-hover);
+  --color-primary-fill-active: var(--c-primary-fill-active);
+  --color-wash-row: var(--c-wash-row);
+  --color-wash-item: var(--c-wash-item);
+  --color-wash-drop: var(--c-wash-drop);
 
   --color-danger: var(--c-danger);
   --color-success: var(--c-success);
   --color-warning: var(--c-warning);
   --color-info: var(--c-info);
+  --color-on-semantic: var(--c-on-semantic);
   --color-secondary: var(--c-secondary);
   --color-secondary-hover: var(--c-secondary-hover);
 
@@ -43,7 +56,10 @@
   --font-ui: var(--font-ui);
   --font-mono: var(--font-mono);
   --font-sans: var(--font-sans);
+  --font-display: var(--font-display);
 
+  --text-keycap: var(--fs-keycap);
+  --text-label: var(--fs-label);
   --text-xs: var(--fs-xs);
   --text-sm: var(--fs-sm);
   --text-base: var(--fs-base);

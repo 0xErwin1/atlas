@@ -1,0 +1,33 @@
+{
+  "arrangement": "grid",
+  "positions": {
+    "system": {
+      "x": 0,
+      "y": 0
+    },
+    "01-notes-dark.html": {
+      "x": 1680,
+      "y": 0
+    },
+    "02-tasks-dark.html": {
+      "x": 3360,
+      "y": 0
+    },
+    "03-settings-dark.html": {
+      "x": 0,
+      "y": 1341
+    },
+    "04-overlays-dark.html": {
+      "x": 1680,
+      "y": 1341
+    },
+    "05-notes-light.html": {
+      "x": 3360,
+      "y": 1341
+    },
+    "06-components.html": {
+      "x": 0,
+      "y": 2365
+    }
+  }
+}

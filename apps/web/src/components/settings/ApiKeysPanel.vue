@@ -631,9 +631,9 @@ function grantedByLabel(g: ApiKeyGrantDto): string | null {
 
 .atl-key-id-label {
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   color: var(--c-muted);
   flex: 0 0 auto;
@@ -677,9 +677,9 @@ function grantedByLabel(g: ApiKeyGrantDto): string | null {
 
 .atl-access-term {
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   color: var(--c-muted);
   flex: 0 0 auto;
@@ -717,9 +717,9 @@ function grantedByLabel(g: ApiKeyGrantDto): string | null {
 
 .atl-manage-label {
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   color: var(--c-muted);
 }

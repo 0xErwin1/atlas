@@ -4,31 +4,41 @@ import Btn, { type BtnVariant } from '@/components/ui/Btn.vue';
 
 const VARIANTS: BtnVariant[] = ['primary', 'secondary', 'ghost', 'danger'];
 
-function styleOf(variant: BtnVariant): string {
-  return mount(Btn, { props: { variant } }).get('button').attributes('style') ?? '';
+function buttonOf(props: Record<string, unknown> = {}) {
+  return mount(Btn, { props }).get('button');
 }
 
 describe('Btn', () => {
-  it.each(VARIANTS)('%s sits on the shared button height with square corners', (variant) => {
-    const style = styleOf(variant);
+  it.each(VARIANTS)('%s is a chamfered control with its variant class', (variant) => {
+    const button = buttonOf({ variant });
 
-    expect(style).toContain('height: var(--h-button)');
-    expect(style).not.toContain('border-radius');
+    expect(button.classes()).toContain('atl-cut-control');
+    expect(button.classes()).toContain(`atl-btn--${variant}`);
+    expect(button.attributes('style')).toBeUndefined();
   });
 
-  // A destructive control has to be distinguishable without relying on hue: the
-  // design gives it a doubled border so it still reads as destructive in
-  // greyscale and on an e-ink panel.
-  it('marks the destructive variant with a doubled border, not just a colour', () => {
-    const style = styleOf('danger');
-
-    expect(style).toContain('border: 2px solid var(--c-danger)');
-    expect(style).toContain('color: var(--c-danger)');
-    expect(style).toContain('background-color: transparent');
+  it('defaults to the secondary variant at the control height', () => {
+    expect(buttonOf().classes()).toEqual(expect.arrayContaining(['atl-btn--secondary', 'atl-btn--md']));
   });
 
-  it('draws label text in the UI family, not the data family', () => {
-    expect(styleOf('secondary')).toContain('font-family: var(--font-ui)');
+  it('uses the large chamfer on the 44px size', () => {
+    const classes = buttonOf({ size: 'lg' }).classes();
+
+    expect(classes).toContain('atl-btn--lg');
+    expect(classes).toContain('atl-cut-button-lg');
+    expect(classes).not.toContain('atl-cut-control');
+  });
+
+  it('marks an icon-only button', () => {
+    expect(buttonOf({ icon: true }).classes()).toContain('atl-btn--icon');
+  });
+
+  it('renders the kbd slot as a keycap area only when provided', () => {
+    expect(mount(Btn).find('.atl-btn-kbds').exists()).toBe(false);
+
+    const withKey = mount(Btn, { slots: { default: 'Save', kbd: '<span class="atl-kbd">Ctrl S</span>' } });
+
+    expect(withKey.get('.atl-btn-kbds .atl-kbd').text()).toBe('Ctrl S');
   });
 
   it('emits click when enabled and stays silent when disabled', async () => {

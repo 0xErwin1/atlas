@@ -355,7 +355,7 @@ watch(sentinel, () => observeSentinel());
   height: 28px;
   padding: 0 8px;
   background: var(--c-input);
-  border: 1px solid var(--c-border);
+  border: 1px solid var(--c-line-2);
   color: var(--c-foreground);
   font-size: var(--fs-sm);
   font-family: var(--font-ui);

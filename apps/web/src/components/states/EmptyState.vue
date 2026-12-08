@@ -28,7 +28,7 @@ withDefaults(
 
 <template>
   <div v-if="compact" data-state="empty" class="atl-empty-compact">
-    <div class="atl-empty-compact-icon"><Icon :name="icon" :size="22" /></div>
+    <div class="atl-empty-compact-icon atl-cut-input"><Icon :name="icon" :size="22" /></div>
     <div class="atl-empty-compact-title">{{ title }}</div>
     <div v-if="hint" class="atl-empty-compact-hint">{{ hint }}</div>
     <div v-if="$slots.actions" class="atl-empty-compact-actions">
@@ -40,7 +40,7 @@ withDefaults(
     v-else-if="framed"
     data-state="empty"
     class="flex flex-col"
-    style="width: 100%; height: 100%; background-color: var(--c-background); border: 1px solid var(--c-border); overflow: hidden;"
+    style="width: 100%; height: 100%; background-color: var(--c-background); box-shadow: inset 0 0 0 var(--bw-thin) var(--c-border); overflow: hidden;"
   >
     <div
       class="flex items-center"
@@ -67,7 +67,7 @@ withDefaults(
       style="flex: 1; gap: 10px; padding: 24px; min-height: 0;"
     >
       <Icon :name="icon" :size="26" :style="{ color: 'var(--c-muted)' }" />
-      <div style="font-size: var(--fs-xl); font-weight: var(--fw-bold); color: var(--c-foreground);">
+      <div style="font-size: var(--fs-xl); font-weight: var(--fw-bold); color: var(--c-strong);">
         {{ title }}
       </div>
       <div v-if="hint" style="font-size: var(--fs-base); color: var(--c-muted);">
@@ -86,7 +86,7 @@ withDefaults(
     style="gap: 10px; padding: 24px; flex: 1; min-height: 0;"
   >
     <Icon :name="icon" :size="26" :style="{ color: 'var(--c-muted)' }" />
-    <div style="font-size: var(--fs-xl); font-weight: var(--fw-bold); color: var(--c-foreground);">
+    <div style="font-size: var(--fs-xl); font-weight: var(--fw-bold); color: var(--c-strong);">
       {{ title }}
     </div>
     <div
@@ -113,7 +113,8 @@ withDefaults(
   justify-content: center;
   text-align: center;
   padding: 54px 20px;
-  border: 1px dashed var(--c-border);
+  background: var(--c-background);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-border);
 }
 
 .atl-empty-compact-icon {
@@ -122,20 +123,19 @@ withDefaults(
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--c-muted);
-  background: var(--c-raised);
-  border: 1px solid var(--c-border);
+  color: var(--c-primary);
+  background: var(--c-wash-item);
   margin-bottom: 14px;
 }
 
 .atl-empty-compact-title {
-  font-size: var(--fs-lg);
-  font-weight: var(--fw-semibold);
-  color: var(--c-foreground);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-bold);
+  color: var(--c-strong);
 }
 
 .atl-empty-compact-hint {
-  font-size: var(--fs-base);
+  font-size: var(--fs-xs);
   color: var(--c-muted);
   margin-top: 5px;
   max-width: 320px;

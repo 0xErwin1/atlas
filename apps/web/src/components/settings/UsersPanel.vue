@@ -761,9 +761,9 @@ async function confirmDisable(): Promise<void> {
 
 .atl-manage-label {
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   color: var(--c-muted);
 }

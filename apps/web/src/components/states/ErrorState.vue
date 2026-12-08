@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
+import Btn from '@/components/ui/Btn.vue';
 import Icon from '@/components/ui/Icon.vue';
 
 const props = withDefaults(
@@ -73,7 +74,7 @@ const diagnostics = computed(() => {
     v-if="framed"
     data-state="error"
     class="flex flex-col"
-    style="width: 100%; height: 100%; background-color: var(--c-background); border: 1px solid var(--c-border); overflow: hidden;"
+    style="width: 100%; height: 100%; background-color: var(--c-background); box-shadow: inset 0 0 0 var(--bw-thin) var(--c-border); overflow: hidden;"
   >
     <div
       class="flex items-center"
@@ -100,78 +101,38 @@ const diagnostics = computed(() => {
       style="flex: 1; gap: 12px; padding: 24px; min-height: 0;"
     >
       <div
-        class="text-left"
-        style="
-          width: 340px;
-          max-width: 100%;
-          background-color: var(--c-banner-err-bg);
-          border: 1px solid color-mix(in srgb, var(--c-danger) 50%, transparent);
-          border-radius: var(--r-md);
-          padding: 11px 13px;
-        "
+        class="atl-cut-input text-left"
+        style="width: 340px; max-width: 100%; background-color: var(--c-banner-err-bg); box-shadow: inset 0 0 0 var(--bw-thin) color-mix(in srgb, var(--c-danger) 32%, transparent); padding: 10px 12px;"
       >
         <div
           class="flex items-center"
-          style="gap: 8px; font-size: var(--fs-lg); font-weight: var(--fw-bold); color: var(--c-banner-err-fg); margin-bottom: 5px;"
+          style="gap: 8px; font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--c-strong); margin-bottom: 4px;"
         >
-          <Icon name="triangle-alert" :size="15" />
+          <Icon name="triangle-alert" :size="15" style="color: var(--c-danger);" />
           {{ title }}
         </div>
         <div
-          style="font-size: var(--fs-base); color: var(--c-banner-err-fg); opacity: 0.92; line-height: 1.45; margin-bottom: 7px;"
+          style="font-size: var(--fs-xs); color: var(--c-foreground); line-height: 1.45; margin-bottom: 7px;"
         >
           {{ message }}
         </div>
         <div
           v-if="diagnostics"
-          style="font-size: var(--fs-xs); font-family: var(--font-mono); color: var(--c-banner-err-fg); opacity: 0.7;"
+          style="font-size: var(--fs-label); font-family: var(--font-mono); color: var(--c-muted);"
         >
           {{ diagnostics }}
         </div>
       </div>
 
       <div class="flex" style="gap: 8px;">
-        <button
-          type="button"
-          data-action="retry"
-          class="inline-flex items-center justify-center gap-1 cursor-pointer select-none"
-          style="
-            height: var(--h-button);
-            padding: 0 10px;
-            border-radius: var(--r-md);
-            border: 1px solid transparent;
-            background-color: var(--c-primary);
-            color: var(--c-primary-fg);
-            font-family: var(--font-mono);
-            font-size: var(--fs-sm);
-            font-weight: var(--fw-medium);
-          "
-          @click="emit('retry')"
-        >
-          <Icon name="refresh-cw" :size="14" />
-          Retry
-        </button>
-        <button
-          v-if="requestId"
-          type="button"
-          data-action="copy"
-          class="inline-flex items-center justify-center gap-1 cursor-pointer select-none"
-          style="
-            height: var(--h-button);
-            padding: 0 10px;
-            border-radius: var(--r-md);
-            border: 1px solid var(--c-border);
-            background: transparent;
-            color: var(--c-foreground);
-            font-family: var(--font-mono);
-            font-size: var(--fs-sm);
-            font-weight: var(--fw-medium);
-          "
-          @click="copyError"
-        >
-          <Icon :name="copied ? 'check' : 'copy'" :size="14" />
-          {{ copied ? 'Copied' : 'Copy error' }}
-        </button>
+        <Btn variant="primary" data-action="retry" @click="emit('retry')">
+<Icon name="refresh-cw" :size="14" />
+Retry
+</Btn>
+        <Btn v-if="requestId" data-action="copy" @click="copyError">
+<Icon :name="copied ? 'check' : 'copy'" :size="14" />
+{{ copied ? 'Copied' : 'Copy error' }}
+</Btn>
       </div>
     </div>
   </div>
@@ -183,78 +144,38 @@ const diagnostics = computed(() => {
     style="gap: 12px; padding: 24px; flex: 1; min-height: 0;"
   >
     <div
-      class="text-left"
-      style="
-        width: 340px;
-        max-width: 100%;
-        background-color: var(--c-banner-err-bg);
-        border: 1px solid color-mix(in srgb, var(--c-danger) 50%, transparent);
-        border-radius: var(--r-md);
-        padding: 11px 13px;
-      "
+      class="atl-cut-input text-left"
+      style="width: 340px; max-width: 100%; background-color: var(--c-banner-err-bg); box-shadow: inset 0 0 0 var(--bw-thin) color-mix(in srgb, var(--c-danger) 32%, transparent); padding: 10px 12px;"
     >
       <div
         class="flex items-center"
-        style="gap: 8px; font-size: var(--fs-lg); font-weight: var(--fw-bold); color: var(--c-banner-err-fg); margin-bottom: 5px;"
+        style="gap: 8px; font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--c-strong); margin-bottom: 4px;"
       >
-        <Icon name="triangle-alert" :size="15" />
+        <Icon name="triangle-alert" :size="15" style="color: var(--c-danger);" />
         {{ title }}
       </div>
       <div
-        style="font-size: var(--fs-base); color: var(--c-banner-err-fg); opacity: 0.92; line-height: 1.45; margin-bottom: 7px;"
+        style="font-size: var(--fs-xs); color: var(--c-foreground); line-height: 1.45; margin-bottom: 7px;"
       >
         {{ message }}
       </div>
       <div
         v-if="diagnostics"
-        style="font-size: var(--fs-xs); font-family: var(--font-mono); color: var(--c-banner-err-fg); opacity: 0.7;"
+        style="font-size: var(--fs-label); font-family: var(--font-mono); color: var(--c-muted);"
       >
         {{ diagnostics }}
       </div>
     </div>
 
     <div class="flex" style="gap: 8px;">
-      <button
-        type="button"
-        data-action="retry"
-        class="inline-flex items-center justify-center gap-1 cursor-pointer select-none"
-        style="
-          height: var(--h-button);
-          padding: 0 10px;
-          border-radius: var(--r-md);
-          border: 1px solid transparent;
-          background-color: var(--c-primary);
-          color: var(--c-primary-fg);
-          font-family: var(--font-mono);
-          font-size: var(--fs-sm);
-          font-weight: var(--fw-medium);
-        "
-        @click="emit('retry')"
-      >
-        <Icon name="refresh-cw" :size="14" />
-        Retry
-      </button>
-      <button
-        v-if="requestId"
-        type="button"
-        data-action="copy"
-        class="inline-flex items-center justify-center gap-1 cursor-pointer select-none"
-        style="
-          height: var(--h-button);
-          padding: 0 10px;
-          border-radius: var(--r-md);
-          border: 1px solid var(--c-border);
-          background: transparent;
-          color: var(--c-foreground);
-          font-family: var(--font-mono);
-          font-size: var(--fs-sm);
-          font-weight: var(--fw-medium);
-        "
-        @click="copyError"
-      >
-        <Icon :name="copied ? 'check' : 'copy'" :size="14" />
-        {{ copied ? 'Copied' : 'Copy error' }}
-      </button>
+      <Btn variant="primary" data-action="retry" @click="emit('retry')">
+<Icon name="refresh-cw" :size="14" />
+Retry
+</Btn>
+      <Btn v-if="requestId" data-action="copy" @click="copyError">
+<Icon :name="copied ? 'check' : 'copy'" :size="14" />
+{{ copied ? 'Copied' : 'Copy error' }}
+</Btn>
     </div>
   </div>
 </template>

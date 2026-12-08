@@ -33,15 +33,16 @@ defineProps<{ title: string; subtitle?: string }>();
 }
 
 .atl-panel-title {
-  font-size: var(--fs-lg);
+  font-size: var(--fs-title);
   font-weight: var(--fw-bold);
-  color: var(--c-foreground);
+  line-height: var(--lh-tight);
+  color: var(--c-strong);
 }
 
 .atl-panel-sub {
   font-size: var(--fs-sm);
   color: var(--c-muted);
-  margin-top: 3px;
+  margin-top: 6px;
 }
 
 .atl-panel-head-actions {

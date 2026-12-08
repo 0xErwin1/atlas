@@ -24,14 +24,9 @@ defineEmits<{
   <button
     type="button"
     class="atl-card atl-task-card flex flex-col text-left w-full cursor-grab select-none"
+    :class="{ on: selected }"
     :data-readable-id="task.readable_id"
-    :style="{
-      gap: '7px',
-      padding: '9px 10px',
-      backgroundColor: selected ? 'var(--c-selected, var(--c-raised))' : 'var(--c-raised)',
-      border: `1px solid ${selected ? 'var(--c-primary)' : 'var(--c-border)'}`,
-      boxShadow: selected ? 'inset 0 0 0 1px var(--c-primary)' : 'none',
-    }"
+    :style="{ gap: '7px', padding: '9px 10px', border: 'none' }"
     @click="$emit('select', task.readable_id)"
     @dblclick="$emit('open', task.readable_id)"
     @contextmenu.prevent="$emit('menu', task.readable_id, $event)"
@@ -40,8 +35,8 @@ defineEmits<{
       style="
         font-size: var(--fs-base);
         font-weight: var(--fw-medium);
-        line-height: 1.35;
-        color: var(--c-foreground);
+        line-height: 1.3;
+        color: var(--c-strong);
       "
     >
       {{ task.title }}
@@ -59,7 +54,8 @@ defineEmits<{
       <span
         style="
           font-family: var(--font-mono);
-          font-size: var(--fs-xs);
+          font-size: var(--fs-label);
+          font-weight: var(--fw-medium);
           color: var(--c-muted);
         "
       >

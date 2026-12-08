@@ -646,9 +646,9 @@ watch(ws, (slug) => {
 .atl-field-label {
   display: block;
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   color: var(--c-muted);
   margin-bottom: 5px;
@@ -727,15 +727,15 @@ watch(ws, (slug) => {
   width: 34px;
   height: 20px;
   padding: 0;
-  border: 1px solid var(--c-border);
+  border: 1px solid var(--c-line-2);
   background: var(--c-input);
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s;
 }
 
 .atl-switch--on {
-  background: var(--c-primary);
-  border-color: var(--c-primary);
+  background: var(--c-primary-fill);
+  border-color: var(--c-primary-fill);
 }
 
 .atl-switch:disabled {
@@ -761,9 +761,9 @@ watch(ws, (slug) => {
 
 .atl-deliveries-head {
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   color: var(--c-muted);
   margin-bottom: 8px;
@@ -855,7 +855,7 @@ watch(ws, (slug) => {
   align-items: center;
   padding: 0 11px;
   background: var(--c-background);
-  border: 1px solid var(--c-border);
+  border: 1px solid var(--c-line-2);
   font-family: var(--font-mono);
   font-size: var(--fs-base);
   color: var(--c-foreground);

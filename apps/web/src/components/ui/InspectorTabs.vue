@@ -61,6 +61,7 @@ const iconOnly = computed(() => props.tabs.length > 1 && props.tabs.every((tab) 
 }
 
 .atl-itab {
+  position: relative;
   height: var(--h-tab);
   padding: 0 9px;
   border: none;
@@ -72,20 +73,30 @@ const iconOnly = computed(() => props.tabs.length > 1 && props.tabs.every((tab) 
 }
 
 .atl-itab:hover {
-  color: var(--c-foreground);
+  background: var(--c-hover);
+  color: var(--c-strong);
 }
 
 .atl-itab.on {
   font-weight: var(--fw-bold);
-  color: var(--c-foreground);
-  box-shadow: inset 0 -2px 0 var(--c-primary);
+  color: var(--c-strong);
+}
+
+.atl-itab.on::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: -1px;
+  left: 0;
+  height: var(--bw-emphasis);
+  background: var(--c-primary);
 }
 
 .atl-itab.icon-cell {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
+  width: 32px;
   padding: 0;
   color: var(--c-muted);
 }

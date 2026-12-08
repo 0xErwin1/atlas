@@ -27,6 +27,12 @@ describe('Row', () => {
     expect(wrapper.get('.atl-row').attributes('style')).toContain('height: var(--h-row)');
   });
 
+  it('uses the tree row height when dense', () => {
+    const wrapper = mount(Row, { props: { label: 'Tree child', dense: true } });
+
+    expect(wrapper.get('.atl-row').attributes('style')).toContain('height: var(--h-tree-row)');
+  });
+
   it('supports a local indentation step override', () => {
     const wrapper = mount(Row, { props: { label: 'Tree child', depth: 1, depthStep: 20 } });
 

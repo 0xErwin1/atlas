@@ -25,12 +25,16 @@ const sparkleSize = computed(() => (props.size <= 18 ? 11 : 13));
     :style="{
       width: `${size}px`,
       height: `${size}px`,
-      backgroundColor: agent ? 'var(--c-agent-bg)' : 'var(--c-raised)',
-      border: agent ? '1px solid var(--c-agent-border)' : '1px solid var(--c-border)',
-      fontFamily: 'var(--font-mono)',
+      borderRadius: 'var(--r-full)',
+      backgroundColor: agent
+        ? 'var(--c-agent-bg)'
+        : 'color-mix(in srgb, var(--c-primary) 26%, var(--c-raised))',
+      boxShadow: agent ? 'inset 0 0 0 1px var(--c-agent-border)' : '0 0 0 1.5px var(--c-raised)',
+      fontFamily: 'var(--font-ui)',
       fontSize: `${fontSize}px`,
       fontWeight: 700,
-      color: agent ? 'var(--c-agent)' : 'var(--c-foreground)',
+      letterSpacing: '0.02em',
+      color: agent ? 'var(--c-agent)' : 'var(--c-strong)',
       lineHeight: '1',
     }"
   >

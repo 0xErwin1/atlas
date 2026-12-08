@@ -186,7 +186,7 @@ function clear(close: () => void): void {
     <template #trigger="{ open, toggle }">
       <button
         type="button"
-        class="atl-dp-trigger"
+        class="atl-dp-trigger atl-cut-input"
         :class="{ 'atl-dp-placeholder': !hasValue }"
         data-dp-trigger
         :disabled="disabled"
@@ -274,16 +274,20 @@ function clear(close: () => void): void {
   height: var(--h-input);
   padding: 0 10px;
   background-color: var(--c-input);
-  border: 1px solid var(--c-border);
-  border-radius: var(--r-md);
-  color: var(--c-foreground);
-  font-size: var(--fs-base);
+  border: none;
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  color: var(--c-strong);
+  font-size: var(--fs-field);
   cursor: pointer;
   text-align: left;
 }
 
+.atl-dp-trigger:focus-visible {
+  box-shadow: var(--shadow-ring);
+}
+
 .atl-dp-trigger:disabled {
-  opacity: 0.55;
+  opacity: var(--opacity-disabled);
   cursor: not-allowed;
 }
 
@@ -324,7 +328,7 @@ function clear(close: () => void): void {
 .atl-dp-month {
   font-size: var(--fs-sm);
   font-weight: var(--fw-semibold);
-  color: var(--c-foreground);
+  color: var(--c-strong);
 }
 
 .atl-dp-nav {
@@ -334,15 +338,14 @@ function clear(close: () => void): void {
   width: 26px;
   height: 26px;
   border: none;
-  border-radius: var(--r-sm);
   background: transparent;
   color: var(--c-muted);
   cursor: pointer;
 }
 
 .atl-dp-nav:hover {
-  background: var(--c-selection);
-  color: var(--c-foreground);
+  background: var(--c-hover);
+  color: var(--c-strong);
 }
 
 .atl-dp-weekdays,
@@ -360,8 +363,9 @@ function clear(close: () => void): void {
   align-items: center;
   justify-content: center;
   height: 24px;
+  font-family: var(--font-mono);
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-medium);
   color: var(--c-muted);
 }
 
@@ -375,7 +379,6 @@ function clear(close: () => void): void {
   justify-content: center;
   height: 30px;
   border: none;
-  border-radius: var(--r-sm);
   background: transparent;
   color: var(--c-foreground);
   font-size: var(--fs-sm);
@@ -383,7 +386,8 @@ function clear(close: () => void): void {
 }
 
 .atl-dp-day:hover {
-  background: var(--c-selection);
+  background: var(--c-hover);
+  color: var(--c-strong);
 }
 
 .atl-dp-day--today {
@@ -393,7 +397,7 @@ function clear(close: () => void): void {
 
 .atl-dp-day--selected,
 .atl-dp-day--selected:hover {
-  background: var(--c-primary);
+  background: var(--c-primary-fill);
   color: var(--c-primary-fg);
 }
 

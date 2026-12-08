@@ -55,7 +55,7 @@ async function confirmNewWorkspace(name: string): Promise<void> {
         :aria-expanded="open"
         @click="toggle"
       >
-        <span class="atl-ws-switch-name truncate">{{ label }}</span>
+        <span class="atl-label accent truncate">{{ label }}</span>
         <Icon
           name="chevron-down"
           :size="12"
@@ -111,20 +111,15 @@ async function confirmNewWorkspace(name: string): Promise<void> {
   min-width: 0;
   max-width: 100%;
   height: var(--h-row);
-  padding: 0 6px;
+  padding: 0;
   border: none;
   background: transparent;
-  color: var(--c-foreground);
+  color: var(--c-muted);
   cursor: pointer;
 }
 
 .atl-ws-switch:hover {
-  background: var(--c-raised);
-}
-
-.atl-ws-switch-name {
-  font-size: var(--fs-base);
-  font-weight: var(--fw-bold);
+  color: var(--c-strong);
 }
 
 .atl-ws-menu {
@@ -134,9 +129,9 @@ async function confirmNewWorkspace(name: string): Promise<void> {
 
 .atl-ws-menu-label {
   padding: 6px 10px 5px;
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
   text-transform: uppercase;
   color: var(--c-muted);
@@ -166,7 +161,7 @@ async function confirmNewWorkspace(name: string): Promise<void> {
 }
 
 .atl-ws-item:hover {
-  background: var(--c-raised);
+  background: var(--c-hover);
 }
 
 .atl-ws-item.on {

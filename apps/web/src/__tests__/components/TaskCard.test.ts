@@ -34,12 +34,12 @@ describe('TaskCard (Linear-style selection)', () => {
     expect(wrapper.emitted('open')).toEqual([['AB-1']]);
   });
 
-  it('uses the accent border when selected', () => {
+  it('marks the selected card with the accent selection class', () => {
     const plain = mount(TaskCard, { props: { task: task(), selected: false } });
     const picked = mount(TaskCard, { props: { task: task(), selected: true } });
 
-    expect(plain.attributes('style')).toContain('var(--c-border)');
-    expect(picked.attributes('style')).toContain('var(--c-primary)');
+    expect(plain.classes()).not.toContain('on');
+    expect(picked.classes()).toContain('on');
   });
 
   it('renders a chip per label', () => {

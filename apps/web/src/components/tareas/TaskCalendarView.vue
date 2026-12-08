@@ -339,9 +339,9 @@ const unscheduled = computed<TaskSummaryDto[]>(() =>
   align-items: center;
   padding: 0 8px;
   font-size: 10.5px;
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   color: var(--c-muted);
   border-right: 1px solid var(--c-border);
@@ -422,7 +422,7 @@ const unscheduled = computed<TaskSummaryDto[]>(() =>
 .atl-cal-daynum.today {
   font-weight: var(--fw-bold);
   color: var(--c-primary-fg);
-  background: var(--c-primary);
+  background: var(--c-primary-fill);
 }
 
 .atl-cal-chip {
@@ -470,9 +470,9 @@ const unscheduled = computed<TaskSummaryDto[]>(() =>
 
 .atl-cal-unsched-label {
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   color: var(--c-muted);
 }

@@ -3,7 +3,7 @@ import { onBeforeUnmount, ref } from 'vue';
 import WorkspaceSwitcher from '@/components/shell/WorkspaceSwitcher.vue';
 
 const SIDEBAR_MIN = 218;
-const SIDEBAR_DEFAULT = 218;
+const SIDEBAR_DEFAULT = 290;
 const SIDEBAR_MAX = 480;
 const SIDEBAR_STEP = 16;
 
@@ -73,7 +73,10 @@ onBeforeUnmount(finishResize);
 </script>
 
 <template>
+  <!-- The island is clipped to its chamfer, so the resize handle lives on this
+       unclipped wrapper to stay grabbable beyond the island's edge. -->
   <aside
+    class="atl-sidebar"
     :style="{
       width: `${sidebarWidth}px`,
       flexGrow: 0,
@@ -81,43 +84,26 @@ onBeforeUnmount(finishResize);
       minWidth: `${SIDEBAR_MIN}px`,
       maxWidth: `${SIDEBAR_MAX}px`,
       flexShrink: 0,
-      backgroundColor: 'var(--c-panel)',
-      borderRight: '1px solid var(--c-border)',
-      height: '100%',
-      display: 'flex',
-      flexDirection: 'column',
-      overflow: 'hidden',
-      position: 'relative',
     }"
   >
-    <div
-      class="flex items-center"
-      style="
-        height: var(--h-header);
-        padding: 0 6px 0 6px;
-        gap: 8px;
-        border-bottom: 1px solid var(--c-border);
-        flex-shrink: 0;
-      "
-    >
-      <div class="flex-1 min-w-0">
-        <WorkspaceSwitcher />
+    <div class="atl-island atl-cut-card atl-sidebar-island">
+      <div class="atl-sidebar-bar">
+        <div class="flex-1 min-w-0">
+          <WorkspaceSwitcher />
+        </div>
+
+        <div class="atl-sidebar-actions">
+          <slot name="header-actions" />
+        </div>
       </div>
 
-      <div class="flex items-center" style="gap: 2px;">
-        <slot name="header-actions" />
+      <div class="flex-1 min-h-0 overflow-hidden">
+        <slot />
       </div>
-    </div>
 
-    <div class="flex-1 min-h-0 overflow-hidden">
-      <slot />
-    </div>
-
-    <div
-      v-if="$slots.footer"
-      style="border-top: 1px solid var(--c-border); padding: 8px; flex-shrink: 0;"
-    >
-      <slot name="footer" />
+      <div v-if="$slots.footer" class="atl-sidebar-footer">
+        <slot name="footer" />
+      </div>
     </div>
 
     <div
@@ -136,10 +122,65 @@ onBeforeUnmount(finishResize);
 </template>
 
 <style scoped>
+.atl-sidebar {
+  position: relative;
+  display: flex;
+  height: 100%;
+}
+
+.atl-sidebar-island {
+  flex: 1;
+}
+
+.atl-sidebar-bar {
+  display: flex;
+  flex: 0 0 var(--shell-sidebar-bar);
+  align-items: center;
+  gap: 8px;
+  height: var(--shell-sidebar-bar);
+  padding: 0 8px 0 16px;
+}
+
+.atl-sidebar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Header actions are raised, chamfered icon buttons whatever the host passes in. */
+.atl-sidebar-actions :deep(.atl-gbtn) {
+  width: var(--h-button);
+  height: var(--h-button);
+  padding: 0;
+  background: var(--c-secondary);
+  color: var(--c-muted);
+  clip-path: polygon(
+    var(--cut-control) 0,
+    100% 0,
+    100% calc(100% - var(--cut-control)),
+    calc(100% - var(--cut-control)) 100%,
+    0 100%,
+    0 var(--cut-control)
+  );
+}
+
+.atl-sidebar-actions :deep(.atl-gbtn:hover) {
+  background: var(--c-secondary-hover);
+  color: var(--c-strong);
+}
+
+.atl-sidebar-footer {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  min-height: var(--shell-sidebar-bar);
+  padding: 0 8px;
+}
+
 .atl-sidebar-resize-handle {
   position: absolute;
   top: 0;
-  right: -4px;
+  right: calc(var(--shell-gap) / -2 - 4px);
   bottom: 0;
   z-index: 1;
   width: 8px;

@@ -2,6 +2,7 @@
 import { computed, useSlots } from 'vue';
 import AppRail from '@/components/shell/AppRail.vue';
 import ContextSidebar from '@/components/shell/ContextSidebar.vue';
+import DesktopFrame from '@/components/shell/DesktopFrame.vue';
 import GlobalDialogs from '@/components/shell/GlobalDialogs.vue';
 import InspectorSurface from '@/components/shell/InspectorSurface.vue';
 import MobileTabBar from '@/components/shell/MobileTabBar.vue';
@@ -90,11 +91,7 @@ const showMainOnMobile = computed(() => props.mobileDetail || !hasSidebar.value)
     <GlobalDialogs />
   </div>
 
-  <div
-    v-else
-    class="flex"
-    style="height: 100vh; overflow: hidden; background-color: var(--c-background);"
-  >
+  <DesktopFrame v-else>
     <AppRail />
 
     <ContextSidebar v-if="!ui.sidebarCollapsed">
@@ -107,25 +104,29 @@ const showMainOnMobile = computed(() => props.mobileDetail || !hasSidebar.value)
       </template>
     </ContextSidebar>
 
-    <main
-      class="flex flex-col flex-1 min-w-0 overflow-hidden"
-      style="background-color: var(--c-background);"
-    >
-      <slot />
-    </main>
+    <div class="atl-island atl-cut-card flex-1">
+      <div class="flex flex-1 min-h-0">
+        <main
+          class="flex flex-col flex-1 min-w-0 overflow-hidden"
+          style="background-color: var(--c-background);"
+        >
+          <slot />
+        </main>
 
-    <InspectorSurface v-if="hasInspector">
-      <template #panel="{ tab }">
-        <slot :name="`inspector-${tab}`" :tab="tab">
-          <EmptyState
-            icon="panel-right"
-            title="Nothing to show"
-            hint="This panel has no content for the current view."
-          />
-        </slot>
-      </template>
-    </InspectorSurface>
+        <InspectorSurface v-if="hasInspector">
+          <template #panel="{ tab }">
+            <slot :name="`inspector-${tab}`" :tab="tab">
+              <EmptyState
+                icon="panel-right"
+                title="Nothing to show"
+                hint="This panel has no content for the current view."
+              />
+            </slot>
+          </template>
+        </InspectorSurface>
+      </div>
+    </div>
 
     <GlobalDialogs />
-  </div>
+  </DesktopFrame>
 </template>

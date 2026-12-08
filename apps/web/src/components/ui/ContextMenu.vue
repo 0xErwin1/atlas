@@ -47,7 +47,7 @@ function hasChildren(item: MenuItem): boolean {
 const left = computed(() => `${Math.max(8, Math.min(props.x, window.innerWidth - props.width - 8))}px`);
 
 const top = computed(() => {
-  const height = props.items.reduce((h, it) => h + (it.sep === true ? 9 : it.header === true ? 24 : 28), 8);
+  const height = props.items.reduce((h, it) => h + (it.sep === true ? 9 : it.header === true ? 26 : 30), 8);
   return `${Math.max(8, Math.min(props.y, window.innerHeight - height - 8))}px`;
 });
 
@@ -87,7 +87,7 @@ useOverlayEscape(
     <div
       v-if="open"
       id="atl-context-menu"
-      class="atl-menu"
+      class="atl-menu atl-cut-overlay"
       role="menu"
       :style="{
         position: 'fixed',
@@ -95,7 +95,7 @@ useOverlayEscape(
         left,
         width: `${width}px`,
         background: 'var(--c-raised)',
-        border: '1px solid var(--c-border-strong)',
+        boxShadow: 'inset 0 0 0 var(--bw-thin) var(--c-line-2)',
         padding: '4px 0',
         fontFamily: 'var(--font-ui)',
         zIndex: 200,
@@ -109,7 +109,8 @@ useOverlayEscape(
         />
         <div
           v-else-if="item.header"
-          style="font-family: var(--font-mono); font-size: var(--fs-label); font-weight: var(--fw-semibold); letter-spacing: var(--ls-label); text-transform: uppercase; color: var(--c-muted); padding: 6px 10px 4px;"
+          class="atl-label"
+          style="padding: 8px 14px 4px;"
         >
           {{ item.label }}
         </div>
@@ -139,7 +140,7 @@ useOverlayEscape(
 
           <div
             v-if="openSub === i"
-            class="atl-submenu"
+            class="atl-submenu atl-cut-overlay"
             role="menu"
             :style="{
               position: 'absolute',
@@ -149,7 +150,7 @@ useOverlayEscape(
               maxHeight: '60vh',
               overflowY: 'auto',
               background: 'var(--c-raised)',
-              border: '1px solid var(--c-border)',
+              boxShadow: 'inset 0 0 0 var(--bw-thin) var(--c-line-2)',
               padding: '4px 0',
               zIndex: 201,
             }"
@@ -162,7 +163,8 @@ useOverlayEscape(
               />
               <div
                 v-else-if="child.header"
-                style="font-family: var(--font-mono); font-size: var(--fs-label); font-weight: var(--fw-semibold); letter-spacing: var(--ls-label); text-transform: uppercase; color: var(--c-muted); padding: 6px 10px 4px;"
+                class="atl-label"
+          style="padding: 8px 14px 4px;"
               >
                 {{ child.label }}
               </div>
@@ -206,7 +208,7 @@ useOverlayEscape(
             <span
               v-for="(k, ki) in item.kbd"
               :key="ki"
-              style="min-width: 16px; padding: 0 4px; text-align: center; border: 1px solid var(--c-border); border-radius: var(--r-sm); background: var(--c-panel); color: var(--c-muted); font-family: var(--font-mono); font-size: var(--fs-label); line-height: 16px;"
+              class="atl-kbd"
             >
               {{ k }}
             </span>

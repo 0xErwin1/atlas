@@ -58,10 +58,7 @@ function onInput(event: Event) {
     <!-- `control` overrides the default text input with an arbitrary control
          (Dropdown, DatePicker, …) inside the same label/helper/error shell. -->
     <slot name="control">
-      <div
-        class="atl-field-box"
-        :style="{ borderColor: error ? 'var(--c-danger)' : 'var(--c-border)' }"
-      >
+      <div class="atl-field-box atl-cut-input" :class="{ 'atl-field-box--error': error }">
         <input
           :id="id"
           :value="modelValue"
@@ -105,12 +102,9 @@ function onInput(event: Event) {
 
 .atl-field-label {
   display: block;
-  font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
-  letter-spacing: var(--ls-label);
-  font-family: var(--font-mono);
-  text-transform: uppercase;
-  color: var(--c-muted);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  color: var(--c-foreground);
   margin-bottom: 5px;
 }
 
@@ -121,8 +115,11 @@ function onInput(event: Event) {
   height: var(--h-input);
   padding: 0 4px 0 10px;
   background-color: var(--c-input);
-  border: 1px solid var(--c-border);
-  border-radius: var(--r-md);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+}
+
+.atl-field-box--error {
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-danger);
 }
 
 .atl-field-box:focus-within {
@@ -135,8 +132,8 @@ function onInput(event: Event) {
   background: transparent;
   border: none;
   outline: none;
-  color: var(--c-foreground);
-  font-size: var(--fs-base);
+  color: var(--c-strong);
+  font-size: var(--fs-field);
 }
 
 .atl-field-input:focus-visible {
@@ -148,7 +145,7 @@ function onInput(event: Event) {
 }
 
 .atl-field-input:disabled {
-  opacity: 0.55;
+  opacity: var(--opacity-disabled);
   cursor: not-allowed;
 }
 

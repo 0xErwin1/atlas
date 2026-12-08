@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 /**
- * The Ayu palette that Blueprint replaced, as it was written by hand inside
+ * The Ayu palette (and the Blueprint background that followed it), as it was written by hand inside
  * component styles. Tokens covered these values everywhere they were used
  * through `var(--c-…)`; these are the copies that a theme swap cannot reach.
  */
@@ -14,7 +14,7 @@ const RETIRED = [
   /rgba\(\s*170,\s*217,\s*76/i,
   /rgba\(\s*240,\s*113,\s*120/i,
   /rgba\(\s*210,\s*166,\s*255/i,
-  /#(FFB454|B3B1AD|0A0E14|F07178|AAD94C|59C2FF|D2A6FF|95E6CB|5C6773|1F2430|273747|151E2B|0F1419|111823)\b/i,
+  /#(FFB454|B3B1AD|0A0E14|F07178|AAD94C|59C2FF|D2A6FF|95E6CB|5C6773|1F2430|273747|151E2B|0F1419|111823|0B1015)\b/i,
 ];
 
 /**
@@ -65,13 +65,14 @@ describe('floating surfaces', () => {
  * copy shows as a flash of the old theme on every cold start.
  */
 describe('pre-paint background', () => {
+  // The Bolt desk, dark and light: what every theme paints behind the islands.
   it.each([
-    ['index.html', 'index.html'],
-    ['the desktop window', '../desktop/src-tauri/tauri.conf.json'],
-  ])('%s paints the Blueprint background', (_name, file) => {
+    ['index.html', 'index.html', ['#050507', '#E6E1E9']],
+    ['the desktop window', '../desktop/src-tauri/tauri.conf.json', ['#050507']],
+  ])('%s paints the Bolt desk', (_name, file, desks) => {
     const source = readFileSync(resolve(process.cwd(), file), 'utf8');
 
-    expect(source.toUpperCase()).toContain('#0B1015');
+    for (const desk of desks) expect(source.toUpperCase()).toContain(desk);
     for (const pattern of RETIRED) {
       expect(pattern.test(source), `${file} still carries a retired colour`).toBe(false);
     }

@@ -16,6 +16,8 @@ const props = withDefaults(
     lock?: boolean;
     right?: string | null;
     disabled?: boolean;
+    /** Tree row height (26px) instead of the standard row height (28px). */
+    dense?: boolean;
     /** Overrides the icon color; when unset the icon follows the active/muted default. */
     iconColor?: string;
     /** Show a kebab (⋯) button on hover that emits `menu` to open a context menu. */
@@ -36,6 +38,7 @@ const props = withDefaults(
     lock: false,
     right: null,
     disabled: false,
+    dense: false,
     iconColor: undefined,
     menu: false,
     menuIcon: 'more-horizontal',
@@ -60,22 +63,20 @@ const iconColor = computed(() => props.iconColor ?? (props.active ? 'var(--c-pri
   <div class="atl-row-wrap">
   <button
     type="button"
-    class="atl-row flex items-center w-full text-left"
+    class="atl-row atl-row-main flex items-center w-full text-left"
     :class="{ on: active }"
     :disabled="disabled"
     :aria-current="active ? 'true' : undefined"
     :style="`
       gap: 6px;
-      height: var(--h-row);
+      height: var(${dense ? '--h-tree-row' : '--h-row'});
       padding-left: ${paddingLeft};
       padding-right: 8px;
       border: none;
       cursor: ${disabled ? 'default' : 'pointer'};
-      background: ${active ? 'var(--c-selection)' : 'transparent'};
-      box-shadow: ${active ? 'inset 2px 0 0 var(--c-primary)' : 'none'};
-      color: ${labelColor};
+      color: ${active ? 'var(--c-strong)' : labelColor};
       font-size: var(--fs-base);
-      font-weight: ${active ? 'var(--fw-semibold)' : 'var(--fw-medium)'};
+      font-weight: var(--fw-medium);
       user-select: none;
     `"
     @click="$emit('click', $event)"
@@ -146,6 +147,26 @@ const iconColor = computed(() => props.iconColor ?? (props.active ? 'var(--c-pri
   position: relative;
 }
 
+/* Selected: 2px accent bar on the left edge over the item wash. */
+.atl-row-main {
+  position: relative;
+}
+
+.atl-row-main.on {
+  background: var(--c-wash-item);
+}
+
+.atl-row-main.on::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: var(--bw-emphasis);
+  background: var(--c-primary);
+  pointer-events: none;
+}
+
 .atl-row-kebab {
   position: absolute;
   right: 6px;
@@ -160,7 +181,6 @@ const iconColor = computed(() => props.iconColor ?? (props.active ? 'var(--c-pri
   border: none;
   background: var(--c-panel);
   color: var(--c-muted);
-  border-radius: var(--r-sm);
   cursor: pointer;
   opacity: 0;
 }
@@ -179,6 +199,6 @@ const iconColor = computed(() => props.iconColor ?? (props.active ? 'var(--c-pri
 
 .atl-row-kebab:hover {
   background: var(--c-raised);
-  color: var(--c-foreground);
+  color: var(--c-strong);
 }
 </style>

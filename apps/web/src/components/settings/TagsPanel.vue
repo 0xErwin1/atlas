@@ -308,8 +308,8 @@ async function confirmDelete(): Promise<void> {
 
 .atl-section-head {
   font-size: var(--fs-label);
-  font-weight: var(--fw-bold);
-  font-family: var(--font-mono);
+  font-weight: var(--fw-label);
+  font-stretch: var(--stretch-display);
   text-transform: uppercase;
   letter-spacing: var(--ls-label);
   color: var(--c-muted);

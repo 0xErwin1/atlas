@@ -1032,9 +1032,9 @@ async function onChecklistPromote(itemId: string, columnId: string): Promise<voi
 }
 
 .atl-tv-section-label {
-  font-family: var(--font-mono);
+  font-stretch: var(--stretch-display);
   font-size: var(--fs-label);
-  font-weight: var(--fw-semibold);
+  font-weight: var(--fw-label);
   letter-spacing: var(--ls-label);
   text-transform: uppercase;
   color: var(--c-muted);

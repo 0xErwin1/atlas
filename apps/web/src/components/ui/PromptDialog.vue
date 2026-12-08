@@ -94,45 +94,43 @@ useOverlayEscape(
       style="background: var(--c-overlay); z-index: 300;"
       @mousedown.self="emit('cancel')"
     >
-      <div
-        ref="dialogRef"
-        role="dialog"
-        aria-modal="true"
-        :aria-labelledby="titleId"
-        :style="{
-          width: '380px',
-          maxWidth: 'calc(100vw - 32px)',
-          background: 'var(--c-raised)',
-          border: '1px solid var(--c-border-strong)',
-          padding: '18px 18px 16px',
-          fontFamily: 'var(--font-ui)',
-        }"
-        @keydown="trapFocus"
-      >
-        <h2
-          :id="titleId"
-          style="font-size: var(--fs-lg); font-weight: var(--fw-semibold); color: var(--c-foreground); margin: 0 0 12px;"
+      <div class="atl-dialog-float" style="width: 380px; max-width: calc(100vw - 32px);">
+        <div
+          ref="dialogRef"
+          role="dialog"
+          aria-modal="true"
+          :aria-labelledby="titleId"
+          class="atl-dialog-frame atl-cut-modal"
+          @keydown="trapFocus"
         >
-          {{ title }}
-        </h2>
+          <div class="atl-dialog-island atl-cut-card">
+            <h2
+              :id="titleId"
+              style="font-size: var(--fs-lg); font-weight: var(--fw-bold); line-height: 1.3; color: var(--c-strong); margin: 0 0 12px;"
+            >
+              {{ title }}
+            </h2>
 
-        <DatePicker v-if="inputType === 'date'" v-model="value" />
-        <input
-          v-else
-          ref="inputRef"
-          v-model="value"
-          :type="inputType"
-          :placeholder="placeholder"
-          :aria-invalid="error ? 'true' : undefined"
-          :aria-describedby="error ? errorId : undefined"
-          class="atl-prompt-input"
-          @keydown.enter.prevent="emit('confirm', value)"
-        />
-        <p v-if="error" :id="errorId" role="alert" class="atl-prompt-error">{{ error }}</p>
+            <DatePicker v-if="inputType === 'date'" v-model="value" />
+            <input
+              v-else
+              ref="inputRef"
+              v-model="value"
+              :type="inputType"
+              :placeholder="placeholder"
+              :aria-invalid="error ? 'true' : undefined"
+              :aria-describedby="error ? errorId : undefined"
+              class="atl-prompt-input atl-cut-input"
+              :class="{ 'atl-prompt-input--error': error }"
+              @keydown.enter.prevent="emit('confirm', value)"
+            />
+            <p v-if="error" :id="errorId" role="alert" class="atl-prompt-error">{{ error }}</p>
+          </div>
 
-        <div class="flex justify-end" style="gap: 8px; margin-top: 18px;">
-          <Btn variant="secondary" @click="emit('cancel')">Cancel</Btn>
-          <Btn variant="primary" @click="emit('confirm', value)">{{ confirmLabel }}</Btn>
+          <div class="flex justify-end" style="gap: 8px; padding: 10px 0 2px;">
+            <Btn variant="secondary" @click="emit('cancel')">Cancel</Btn>
+            <Btn variant="primary" @click="emit('confirm', value)">{{ confirmLabel }}</Btn>
+          </div>
         </div>
       </div>
     </div>
@@ -140,21 +138,42 @@ useOverlayEscape(
 </template>
 
 <style scoped>
+.atl-dialog-float {
+  filter: drop-shadow(0 18px 40px rgba(0, 0, 0, 0.5));
+}
+
+.atl-dialog-frame {
+  padding: 8px;
+  background: var(--c-desk);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  font-family: var(--font-ui);
+}
+
+.atl-dialog-island {
+  padding: 18px 18px 20px;
+  background: var(--c-panel);
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-island-edge);
+}
+
 .atl-prompt-input {
   width: 100%;
-  height: 34px;
+  height: var(--h-input);
   padding: 0 10px;
-  background: var(--c-panel);
-  border: 1px solid var(--c-border);
-  border-radius: var(--r-md);
+  background: var(--c-input);
+  border: none;
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
   font-family: var(--font-ui);
-  font-size: var(--fs-sm);
-  color: var(--c-foreground);
+  font-size: var(--fs-field);
+  color: var(--c-strong);
   outline: none;
 }
 
 .atl-prompt-input:focus {
-  border-color: var(--c-primary);
+  box-shadow: var(--shadow-ring);
+}
+
+.atl-prompt-input--error {
+  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-danger);
 }
 
 .atl-prompt-error {
