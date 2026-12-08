@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use metrics_exporter_prometheus::PrometheusBuilder;
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use support::path::api_url;
 use tower::ServiceExt;
 use tracing::field::{Field, Visit};
@@ -357,6 +358,28 @@ async fn a_v1_allow_without_a_v2_grant_is_counted_and_logged_as_a_mismatch() {
         .expect("create document");
     let slug = document.slug.expect("a created document has a slug");
     let token = owner_client.token().expect("owner token").to_string();
+
+    // Access dual-write gave the owner V2 grants when the workspace and
+    // project were created, so V2 would agree. Reproduce the drift this test
+    // is about (V1 allows, V2 holds nothing for the workspace) by revoking
+    // those V2 grants (this test owns its database) out of band, as a divergence between the two stores
+    // would leave them.
+    db.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM custos.grants_v2 WHERE target LIKE 'acta::%'",
+            [],
+        ))
+        .await
+        .expect("revoke the dual-written V2 grants");
+    db.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM acta.workspace_members",
+            [],
+        ))
+        .await
+        .expect("drop the dual-written membership projection");
 
     let state = AppState::for_test(db.conn().clone())
         .await
