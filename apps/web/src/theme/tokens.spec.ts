@@ -312,6 +312,21 @@ describe('typography', () => {
     expect(dark['--font-code']).toContain('JetBrains Mono');
   });
 
+  it('reads note bodies in IBM Plex Sans, heavier on dark than on light', () => {
+    expect(dark['--font-prose']).toContain('IBM Plex Sans');
+    expect(dark['--fw-prose']).toBe('450');
+    expect(light['--fw-prose']).toBe('400');
+  });
+
+  it('declares IBM Plex Sans as one variable face per subset', () => {
+    const faces = [...css.matchAll(/@font-face\s*{[^}]*}/g)].map((m) => m[0]);
+    const plex = faces.filter((face) => face.includes("'IBM Plex Sans'"));
+    expect(plex).toHaveLength(2);
+    for (const face of plex) {
+      expect(face).toContain('font-weight: 100 700');
+    }
+  });
+
   it('self-hosts every face', () => {
     const faces = [...css.matchAll(/@font-face\s*{[^}]*}/g)].map((m) => m[0]);
     expect(faces.length).toBeGreaterThan(0);
@@ -330,7 +345,8 @@ describe('typography', () => {
     expect(archivo[0]).toContain('font-stretch: 62% 125%');
     expect(mono).toHaveLength(1);
     expect(mono[0]).toContain('font-weight: 100 800');
-    expect(faces).toHaveLength(2);
+    // Archivo, JetBrains Mono and the two IBM Plex Sans subsets for note bodies.
+    expect(faces).toHaveLength(4);
   });
 
   it('ships a licence beside every font file and no retired face', () => {
@@ -338,8 +354,9 @@ describe('typography', () => {
     const files = readdirSync(dir);
     expect(files).toContain('Archivo-OFL.txt');
     expect(files).toContain('JetBrainsMono-OFL.txt');
-    expect(files.filter((f) => /plex/i.test(f))).toEqual([]);
-    expect(css).not.toMatch(/plex/i);
+    expect(files).toContain('IBMPlex-OFL.txt');
+    expect(files.filter((f) => /plexmono/i.test(f))).toEqual([]);
+    expect(css).not.toMatch(/IBM Plex Mono/);
   });
 });
 

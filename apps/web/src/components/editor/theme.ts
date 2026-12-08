@@ -17,14 +17,15 @@ export const atlasMarkdownThemeSpec: Record<string, Record<string, string>> = {
   '&': {
     color: 'var(--c-foreground)',
     backgroundColor: 'transparent',
-    fontFamily: 'var(--font-ui)',
+    fontFamily: 'var(--font-prose)',
+    fontWeight: 'var(--fw-prose)',
     fontSize: 'var(--fs-lg)',
   },
   '&.cm-focused': {
     outline: 'none',
   },
   '.cm-scroller': {
-    fontFamily: 'var(--font-ui)',
+    fontFamily: 'var(--font-prose)',
     lineHeight: 'var(--lh-relaxed)',
   },
   '.cm-content': {
