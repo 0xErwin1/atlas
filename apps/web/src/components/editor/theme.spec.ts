@@ -21,9 +21,10 @@ const CODE_RULES = [
 ];
 
 describe('markdown editor theme', () => {
-  it('sets prose in the UI family', () => {
-    expect(rule('&').fontFamily).toBe('var(--font-ui)');
-    expect(rule('.cm-scroller').fontFamily).toBe('var(--font-ui)');
+  it('sets prose in the reading family at the reading weight', () => {
+    expect(rule('&').fontFamily).toBe('var(--font-prose)');
+    expect(rule('&').fontWeight).toBe('var(--fw-prose)');
+    expect(rule('.cm-scroller').fontFamily).toBe('var(--font-prose)');
   });
 
   it.each(CODE_RULES)('keeps %s in the data family', (selector) => {

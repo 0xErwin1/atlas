@@ -7,7 +7,8 @@
    the same file at `font-stretch: 125%`, which Bolt calls "Archivo Expanded".
    JetBrains Mono is the data face (ids, counts, values, key hints, code).
    Both are self-hosted, latin subset: the production CSP allows no external
-   font host. Licences: src/assets/fonts/{Archivo,JetBrainsMono}-OFL.txt */
+   font host. Note bodies read in IBM Plex Sans (variable, one face per
+   subset). Licences: src/assets/fonts/{Archivo,JetBrainsMono,IBMPlex}-OFL.txt */
 
 @font-face {
   font-family: 'Archivo';
@@ -28,6 +29,29 @@
   src: url('../assets/fonts/jetbrains-mono-latin-wght-normal.woff2') format('woff2-variations');
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308,
     U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: 'IBM Plex Sans';
+  font-weight: 100 700;
+  font-stretch: 100%;
+  font-style: normal;
+  font-display: swap;
+  src: url('../assets/fonts/IBMPlexSans-Variable-latin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308,
+    U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: 'IBM Plex Sans';
+  font-weight: 100 700;
+  font-stretch: 100%;
+  font-style: normal;
+  font-display: swap;
+  src: url('../assets/fonts/IBMPlexSans-Variable-latin-ext.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+    U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F,
+    U+A720-A7FF;
 }
 
 :root {
@@ -137,6 +161,9 @@
   --font-display: 'Archivo', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, monospace;
   --font-code: 'JetBrains Mono', ui-monospace, monospace;
+  /* Long-form note text reads in IBM Plex Sans; the interface stays in
+     Archivo with the rest of the Bolt family. */
+  --font-prose: 'IBM Plex Sans', system-ui, sans-serif;
   --stretch-display: 125%;
 
   /* Font sizes (Bolt default density) */
@@ -158,6 +185,9 @@
   --fw-semibold: 700;
   --fw-bold: 700;
   --fw-label: 800;
+  /* Light strokes on a dark ground read thinner, so dark prose runs the
+     variable Plex face slightly heavier than light. */
+  --fw-prose: 450;
 
   /* Line heights */
   --lh-tight: 1.2;
@@ -298,4 +328,6 @@
   --c-scrollbar-hover: rgba(59, 55, 64, 0.36);
 
   --c-banner-err-bg: color-mix(in srgb, var(--c-danger) 14%, transparent);
+
+  --fw-prose: 400;
 }
