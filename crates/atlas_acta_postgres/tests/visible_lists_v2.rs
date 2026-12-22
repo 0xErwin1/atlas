@@ -594,9 +594,10 @@ async fn v2_search_under_all_matches_the_v1_search_that_sees_everything() {
     db.teardown().await.expect("teardown");
 }
 
-/// A folder whose chain never reaches a root folder, through a cycle or a
-/// chain deeper than the walk follows, has no path: rule predicates hide it,
-/// as Acta's provider reports it missing. `All` still lists it, since the
+/// A folder whose chain never reaches a root folder (a cycle) or whose path
+/// has more than 64 nodes (chain folder 62 sits under the workspace, the
+/// project and 63 folders) has no path: rule predicates hide it, as Acta's
+/// provider reports it missing. `All` still lists it, since the
 /// V1 liveness it shares does not require a root.
 #[tokio::test]
 async fn a_folder_without_a_reachable_root_is_hidden_under_rules() {
@@ -637,11 +638,11 @@ async fn a_folder_without_a_reachable_root_is_hidden_under_rules() {
     let under_rules = v2_all_pages(&db, &tree, "folders", &workspace_grant, 200).await;
     let under_all = v2_all_pages(&db, &tree, "folders", &ListVisibility::All, 200).await;
 
-    for hidden in [cycle_a, cycle_b, chain[64], chain[65]] {
+    for hidden in [cycle_a, cycle_b, chain[62], chain[65]] {
         assert!(!under_rules.contains(&hidden), "{hidden} has no path");
         assert!(under_all.contains(&hidden), "{hidden} is live");
     }
-    for shown in [chain[0], chain[63], tree.fa, tree.fb, tree.fc] {
+    for shown in [chain[0], chain[61], tree.fa, tree.fb, tree.fc] {
         assert!(under_rules.contains(&shown), "{shown} reaches its root");
     }
 

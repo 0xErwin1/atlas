@@ -46,9 +46,8 @@
 //!   grant inside the workspace lists nothing through V1, while V2 lists the
 //!   rows the grant covers.
 //!
-//! The members set is resolved by a harness provider reading
-//! `acta.workspace_memberships`, the source Acta's own provider (E7-S1b)
-//! answers from once it registers. An agent key's V2 ceiling is left
+//! The members set is resolved by Acta's own provider (E7-S1b) over
+//! Postgres, as the server composes it. An agent key's V2 ceiling is left
 //! unrestricted: mapping its V1 scopes to V2 actions is E7-S2's; the key
 //! carries every read scope so V1's scope check never refuses it.
 
@@ -64,21 +63,22 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use atlas_acta::actor::{Actor, UserAttributionId, WorkspaceCtx};
 use atlas_acta::entities::documents::NewDocument;
 use atlas_acta::ids::{BoardId, FolderId, ProjectId, WorkspaceId};
 use atlas_acta::ports::documents::{DocumentRepo, FolderPresence};
 use atlas_acta::ports::workspace_core::ProjectRepo;
+use atlas_acta::provider::ActaResourceProvider;
 use atlas_acta::search::{SearchQuery, SearchSort, TypeSet};
 use atlas_acta_postgres::repos::documents::PgDocumentRepo;
+use atlas_acta_postgres::repos::resource_store::PgActaResourceStore;
 use atlas_acta_postgres::repos::search::PgSearchRepo;
 use atlas_acta_postgres::repos::visible_lists::{Page, PgVisibleListRepo};
 use atlas_api::dtos::boards_tasks::WorkspaceTaskQueryParams;
 use atlas_client::{AtlasClient, ClientError};
-use atlas_core::capabilities::{CapabilityError, ProviderCatalog, ResourceFacts, ResourceProvider};
-use atlas_core::ids::{ActionId, PrincipalSetId, ResourceRef};
+use atlas_core::ids::{ActionId, PrincipalSetId};
 use atlas_core::principal::Principal as V1Principal;
+use atlas_core::registry::ComponentId;
 use atlas_core::visibility::ListVisibility;
 use atlas_custos::WorkspaceScope;
 use atlas_custos::authorize::{
@@ -102,79 +102,12 @@ use atlas_server::auth::tokens::{generate_api_key, hash_token};
 use atlas_server::authz::v2_service::{TokioSleeper, validation_catalog};
 use atlas_server::persistence::repos::PgProjectRepo;
 use atlas_server::state::AppState;
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, FromQueryResult, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, FromQueryResult, Statement};
 use uuid::Uuid;
 
 const LIMITS: [u32; 3] = [1, 2, 50];
 
 type Service = AuthorizationService<PgAuthorizationFactsStore, PgGroupMembershipSource>;
-
-// ---------------------------------------------------------------------------
-// The members-set provider
-// ---------------------------------------------------------------------------
-
-/// Answers `acta::workspace::<id>::members` from `acta.workspace_memberships`,
-/// every role, as canonical principal text. Nothing else is asked of it.
-struct MembersProvider {
-    conn: DatabaseConnection,
-}
-
-#[derive(Debug, FromQueryResult)]
-struct MemberRow {
-    user_id: Uuid,
-}
-
-#[async_trait]
-impl ResourceProvider for MembersProvider {
-    async fn validate_ref(&self, _resource: &ResourceRef) -> Result<bool, CapabilityError> {
-        Err(CapabilityError::unavailable("parity harness provider"))
-    }
-
-    async fn path_of(&self, _resource: &ResourceRef) -> Result<Vec<ResourceRef>, CapabilityError> {
-        Err(CapabilityError::unavailable("parity harness provider"))
-    }
-
-    async fn ancestors(
-        &self,
-        _resource: &ResourceRef,
-    ) -> Result<Vec<ResourceRef>, CapabilityError> {
-        Err(CapabilityError::unavailable("parity harness provider"))
-    }
-
-    async fn members_of(
-        &self,
-        set: &PrincipalSetId,
-    ) -> Result<Vec<atlas_core::ids::PrincipalId>, CapabilityError> {
-        let workspace = Uuid::parse_str(set.scope().id())
-            .map_err(|_| CapabilityError::not_found(set.to_string()))?;
-        let rows = MemberRow::find_by_statement(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT user_id FROM acta.workspace_memberships WHERE workspace_id = $1",
-            [workspace.into()],
-        ))
-        .all(&self.conn)
-        .await
-        .map_err(|error| CapabilityError::unavailable(error.to_string()))?;
-
-        rows.into_iter()
-            .map(|row| {
-                atlas_core::ids::PrincipalId::new(&row.user_id.to_string())
-                    .map_err(|error| CapabilityError::unavailable(error.to_string()))
-            })
-            .collect()
-    }
-
-    async fn catalog(&self) -> Result<ProviderCatalog, CapabilityError> {
-        Err(CapabilityError::unavailable("parity harness provider"))
-    }
-
-    async fn resource_facts(
-        &self,
-        _resources: &[ResourceRef],
-    ) -> Result<Vec<ResourceFacts>, CapabilityError> {
-        Err(CapabilityError::unavailable("parity harness provider"))
-    }
-}
 
 // ---------------------------------------------------------------------------
 // The seeded world
@@ -770,11 +703,27 @@ async fn seed_world() -> World {
     }
 }
 
+/// Acta's own provider over Postgres, publishing the registry's Acta
+/// declaration: it answers the workspace `members` set.
+fn acta_provider(world: &World) -> ActaResourceProvider<PgActaResourceStore> {
+    let acta = ComponentId::new("acta")
+        .ok()
+        .and_then(|id| world.state.registry.get(&id))
+        .expect("the registry declares acta");
+
+    ActaResourceProvider::new(
+        PgActaResourceStore {
+            conn: world.db.conn().clone(),
+        },
+        &acta.authorization,
+    )
+}
+
 fn service(world: &World, deny_mode: DenyMode) -> Service {
     let conn = world.db.conn().clone();
 
     AuthorizationService::new(
-        ProviderSet::new().with("acta", Arc::new(MembersProvider { conn: conn.clone() })),
+        ProviderSet::new().with("acta", Arc::new(acta_provider(world))),
         PgAuthorizationFactsStore { conn: conn.clone() },
         PgGroupMembershipSource { conn },
         Arc::new(TokioSleeper),
