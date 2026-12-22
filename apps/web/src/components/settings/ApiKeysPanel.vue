@@ -487,7 +487,7 @@ function grantedByLabel(g: ApiKeyGrantDto): string | null {
                   <Icon name="globe" :size="12" />
                   Global — every workspace you can reach (editor)
                 </span>
-                <span v-else-if="!grantsLoading.isLoading(k.id)" class="atl-access-summary">
+                <span v-else-if="keyGrants[k.id] !== undefined" class="atl-access-summary">
                   {{ accessSummary(k.id) }}
                 </span>
               </div>
@@ -520,7 +520,7 @@ function grantedByLabel(g: ApiKeyGrantDto): string | null {
               </div>
             </div>
 
-            <div v-if="grantsLoading.isLoading(k.id)" class="atl-grants-loading">
+            <div v-if="keyGrants[k.id] === undefined && grantsLoading.isLoading(k.id)" class="atl-grants-loading">
               Loading access&hellip;
             </div>
 
