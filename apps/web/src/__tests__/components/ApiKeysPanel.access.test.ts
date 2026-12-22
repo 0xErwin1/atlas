@@ -9,6 +9,7 @@ vi.mock('@/api/wrapper', () => ({
 
 import ApiKeysPanel from '@/components/settings/ApiKeysPanel.vue';
 import { type ApiKeyDto, type ApiKeyGrantDto, useApiKeysStore } from '@/stores/apiKeys';
+import { useUiStore } from '@/stores/ui';
 import { useWorkspaceStore } from '@/stores/workspace';
 
 const KEY = {
@@ -31,7 +32,7 @@ const workspaceGrant = (slug: string, role: string): ApiKeyGrantDto =>
 const WorkspaceAccessEditor = defineComponent({
   name: 'WorkspaceAccessEditor',
   props: ['workspaces', 'roles', 'options'],
-  emits: ['assign', 'remove'],
+  emits: ['assign', 'assignMany', 'remove'],
   template: '<div data-wsa />',
 });
 
@@ -108,5 +109,57 @@ describe('ApiKeysPanel workspace access', () => {
     await flushPromises();
 
     expect(wrapper.find('[data-wsa]').exists()).toBe(true);
+  });
+});
+
+describe('ApiKeysPanel bulk workspace access', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    vi.clearAllMocks();
+  });
+
+  async function setup() {
+    const mounted = await mountExpanded();
+    useWorkspaceStore().adminWorkspaces = [
+      { slug: 'ws-a', name: 'Alpha' },
+      { slug: 'ws-b', name: 'Bravo' },
+    ] as unknown as ReturnType<typeof useWorkspaceStore>['adminWorkspaces'];
+    mounted.loadGrants.mockClear();
+    const set = vi.spyOn(mounted.keys, 'setKeyWorkspaceRole').mockResolvedValue(true);
+    const banner = vi.spyOn(useUiStore(), 'showBanner');
+    const assignMany = async () => {
+      mounted.wrapper.findComponent(WorkspaceAccessEditor).vm.$emit('assignMany', ['ws-a', 'ws-b'], 'viewer');
+      await flushPromises();
+    };
+
+    return { ...mounted, set, banner, assignMany };
+  }
+
+  it('grants each selected workspace, then reloads the grants once', async () => {
+    const { wrapper, loadGrants, set, banner, assignMany } = await setup();
+
+    await assignMany();
+
+    expect(set.mock.calls).toEqual([
+      [KEY.id, 'ws-a', 'viewer'],
+      [KEY.id, 'ws-b', 'viewer'],
+    ]);
+    expect(loadGrants).toHaveBeenCalledTimes(1);
+    expect(banner.mock.calls).toEqual([['Access updated', 'success']]);
+    expect(wrapper.find('[data-wsa]').exists()).toBe(true);
+  });
+
+  it('names the failed workspaces on partial failure', async () => {
+    const { keys, loadGrants, set, banner, assignMany } = await setup();
+    set.mockImplementationOnce(async () => {
+      keys.error = 'Not allowed';
+      return false;
+    });
+
+    await assignMany();
+
+    expect(set).toHaveBeenCalledTimes(2);
+    expect(loadGrants).toHaveBeenCalledTimes(1);
+    expect(banner.mock.calls).toEqual([["Couldn't update access for Alpha: Not allowed", 'error']]);
   });
 });

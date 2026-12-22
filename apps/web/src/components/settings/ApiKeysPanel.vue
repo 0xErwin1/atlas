@@ -4,9 +4,12 @@ import { z } from 'zod';
 import ExpandableRow from '@/components/settings/ExpandableRow.vue';
 import PanelHeader from '@/components/settings/PanelHeader.vue';
 import RowAction from '@/components/settings/RowAction.vue';
-import ScopeGrid from '@/components/settings/ScopeGrid.vue';
+import ScopeGrid, { ALL_SCOPES } from '@/components/settings/ScopeGrid.vue';
 import SettingsTable from '@/components/settings/SettingsTable.vue';
-import WorkspaceAccessEditor, { type RoleOption } from '@/components/settings/WorkspaceAccessEditor.vue';
+import WorkspaceAccessEditor, {
+  assignEach,
+  type RoleOption,
+} from '@/components/settings/WorkspaceAccessEditor.vue';
 import EmptyState from '@/components/states/EmptyState.vue';
 import AgentBadge from '@/components/ui/AgentBadge.vue';
 import Btn from '@/components/ui/Btn.vue';
@@ -244,6 +247,20 @@ async function onKeyWsAssign(keyId: string, slug: string, role: string): Promise
   }
 }
 
+async function onKeyWsAssignMany(keyId: string, slugs: string[], role: string): Promise<void> {
+  const failure = await assignEach(
+    slugs,
+    wsStore.adminWorkspaces,
+    (slug) => keysStore.setKeyWorkspaceRole(keyId, slug, role),
+    () => keysStore.error,
+  );
+
+  await loadGrants(keyId);
+
+  if (failure === null) ui.showBanner('Access updated', 'success');
+  else ui.showBanner(failure, 'error');
+}
+
 async function onKeyWsRemove(keyId: string, slug: string): Promise<void> {
   const target = grantsFor(keyId).find((g) => g.resource_kind === 'workspace' && g.workspace_slug === slug);
   if (target === undefined) return;
@@ -323,6 +340,27 @@ async function onToggleGlobal(key: ApiKeyDto): Promise<void> {
   globalPending.value = { ...globalPending.value, [key.id]: false };
 
   if (!ok && keysStore.error) ui.showBanner(keysStore.error, 'error');
+}
+
+function hasFullAccess(key: ApiKeyDto): boolean {
+  return key.is_global && ALL_SCOPES.every((scope) => key.scopes.includes(scope));
+}
+
+async function onToggleFullAccess(key: ApiKeyDto): Promise<void> {
+  if (globalPending.value[key.id] === true) return;
+
+  const turnOn = !hasFullAccess(key);
+
+  globalPending.value = { ...globalPending.value, [key.id]: true };
+
+  const ok = turnOn
+    ? await keysStore.setKeyFullAccess(key.id, [...ALL_SCOPES])
+    : await keysStore.setKeyGlobal(key.id, false);
+
+  globalPending.value = { ...globalPending.value, [key.id]: false };
+
+  if (ok && turnOn) scopeEdits.value = { ...scopeEdits.value, [key.id]: [...ALL_SCOPES] };
+  else if (!ok && keysStore.error) ui.showBanner(keysStore.error, 'error');
 }
 
 async function copyKeyId(id: string): Promise<void> {
@@ -500,6 +538,15 @@ function grantedByLabel(g: ApiKeyGrantDto): string | null {
                 copy="Reaches every workspace you can reach, capped at editor. The agent never exceeds your own permissions."
                 @update:model-value="onToggleGlobal(k)"
               />
+
+              <ToggleSwitch
+                :model-value="hasFullAccess(k)"
+                :disabled="globalPending[k.id] === true"
+                label="Full access"
+                aria-label="Full access"
+                copy="Global reach plus every capability. Still capped at editor. Turning it off removes global reach and keeps the capabilities."
+                @update:model-value="onToggleFullAccess(k)"
+              />
             </div>
 
             <div class="atl-manage-block" data-scopes-block>
@@ -541,6 +588,7 @@ function grantedByLabel(g: ApiKeyGrantDto): string | null {
                   :roles="wsRolesFor(k.id)"
                   :options="wsAccessOptions"
                   @assign="(slug, role) => onKeyWsAssign(k.id, slug, role)"
+                  @assign-many="(slugs, role) => onKeyWsAssignMany(k.id, slugs, role)"
                   @remove="(slug) => onKeyWsRemove(k.id, slug)"
                 />
               </div>

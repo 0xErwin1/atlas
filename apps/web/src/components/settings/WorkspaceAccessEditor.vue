@@ -1,9 +1,4 @@
-<script setup lang="ts">
-import { computed, ref } from 'vue';
-import ConfirmDialog from '@/components/ui/ConfirmDialog.vue';
-import Dropdown, { type DropdownOption } from '@/components/ui/Dropdown.vue';
-import Icon from '@/components/ui/Icon.vue';
-
+<script lang="ts">
 export interface WorkspaceRef {
   slug: string;
   name: string;
@@ -15,10 +10,47 @@ export interface RoleOption {
 }
 
 /**
+ * Runs `assign` for each slug in turn, never stopping at a failure, and returns
+ * the message naming the workspaces that failed, or null when all succeeded.
+ * `errorOf` is read right after a failure because the next call resets it.
+ */
+export async function assignEach(
+  slugs: string[],
+  workspaces: WorkspaceRef[],
+  assign: (slug: string) => Promise<boolean>,
+  errorOf: () => string | null,
+): Promise<string | null> {
+  const failed: string[] = [];
+  let hint: string | null = null;
+
+  for (const slug of slugs) {
+    if (await assign(slug)) continue;
+
+    failed.push(workspaces.find((w) => w.slug === slug)?.name ?? slug);
+    hint ??= errorOf();
+  }
+
+  if (failed.length === 0) return null;
+
+  const message = `Couldn't update access for ${failed.join(', ')}`;
+  return hint === null ? message : `${message}: ${hint}`;
+}
+</script>
+
+<script setup lang="ts">
+import { computed, ref } from 'vue';
+import Btn from '@/components/ui/Btn.vue';
+import ConfirmDialog from '@/components/ui/ConfirmDialog.vue';
+import Dropdown, { type DropdownOption } from '@/components/ui/Dropdown.vue';
+import Icon from '@/components/ui/Icon.vue';
+import SquareCheckbox from '@/components/ui/SquareCheckbox.vue';
+
+/**
  * Inline editor that assigns a principal's role across a fixed list of
  * workspaces, addressing each by slug so the active workspace never has to
  * switch. The parent owns the data: `roles` is the current `slug -> role`
- * lookup and the component emits `assign` / `remove` for the parent to persist.
+ * lookup and the component emits `assign` / `assignMany` / `remove` for the
+ * parent to persist. The bulk selection is cleared as soon as it is emitted.
  *
  * Removing access (role -> None) is gated behind a confirmation here so the
  * destructive intent is explained before the parent acts; assigning or changing
@@ -38,6 +70,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   assign: [slug: string, role: string];
+  assignMany: [slugs: string[], role: string];
   remove: [slug: string];
 }>();
 
@@ -54,6 +87,35 @@ const roleOptions = computed<DropdownOption[]>(() => [
   { value: NONE, label: props.noAccessLabel },
   ...props.options,
 ]);
+
+const selected = ref(new Set<string>());
+const bulkRole = ref(NONE);
+
+const selectedSlugs = computed(() =>
+  props.workspaces.filter((w) => selected.value.has(w.slug)).map((w) => w.slug),
+);
+
+const allSelected = computed(() => selectedSlugs.value.length === props.workspaces.length);
+
+function setSelected(slug: string, on: boolean): void {
+  const next = new Set(selected.value);
+
+  if (on) next.add(slug);
+  else next.delete(slug);
+
+  selected.value = next;
+}
+
+function setAllSelected(on: boolean): void {
+  selected.value = new Set(on ? props.workspaces.map((w) => w.slug) : []);
+}
+
+function applyBulk(): void {
+  if (selectedSlugs.value.length === 0 || bulkRole.value === NONE) return;
+
+  emit('assignMany', selectedSlugs.value, bulkRole.value);
+  selected.value = new Set();
+}
 
 function roleOf(slug: string): string {
   return props.roles[slug] ?? NONE;
@@ -92,7 +154,35 @@ function cancelRemove(): void {
     </div>
 
     <div v-else class="atl-wsa-list">
+      <div class="atl-wsa-bulk">
+        <label class="atl-wsa-select-all">
+          <SquareCheckbox
+            data-wsa-select-all
+            :model-value="allSelected"
+            label="Select all workspaces"
+            @update:model-value="setAllSelected"
+          />
+          Select all
+        </label>
+        <div data-wsa-bulk-role>
+          <Dropdown v-model="bulkRole" :options="options" placeholder="Role…" />
+        </div>
+        <Btn
+          variant="secondary"
+          size="sm"
+          :disabled="selectedSlugs.length === 0 || bulkRole === NONE"
+          @click="applyBulk"
+        >
+          Apply to {{ selectedSlugs.length }}
+        </Btn>
+      </div>
+
       <div v-for="ws in workspaces" :key="ws.slug" class="atl-wsa-row" data-wsa-row>
+        <SquareCheckbox
+          :model-value="selected.has(ws.slug)"
+          :label="`Select ${ws.name}`"
+          @update:model-value="(on) => setSelected(ws.slug, on)"
+        />
         <Icon name="building-2" :size="13" style="color: var(--c-muted); flex: 0 0 auto;" />
         <span class="atl-wsa-name">{{ ws.name }}</span>
 
@@ -138,6 +228,25 @@ function cancelRemove(): void {
   gap: 7px;
   min-height: 32px;
   padding: 4px 6px;
+}
+
+.atl-wsa-bulk {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 0 6px 4px;
+  border-bottom: 1px solid var(--c-border);
+}
+
+.atl-wsa-select-all {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-right: auto;
+  font-size: var(--fs-sm);
+  color: var(--c-muted);
+  cursor: pointer;
 }
 
 .atl-wsa-row:hover {

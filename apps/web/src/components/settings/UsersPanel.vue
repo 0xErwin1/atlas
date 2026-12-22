@@ -5,7 +5,10 @@ import ExpandableRow from '@/components/settings/ExpandableRow.vue';
 import PanelHeader from '@/components/settings/PanelHeader.vue';
 import RowAction from '@/components/settings/RowAction.vue';
 import SettingsTable from '@/components/settings/SettingsTable.vue';
-import WorkspaceAccessEditor, { type RoleOption } from '@/components/settings/WorkspaceAccessEditor.vue';
+import WorkspaceAccessEditor, {
+  assignEach,
+  type RoleOption,
+} from '@/components/settings/WorkspaceAccessEditor.vue';
 import Avatar from '@/components/ui/Avatar.vue';
 import Btn from '@/components/ui/Btn.vue';
 import Chip from '@/components/ui/Chip.vue';
@@ -274,13 +277,33 @@ const wsAccessOptions = computed<RoleOption[]>(() =>
   workspaceRoleOptions({ includeOwner: currentUserIsRoot.value }),
 );
 
-async function onWsAssign(u: UserDto, slug: string, role: string): Promise<void> {
+function persistWsRole(u: UserDto, slug: string, role: string): Promise<boolean> {
   const current = usersStore.memberships[u.id]?.[slug];
 
-  const ok =
-    current === undefined || current === ''
-      ? await wsStore.addMember(slug, u.id, role)
-      : await wsStore.updateMemberRole(slug, u.id, role);
+  return current === undefined || current === ''
+    ? wsStore.addMember(slug, u.id, role)
+    : wsStore.updateMemberRole(slug, u.id, role);
+}
+
+async function onWsAssignMany(u: UserDto, slugs: string[], role: string): Promise<void> {
+  wsStore.error = null;
+
+  const failure = await assignEach(
+    slugs,
+    wsStore.adminWorkspaces,
+    // A network failure rejects instead of returning false; it must not abort the batch.
+    (slug) => persistWsRole(u, slug, role).catch(() => false),
+    () => wsStore.error,
+  );
+
+  await usersStore.loadMemberships(u.id);
+
+  if (failure === null) ui.showBanner(`${u.display_name}'s access updated`, 'success');
+  else ui.showBanner(failure, 'error');
+}
+
+async function onWsAssign(u: UserDto, slug: string, role: string): Promise<void> {
+  const ok = await persistWsRole(u, slug, role);
 
   if (ok) {
     await usersStore.loadMemberships(u.id);
@@ -637,6 +660,7 @@ async function confirmDisable(): Promise<void> {
                   :roles="usersStore.memberships[u.id] ?? {}"
                   :options="wsAccessOptions"
                   @assign="(slug, role) => onWsAssign(u, slug, role)"
+                  @assign-many="(slugs, role) => onWsAssignMany(u, slugs, role)"
                   @remove="(slug) => onWsRemove(u, slug)"
                 />
               </div>

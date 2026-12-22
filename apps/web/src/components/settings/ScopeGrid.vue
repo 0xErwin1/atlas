@@ -1,6 +1,4 @@
-<script setup lang="ts">
-import { computed } from 'vue';
-import SquareCheckbox from '@/components/ui/SquareCheckbox.vue';
+<script lang="ts">
 import type { ApiKeyScope } from '@/stores/apiKeys';
 
 const ACTIONS = ['read', 'create', 'update', 'delete'] as const;
@@ -110,6 +108,16 @@ const SCOPE_GRID: readonly ScopeRow[] = [
   },
 ];
 
+/** Every capability scope, in canonical family×action order. */
+export const ALL_SCOPES: readonly ApiKeyScope[] = SCOPE_GRID.flatMap((row) =>
+  ACTIONS.flatMap((action) => row.cells[action] ?? []),
+);
+</script>
+
+<script setup lang="ts">
+import { computed } from 'vue';
+import SquareCheckbox from '@/components/ui/SquareCheckbox.vue';
+
 const props = withDefaults(defineProps<{ modelValue: ApiKeyScope[]; disabled?: boolean }>(), {
   disabled: false,
 });
@@ -150,15 +158,10 @@ function toggle(scope: ApiKeyScope): void {
   if (next.has(scope)) next.delete(scope);
   else next.add(scope);
 
-  const ordered: ApiKeyScope[] = [];
-  for (const row of SCOPE_GRID) {
-    for (const action of ACTIONS) {
-      const s = row.cells[action];
-      if (s && next.has(s)) ordered.push(s);
-    }
-  }
-
-  emit('update:modelValue', ordered);
+  emit(
+    'update:modelValue',
+    ALL_SCOPES.filter((s) => next.has(s)),
+  );
 }
 </script>
 
