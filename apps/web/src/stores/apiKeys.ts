@@ -162,6 +162,34 @@ export const useApiKeysStore = defineStore('apiKeys', () => {
     }
   }
 
+  /** Sets global reach and the given scopes in a single PATCH. */
+  async function setKeyFullAccess(keyId: string, scopes: ApiKeyScope[]): Promise<boolean> {
+    error.value = null;
+
+    try {
+      const { data, error: e } = await custos.PATCH(pathsFor(keys.value.find((k) => k.id === keyId)).key, {
+        params: { path: { key_id: keyId } },
+        body: { is_global: true, scopes },
+      });
+
+      if (e || !data) {
+        error.value = errorHint(e, 'Failed to update API key');
+        return false;
+      }
+
+      const existing = keys.value.find((k) => k.id === keyId);
+      if (existing !== undefined) {
+        existing.is_global = data.is_global;
+        existing.scopes = data.scopes;
+      }
+
+      return true;
+    } catch {
+      error.value = "Can't reach the server";
+      return false;
+    }
+  }
+
   async function revokeKey(id: string): Promise<boolean> {
     error.value = null;
 
@@ -258,6 +286,7 @@ export const useApiKeysStore = defineStore('apiKeys', () => {
     createKey,
     setKeyGlobal,
     setKeyScopes,
+    setKeyFullAccess,
     revokeKey,
     loadKeyGrants,
     setKeyWorkspaceRole,
