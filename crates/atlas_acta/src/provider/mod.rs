@@ -30,9 +30,10 @@ const ACTA_PRODUCT: &str = "acta";
 /// The name of the principal set every workspace declares.
 pub const MEMBERS_SET: &str = "members";
 
-/// The longest chain the provider follows. A deeper or cyclic chain never
-/// reaches its workspace and is missing.
-const MAX_CHAIN_DEPTH: usize = 64;
+/// The most nodes a path may have, the resource itself and its workspace
+/// included. A longer or cyclic chain is missing, whatever else the batch
+/// loaded.
+pub const MAX_CHAIN_DEPTH: usize = 64;
 
 /// The Acta resource kinds (spec §2), in their singular V2 spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -269,7 +270,7 @@ fn segment_of(resource: &ResourceRef) -> Option<Segment> {
 }
 
 /// The path of `leaf` when every row from it up to its workspace is loaded
-/// and live, root first.
+/// and live and the chain has at most [`MAX_CHAIN_DEPTH`] nodes, root first.
 fn live_path(leaf: Segment, loaded: &HashMap<Segment, Option<ActaNode>>) -> Option<ResourcePath> {
     let mut chain: Vec<Segment> = Vec::new();
     let mut visited: HashSet<Segment> = HashSet::new();
@@ -278,7 +279,7 @@ fn live_path(leaf: Segment, loaded: &HashMap<Segment, Option<ActaNode>>) -> Opti
     loop {
         let node = loaded.get(&current).copied().flatten()?;
 
-        if !node.live || !visited.insert(current) {
+        if !node.live || !visited.insert(current) || chain.len() == MAX_CHAIN_DEPTH {
             return None;
         }
 
