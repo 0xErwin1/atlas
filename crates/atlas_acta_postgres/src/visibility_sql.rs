@@ -15,6 +15,7 @@
 //! chain is walked up to its root-most folder, whose project (if any) sits
 //! between the workspace and the folders.
 
+use atlas_acta::provider::MAX_CHAIN_DEPTH;
 use atlas_core::ids::{SelectorSegment, Specificity};
 use atlas_core::visibility::{ListVisibility, VisibilityGrant, VisibilityTarget};
 use sea_orm::Value;
@@ -213,29 +214,39 @@ pub enum VisibleKind {
     Task,
 }
 
-/// The deepest folder chain the path walk follows; the V1 ancestor CTEs use
-/// the same bound shape.
-const MAX_FOLDER_DEPTH: usize = 64;
-
-/// SQL for the path of the `kind` row aliased `alias`.
+/// SQL for the path of the `kind` row aliased `alias`, NULL when the row
+/// has none: its folder chain never reaches a root folder, or the path has
+/// more than [`MAX_CHAIN_DEPTH`] nodes, the bound Acta's provider applies.
 pub fn path_sql(kind: VisibleKind, alias: &str) -> String {
+    format!(
+        "(SELECT CASE WHEN cardinality(bounded.path) <= {MAX_CHAIN_DEPTH} THEN bounded.path END \
+          FROM (SELECT {unbounded} AS path) bounded)",
+        unbounded = unbounded_path_sql(kind, alias),
+    )
+}
+
+fn unbounded_path_sql(kind: VisibleKind, alias: &str) -> String {
     match kind {
         VisibleKind::Project => format!(
             "ARRAY['workspace::' || {alias}.workspace_id::text, 'project::' || {alias}.id::text]"
         ),
         VisibleKind::Folder => folder_prefix_sql(&format!("{alias}.id")),
-        VisibleKind::Document => format!(
-            "(CASE WHEN {alias}.folder_id IS NOT NULL THEN {folder} \
-                   ELSE {workspace_or_project} END) \
-             || ARRAY['document::' || {alias}.id::text]",
-            folder = folder_prefix_sql(&format!("{alias}.folder_id")),
-            workspace_or_project = workspace_and_project_sql(alias),
+        VisibleKind::Document => extended_sql(
+            &format!(
+                "CASE WHEN {alias}.folder_id IS NOT NULL THEN {folder} \
+                      ELSE {workspace_or_project} END",
+                folder = folder_prefix_sql(&format!("{alias}.folder_id")),
+                workspace_or_project = workspace_and_project_sql(alias),
+            ),
+            &format!("'document::' || {alias}.id::text"),
         ),
         VisibleKind::Board => board_path_sql(alias),
-        VisibleKind::Task => format!(
-            "(SELECT {board} FROM acta.boards path_board WHERE path_board.id = {alias}.board_id) \
-             || ARRAY['task::' || {alias}.id::text]",
-            board = board_path_sql("path_board"),
+        VisibleKind::Task => extended_sql(
+            &format!(
+                "SELECT {board} FROM acta.boards path_board WHERE path_board.id = {alias}.board_id",
+                board = board_path_sql("path_board"),
+            ),
+            &format!("'task::' || {alias}.id::text"),
         ),
     }
 }
@@ -251,12 +262,24 @@ fn workspace_and_project_sql(alias: &str) -> String {
 
 /// A board sits under its folder when it has one, else under its project.
 fn board_path_sql(alias: &str) -> String {
+    extended_sql(
+        &format!(
+            "CASE WHEN {alias}.folder_id IS NOT NULL THEN {folder} \
+                  ELSE ARRAY['workspace::' || {alias}.workspace_id::text, \
+                             'project::' || {alias}.project_id::text] END",
+            folder = folder_prefix_sql(&format!("{alias}.folder_id")),
+        ),
+        &format!("'board::' || {alias}.id::text"),
+    )
+}
+
+/// `parent` with `element` appended, NULL when `parent` is NULL. A plain
+/// `||` would turn a parent without a path into a one-element path.
+fn extended_sql(parent: &str, element: &str) -> String {
     format!(
-        "(CASE WHEN {alias}.folder_id IS NOT NULL THEN {folder} \
-               ELSE ARRAY['workspace::' || {alias}.workspace_id::text, \
-                          'project::' || {alias}.project_id::text] END) \
-         || ARRAY['board::' || {alias}.id::text]",
-        folder = folder_prefix_sql(&format!("{alias}.folder_id")),
+        "(SELECT CASE WHEN parent.path IS NULL THEN NULL \
+                      ELSE parent.path || ARRAY[{element}] END \
+          FROM (SELECT ({parent}) AS path) parent)"
     )
 }
 
@@ -276,7 +299,7 @@ fn folder_prefix_sql(folder_id: &str) -> String {
                     path_parent.workspace_id, path_up.seen || path_parent.id, path_up.depth + 1 \
              FROM acta.folders path_parent \
              JOIN path_up ON path_parent.id = path_up.parent_folder_id \
-             WHERE NOT path_parent.id = ANY(path_up.seen) AND path_up.depth < {MAX_FOLDER_DEPTH}\
+             WHERE NOT path_parent.id = ANY(path_up.seen) AND path_up.depth < {MAX_CHAIN_DEPTH}\
          ) \
          SELECT ARRAY['workspace::' || path_root.workspace_id::text] \
                 || CASE WHEN path_root.project_id IS NULL THEN ARRAY[]::text[] \

@@ -584,3 +584,37 @@ async fn the_catalog_is_the_registry_declaration() {
         }]
     );
 }
+
+/// A chain longer than 64 nodes is missing whether it is asked alone or in
+/// a batch that already loads every node on it: the bound is a property of
+/// the path, not of how many store rounds a batch needed.
+#[tokio::test]
+async fn a_chain_past_the_depth_bound_is_missing_in_any_batch() {
+    let mut store = FakeStore::default();
+    let workspace = store.add(ActaKind::Workspace, None);
+    let project = store.add(ActaKind::Project, Some((ActaKind::Workspace, workspace)));
+    let mut folders = vec![store.add(ActaKind::Folder, Some((ActaKind::Project, project)))];
+    for _ in 1..70 {
+        let parent = *folders.last().unwrap();
+        folders.push(store.add(ActaKind::Folder, Some((ActaKind::Folder, parent))));
+    }
+    let provider = provider(store);
+    let every_folder: Vec<ResourceRef> = folders
+        .iter()
+        .map(|folder| acta(ActaKind::Folder, *folder))
+        .collect();
+
+    let batched = provider.resource_facts(&every_folder).await.unwrap();
+
+    for (depth, fact) in batched.iter().enumerate() {
+        let path_length = depth + 3;
+        let alone = facts_of(&provider, &fact.resource).await;
+
+        assert_eq!(fact, &alone, "folder at depth {depth}");
+        assert_eq!(
+            fact.existence == ResourceExistence::Exists,
+            path_length <= 64,
+            "folder at depth {depth}, path of {path_length} nodes"
+        );
+    }
+}

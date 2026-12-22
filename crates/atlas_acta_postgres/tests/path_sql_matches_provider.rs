@@ -1,0 +1,315 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+//! Container-backed agreement between the two places Acta derives a row's
+//! current path: `visibility_sql::path_sql`, which the V2 list predicate
+//! reads, and `ActaResourceProvider::resource_facts`, which single-target
+//! authorization reads. On the same live rows of every listed kind (nested
+//! and workspace-level folders, project-less documents, boards in folders,
+//! subtasks, a folder cycle and a chain whose paths cross the 64-node
+//! bound at every kind), a row
+//! has a SQL path exactly when the provider reports it existing, and the two
+//! paths are equal.
+//!
+//! One difference is by design and pinned by its own test: a list under
+//! `All` does not compute paths, so it still lists a live folder without a
+//! reachable root that the provider reports missing.
+//!
+//! Runs against a disposable Postgres named by `ATLAS_TEST_DATABASE_URL`.
+
+use atlas_acta::actor::{Actor, UserAttributionId, WorkspaceCtx};
+use atlas_acta::ids::WorkspaceId;
+use atlas_acta::provider::ActaResourceProvider;
+use atlas_acta_postgres::repos::identity::{NewWorkspace, PgWorkspaceRepo, WorkspaceRepo};
+use atlas_acta_postgres::repos::resource_store::PgActaResourceStore;
+use atlas_acta_postgres::repos::visible_lists::{Page, PgVisibleListRepo};
+use atlas_acta_postgres::visibility_sql::{VisibleKind, path_sql};
+use atlas_core::capabilities::{ResourceExistence, ResourceProvider};
+use atlas_core::ids::ResourceRef;
+use atlas_core::registry::Authorization;
+use atlas_core::visibility::ListVisibility;
+use atlas_custos::entities::identity::NewUser;
+use atlas_custos_postgres::repos::identity::{PgUserRepo, UserRepo};
+use atlas_test_db::TestDb;
+use sea_orm::{ConnectionTrait, DatabaseBackend, FromQueryResult, Statement};
+use uuid::Uuid;
+
+const KINDS: [(VisibleKind, &str, &str); 5] = [
+    (VisibleKind::Project, "projects", "project"),
+    (VisibleKind::Folder, "folders", "folder"),
+    (VisibleKind::Document, "documents", "document"),
+    (VisibleKind::Board, "boards", "board"),
+    (VisibleKind::Task, "tasks", "task"),
+];
+
+/// Folders in the deep chain, reaching past the 64-node path bound both
+/// derivations apply.
+const DEEP_CHAIN: usize = 70;
+
+struct Seeded {
+    owner: Uuid,
+    workspace: Uuid,
+    cycle: [Uuid; 2],
+    deep: Vec<Uuid>,
+}
+
+async fn exec(db: &TestDb, sql: String) {
+    db.conn()
+        .execute_unprepared(&sql)
+        .await
+        .unwrap_or_else(|error| panic!("seed statement failed: {error}\n{sql}"));
+}
+
+async fn seed_identity(db: &TestDb) -> (Uuid, Uuid) {
+    let owner = PgUserRepo {
+        conn: db.conn().clone(),
+    }
+    .create(NewUser {
+        username: "path-parity".to_string(),
+        display_name: "path-parity".to_string(),
+        email: None,
+        password_hash: None,
+        is_root: false,
+        is_system_admin: false,
+    })
+    .await
+    .expect("seed user")
+    .id
+    .0;
+    let workspace = Uuid::now_v7();
+    PgWorkspaceRepo {
+        conn: db.conn().clone(),
+    }
+    .create(NewWorkspace {
+        id: WorkspaceId(workspace),
+        name: "path-parity".to_string(),
+        slug: "path-parity".to_string(),
+    })
+    .await
+    .expect("seed workspace");
+
+    (owner, workspace)
+}
+
+fn folder_row(id: Uuid, ws: Uuid, project: Option<Uuid>, parent: Option<Uuid>, u: Uuid) -> String {
+    let nullable = |id: Option<Uuid>| id.map_or_else(|| "NULL".to_string(), |id| format!("'{id}'"));
+
+    format!(
+        "('{id}', '{ws}', {}, {}, 'Folder {id}', '{u}', now(), now())",
+        nullable(project),
+        nullable(parent)
+    )
+}
+
+/// A document, a board with one column, a task and its subtask under
+/// `folder` (or at the project root when `folder` is `None`).
+fn contents(ws: Uuid, project: Uuid, folder: Option<Uuid>, u: Uuid, prefix: &str) -> String {
+    let (document, board, column, task, subtask) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    let folder = folder.map_or_else(|| "NULL".to_string(), |id| format!("'{id}'"));
+
+    format!(
+        "INSERT INTO acta.documents (id, workspace_id, project_id, folder_id, title, created_by_user_id) \
+         VALUES ('{document}', '{ws}', '{project}', {folder}, 'Doc', '{u}'); \
+         INSERT INTO acta.boards (id, workspace_id, project_id, folder_id, name, created_by_user_id, \
+             created_at, updated_at) \
+         VALUES ('{board}', '{ws}', '{project}', {folder}, 'Board', '{u}', now(), now()); \
+         INSERT INTO acta.board_columns (id, workspace_id, board_id, name, position_key, \
+             created_by_user_id, created_at, updated_at) \
+         VALUES ('{column}', '{ws}', '{board}', 'Todo', 'a0', '{u}', now(), now()); \
+         INSERT INTO acta.tasks (id, workspace_id, project_id, board_id, column_id, parent_task_id, \
+             readable_id, title, position_key, created_by_user_id, created_at, updated_at) \
+         VALUES ('{task}', '{ws}', '{project}', '{board}', '{column}', NULL, '{prefix}-1', 'Task', \
+                 'a0', '{u}', now(), now()), \
+                ('{subtask}', '{ws}', '{project}', '{board}', '{column}', '{task}', '{prefix}-2', \
+                 'Subtask', 'a1', '{u}', now(), now())"
+    )
+}
+
+async fn seed(db: &TestDb) -> Seeded {
+    let (u, ws) = seed_identity(db).await;
+    let project = Uuid::now_v7();
+    let (outer, inner, loose) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let cycle = [Uuid::now_v7(), Uuid::now_v7()];
+    let deep: Vec<Uuid> = (0..DEEP_CHAIN).map(|_| Uuid::now_v7()).collect();
+    let (loose_doc, bare_doc) = (Uuid::now_v7(), Uuid::now_v7());
+
+    let mut folders = vec![
+        folder_row(outer, ws, Some(project), None, u),
+        folder_row(inner, ws, Some(project), Some(outer), u),
+        folder_row(loose, ws, None, None, u),
+        folder_row(cycle[0], ws, Some(project), None, u),
+        folder_row(cycle[1], ws, Some(project), Some(cycle[0]), u),
+    ];
+    for (depth, folder) in deep.iter().enumerate() {
+        let parent = depth.checked_sub(1).map(|above| deep[above]);
+        folders.push(folder_row(*folder, ws, Some(project), parent, u));
+    }
+
+    exec(
+        db,
+        format!(
+            "INSERT INTO acta.projects (id, workspace_id, name, slug, task_prefix, next_task_number, \
+                 visibility, created_by_user_id, created_at, updated_at) \
+             VALUES ('{project}', '{ws}', 'P', 'p', 'PP', 1, 'workspace', '{u}', now(), now()); \
+             INSERT INTO acta.folders (id, workspace_id, project_id, parent_folder_id, name, \
+                 created_by_user_id, created_at, updated_at) \
+             VALUES {}; \
+             UPDATE acta.folders SET parent_folder_id = '{}' WHERE id = '{}'; \
+             INSERT INTO acta.documents (id, workspace_id, project_id, folder_id, title, created_by_user_id) \
+             VALUES ('{loose_doc}', '{ws}', NULL, '{loose}', 'Loose', '{u}'), \
+                    ('{bare_doc}', '{ws}', NULL, NULL, 'Bare', '{u}')",
+            folders.join(", "),
+            cycle[1],
+            cycle[0],
+        ),
+    )
+    .await;
+
+    let placements = [
+        (None, "RT"),
+        (Some(inner), "IN"),
+        (Some(cycle[1]), "CY"),
+        (Some(deep[59]), "DC"),
+        (Some(deep[62]), "DA"),
+        (Some(deep[DEEP_CHAIN - 1]), "DB"),
+    ];
+    for (folder, prefix) in placements {
+        exec(db, contents(ws, project, folder, u, prefix)).await;
+    }
+
+    Seeded {
+        owner: u,
+        workspace: ws,
+        cycle,
+        deep,
+    }
+}
+
+fn provider(db: &TestDb) -> ActaResourceProvider<PgActaResourceStore> {
+    ActaResourceProvider::new(
+        PgActaResourceStore {
+            conn: db.conn().clone(),
+        },
+        &Authorization {
+            resource_kinds: Vec::new(),
+            actions: Vec::new(),
+            role_definitions: Vec::new(),
+            role_definitions_v2: Vec::new(),
+            principal_sets: Vec::new(),
+            provider: true,
+        },
+    )
+}
+
+#[derive(Debug, FromQueryResult)]
+struct PathRow {
+    id: Uuid,
+    path: Option<String>,
+}
+
+/// Every row of `table` with its SQL path, NULL when it has none.
+async fn sql_paths(db: &TestDb, kind: VisibleKind, table: &str) -> Vec<PathRow> {
+    PathRow::find_by_statement(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "SELECT listed.id AS id, array_to_string({}, '/') AS path \
+             FROM acta.{table} listed ORDER BY listed.id",
+            path_sql(kind, "listed"),
+        ),
+    ))
+    .all(db.conn())
+    .await
+    .unwrap_or_else(|error| panic!("{table}: path query failed: {error}"))
+}
+
+#[tokio::test]
+async fn the_sql_path_of_every_row_is_the_path_the_provider_reports() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    seed(&db).await;
+    let provider = provider(&db);
+    let mut compared = 0usize;
+    let mut missing = 0usize;
+
+    for (kind, table, ref_kind) in KINDS {
+        let rows = sql_paths(&db, kind, table).await;
+        let refs: Vec<ResourceRef> = rows
+            .iter()
+            .map(|row| format!("acta::{ref_kind}::{}", row.id).parse().unwrap())
+            .collect();
+        let facts = provider.resource_facts(&refs).await.unwrap();
+
+        for (row, fact) in rows.iter().zip(&facts) {
+            let reported = match fact.existence {
+                ResourceExistence::Exists => fact.path.as_ref().map(ToString::to_string),
+                ResourceExistence::Missing => None,
+            };
+            let sql = row.path.as_ref().map(|path| format!("acta::{path}"));
+
+            assert_eq!(sql, reported, "{table} row {}", row.id);
+            compared += 1;
+            missing += usize::from(reported.is_none());
+        }
+    }
+
+    assert!(compared > 90, "only {compared} rows compared");
+    assert!(missing > 10, "only {missing} rows without a path");
+
+    db.teardown().await.expect("teardown");
+}
+
+/// The named difference: `All` compiles to `TRUE` and never computes a
+/// path, so a live folder that never reaches a root (a cycle, or past the
+/// walk's depth) is still listed, while the provider reports it missing.
+#[tokio::test]
+async fn under_all_a_list_keeps_live_rows_the_provider_reports_missing() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let seeded = seed(&db).await;
+    let rootless = [
+        seeded.cycle[0],
+        seeded.cycle[1],
+        seeded.deep[DEEP_CHAIN - 1],
+    ];
+
+    let listed: Vec<Uuid> = PgVisibleListRepo {
+        conn: db.conn().clone(),
+    }
+    .list_folders_v2(
+        &WorkspaceCtx::new(
+            WorkspaceId(seeded.workspace),
+            Actor::User(UserAttributionId(seeded.owner)),
+        ),
+        &ListVisibility::All,
+        None,
+        Page {
+            after_id: None,
+            limit: 500,
+        },
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|folder| folder.id.0)
+    .collect();
+    let refs: Vec<ResourceRef> = rootless
+        .iter()
+        .map(|id| format!("acta::folder::{id}").parse().unwrap())
+        .collect();
+    let facts = provider(&db).resource_facts(&refs).await.unwrap();
+
+    for (id, fact) in rootless.iter().zip(&facts) {
+        assert!(listed.contains(id), "{id} is listed under All");
+        assert_eq!(fact.existence, ResourceExistence::Missing, "{id}");
+    }
+
+    db.teardown().await.expect("teardown");
+}
