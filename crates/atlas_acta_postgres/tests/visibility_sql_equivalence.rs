@@ -529,3 +529,56 @@ async fn the_sql_condition_selects_exactly_the_rows_permits_allows() {
 
     assert!(compared > 10_000, "only {compared} row decisions compared");
 }
+
+#[derive(Debug, FromQueryResult)]
+struct PlanLine {
+    #[sea_orm(from_alias = "QUERY PLAN")]
+    line: String,
+}
+
+/// Postgres substitutes an unfenced derived column into each of its
+/// references, which copies the recursive folder walk once per reference and
+/// makes JIT compilation time explode.
+#[tokio::test]
+async fn a_row_path_walks_the_folder_chain_in_a_single_plan_node() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let target = GrantTarget::Ref(
+        format!("acta::workspace::{}", Uuid::now_v7())
+            .parse()
+            .unwrap(),
+    );
+    let visibility = ListVisibility::from(&VisibilityPredicate::Rules {
+        grants: vec![VisibilityRule {
+            target: target.clone(),
+            effect: RuleEffect::Allow,
+        }],
+        denies: vec![target],
+    });
+
+    for (kind, table) in KINDS {
+        let fragment = predicate_to_sql(&visibility, kind, "listed", 1);
+        let walks = usize::from(kind != VisibleKind::Project);
+
+        for (column, binds) in [
+            (path_sql(kind, "listed"), Vec::new()),
+            (fragment.where_clause, fragment.binds),
+        ] {
+            let plan = PlanLine::find_by_statement(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!("EXPLAIN SELECT {column} FROM acta.{table} listed"),
+                binds,
+            ))
+            .all(db.conn())
+            .await
+            .unwrap_or_else(|error| panic!("{table}: explain failed: {error}"));
+            let found = plan
+                .iter()
+                .filter(|row| row.line.contains("Recursive Union"))
+                .count();
+
+            assert_eq!(found, walks, "{table}: {column}");
+        }
+    }
+
+    db.teardown().await.expect("teardown");
+}
