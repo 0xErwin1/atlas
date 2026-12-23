@@ -16,7 +16,8 @@
 mod support;
 
 use atlas_api::dtos::{
-    CreateGrantRequest, CreateProjectRequest, GrantPrincipal, UpdateProjectRequest,
+    ApiKeyScope, CreateAgentApiKeyRequest, CreateAgentRequest, CreateGrantRequest,
+    CreatePersonalApiKeyRequest, CreateProjectRequest, GrantPrincipal, UpdateProjectRequest,
 };
 use atlas_server::authz::v2_access::{ADMIN_ROLE_NAME, OWNER_ROLE_NAME, WOULD_REFUSE_TOTAL};
 use std::sync::Arc;
@@ -545,6 +546,266 @@ async fn a_workspace_share_never_touches_the_admin_membership_grant() {
         "only the membership grant is left: {grants:?}"
     );
     assert_eq!(membership_grant(&grants), 1);
+
+    db.teardown().await;
+}
+
+fn key_grant_req(api_key_id: uuid::Uuid, role: &str) -> CreateGrantRequest {
+    CreateGrantRequest {
+        principal: GrantPrincipal {
+            r#type: "api_key".to_string(),
+            id: api_key_id,
+        },
+        role: role.to_string(),
+    }
+}
+
+async fn personal_key(client: &atlas_client::AtlasClient, name: &str) -> uuid::Uuid {
+    client
+        .custos()
+        .create_personal_api_key(CreatePersonalApiKeyRequest {
+            name: name.to_string(),
+            r#type: None,
+            expires_at: None,
+            initial_grant: None,
+            scopes: None,
+        })
+        .await
+        .expect("create personal key")
+        .id
+}
+
+/// A personal key authenticates as its user's own principal, so it has no V2
+/// subject of its own: sharing the workspace with it must not rewrite or
+/// revoke the user's grant.
+#[tokio::test]
+async fn a_personal_key_workspace_grant_leaves_the_users_v2_grant() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (client, ws, user) = login_user_with_workspace(&server, &db, "personal-ws").await;
+    let target = workspace_target(ws.id.0);
+    let key = personal_key(&client, "personal-ws-key").await;
+
+    client
+        .custos()
+        .create_workspace_grant(&ws.slug, user_grant_req(user.id.0, "editor"))
+        .await
+        .expect("share with self");
+    let before = grants_on(&db, &target).await;
+    assert_eq!(before.len(), 1, "{before:?}");
+
+    let shared = client
+        .custos()
+        .create_workspace_grant(&ws.slug, key_grant_req(key, "viewer"))
+        .await
+        .expect("share with the personal key");
+    assert_eq!(shared.principal.id, key);
+    assert_eq!(shared.role, "viewer");
+    let after_grant = grants_on(&db, &target).await;
+    let listed = client
+        .custos()
+        .list_workspace_grants(&ws.slug, None, None)
+        .await
+        .expect("list");
+    assert_eq!(listed.items.len(), 2, "both V1 rows");
+
+    client
+        .custos()
+        .create_workspace_grant(&ws.slug, user_grant_req(user.id.0, "editor"))
+        .await
+        .expect("share with self again");
+    let restored = grants_on(&db, &target).await;
+    client
+        .custos()
+        .delete_workspace_grant(&ws.slug, shared.id)
+        .await
+        .expect("revoke the key's share");
+    let after_revoke = grants_on(&db, &target).await;
+
+    let listed = client
+        .custos()
+        .list_workspace_grants(&ws.slug, None, None)
+        .await
+        .expect("list");
+    assert_eq!(listed.items.len(), 1, "only the key's V1 row is gone");
+    assert_eq!(listed.items[0].principal.id, user.id.0);
+    assert_eq!((after_grant, after_revoke), (before, restored));
+
+    db.teardown().await;
+}
+
+/// The project twin of the workspace case: the user's grant is the creator
+/// grant the project was made with.
+#[tokio::test]
+async fn a_personal_key_project_grant_leaves_the_users_v2_grant() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (client, ws, user) = login_user_with_workspace(&server, &db, "personal-proj").await;
+    let project = client
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "Personal Project".to_string(),
+                slug: "personal-project".to_string(),
+                task_prefix: "PERS".to_string(),
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("create project");
+    let target = project_target(project.id);
+    let key = personal_key(&client, "personal-proj-key").await;
+    let before = grants_on(&db, &target).await;
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(builtin(&before[0]), ("builtin", Some("admin"), Some(1)));
+
+    let shared = client
+        .custos()
+        .create_project_grant(&ws.slug, &project.slug, key_grant_req(key, "viewer"))
+        .await
+        .expect("share with the personal key");
+    assert_eq!(shared.principal.id, key);
+    assert_eq!(shared.role, "viewer");
+    let after_grant = grants_on(&db, &target).await;
+    let listed = client
+        .custos()
+        .list_project_grants(&ws.slug, &project.slug, None, None)
+        .await
+        .expect("list");
+    assert_eq!(listed.items.len(), 2, "both V1 rows");
+
+    client
+        .custos()
+        .create_project_grant(&ws.slug, &project.slug, user_grant_req(user.id.0, "admin"))
+        .await
+        .expect("share with self");
+    let restored = grants_on(&db, &target).await;
+    client
+        .custos()
+        .delete_project_grant(&ws.slug, &project.slug, shared.id)
+        .await
+        .expect("revoke the key's share");
+    let after_revoke = grants_on(&db, &target).await;
+
+    let listed = client
+        .custos()
+        .list_project_grants(&ws.slug, &project.slug, None, None)
+        .await
+        .expect("list");
+    assert_eq!(listed.items.len(), 1, "only the key's V1 row is gone");
+    assert_eq!(listed.items[0].principal.id, user.id.0);
+    assert_eq!((after_grant, after_revoke), (before, restored));
+
+    db.teardown().await;
+}
+
+/// A project made through a personal key grants the creator role to the key
+/// in V1; the V2 rows must not hand it to the key's user.
+#[tokio::test]
+async fn a_project_made_with_a_personal_key_grants_its_user_nothing_in_v2() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (client, ws, _user) = login_user_with_workspace(&server, &db, "personal-make").await;
+    let key = client
+        .custos()
+        .create_personal_api_key(CreatePersonalApiKeyRequest {
+            name: "personal-make-key".to_string(),
+            r#type: None,
+            expires_at: None,
+            initial_grant: None,
+            scopes: Some(vec![ApiKeyScope::ProjectsRead, ApiKeyScope::ProjectsCreate]),
+        })
+        .await
+        .expect("create personal key");
+    client
+        .custos()
+        .create_workspace_grant(&ws.slug, key_grant_req(key.id, "editor"))
+        .await
+        .expect("share with the personal key");
+
+    let project = atlas_client::AtlasClient::new(server.base_url())
+        .with_token(key.secret)
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "Key Project".to_string(),
+                slug: "key-project".to_string(),
+                task_prefix: "KEYP".to_string(),
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("create project with the key");
+
+    let listed = client
+        .custos()
+        .list_project_grants(&ws.slug, &project.slug, None, None)
+        .await
+        .expect("list");
+    assert_eq!(listed.items.len(), 1, "the V1 creator grant");
+    assert_eq!(listed.items[0].principal.id, key.id);
+    assert_eq!(listed.items[0].role, "editor");
+    let v2 = grants_on(&db, &project_target(project.id)).await;
+    assert!(v2.is_empty(), "{v2:?}");
+
+    db.teardown().await;
+}
+
+/// An agent key has its own principal, so its grant keeps a V2 twin that is
+/// replaced on re-grant and revoked with the V1 row.
+#[tokio::test]
+async fn an_agent_key_grant_is_mirrored_on_the_agent_principal() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (client, ws, user) = login_user_with_workspace(&server, &db, "agent-grant").await;
+    let target = workspace_target(ws.id.0);
+    let agent = client
+        .custos()
+        .create_agent(CreateAgentRequest {
+            display_name: "dual-agent".to_string(),
+        })
+        .await
+        .expect("create agent");
+    let key = client
+        .custos()
+        .create_agent_api_key(CreateAgentApiKeyRequest {
+            agent_id: agent.id,
+            name: "dual-agent-key".to_string(),
+            r#type: None,
+            expires_at: None,
+            initial_grant: None,
+            scopes: None,
+        })
+        .await
+        .expect("create agent key")
+        .id;
+
+    client
+        .custos()
+        .create_workspace_grant(&ws.slug, key_grant_req(key, "viewer"))
+        .await
+        .expect("share with the agent key");
+    let shared = client
+        .custos()
+        .create_workspace_grant(&ws.slug, key_grant_req(key, "editor"))
+        .await
+        .expect("re-share with the agent key");
+    let grants = grants_on(&db, &target).await;
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    assert_eq!(grants[0].subject_principal_id, Some(agent.id));
+    assert_eq!(builtin(&grants[0]), ("builtin", Some("editor"), Some(1)));
+    assert_eq!(grants[0].created_by, user.id.0);
+
+    client
+        .custos()
+        .delete_workspace_grant(&ws.slug, shared.id)
+        .await
+        .expect("revoke the agent key's share");
+    assert!(grants_on(&db, &target).await.is_empty());
 
     db.teardown().await;
 }
