@@ -146,9 +146,13 @@ pub(crate) async fn create_project_grant(
             message: e.to_string(),
         })?;
 
-    let v2_grant =
-        v2_access::grant_written(&txn, v2_subject, v2_resource, role_in_play, v2_created_by)
-            .await?;
+    let v2_grant = match v2_subject {
+        Some(subject) => Some(
+            v2_access::grant_written(&txn, subject, v2_resource, role_in_play, v2_created_by)
+                .await?,
+        ),
+        None => None,
+    };
 
     // The audit row and the upsert commit or roll back together.
     PgSecurityAuditRepo::append_in(
@@ -177,7 +181,9 @@ pub(crate) async fn create_project_grant(
         message: e.to_string(),
     })?;
 
-    v2_access::audit_delegation(&state, "create_project_grant", &auth.principal, &v2_grant);
+    if let Some(v2_grant) = &v2_grant {
+        v2_access::audit_delegation(&state, "create_project_grant", &auth.principal, v2_grant);
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -329,7 +335,9 @@ pub(crate) async fn delete_project_grant(
         message: e.to_string(),
     })?;
 
-    v2_access::grant_revoked(&txn, v2_subject, target_grant.resource_ref.clone()).await?;
+    if let Some(subject) = v2_subject {
+        v2_access::grant_revoked(&txn, subject, target_grant.resource_ref.clone()).await?;
+    }
 
     // The audit row and the delete commit or roll back together.
     PgSecurityAuditRepo::append_in(
@@ -442,9 +450,13 @@ pub(crate) async fn create_workspace_grant(
             message: e.to_string(),
         })?;
 
-    let v2_grant =
-        v2_access::grant_written(&txn, v2_subject, v2_resource, role_in_play, v2_created_by)
-            .await?;
+    let v2_grant = match v2_subject {
+        Some(subject) => Some(
+            v2_access::grant_written(&txn, subject, v2_resource, role_in_play, v2_created_by)
+                .await?,
+        ),
+        None => None,
+    };
 
     // The audit row and the upsert commit or roll back together.
     PgSecurityAuditRepo::append_in(
@@ -473,7 +485,9 @@ pub(crate) async fn create_workspace_grant(
         message: e.to_string(),
     })?;
 
-    v2_access::audit_delegation(&state, "create_workspace_grant", &auth.principal, &v2_grant);
+    if let Some(v2_grant) = &v2_grant {
+        v2_access::audit_delegation(&state, "create_workspace_grant", &auth.principal, v2_grant);
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -622,7 +636,9 @@ pub(crate) async fn delete_workspace_grant(
         message: e.to_string(),
     })?;
 
-    v2_access::grant_revoked(&txn, v2_subject, target_grant.resource_ref.clone()).await?;
+    if let Some(subject) = v2_subject {
+        v2_access::grant_revoked(&txn, subject, target_grant.resource_ref.clone()).await?;
+    }
 
     // The audit row and the delete commit or roll back together.
     PgSecurityAuditRepo::append_in(

@@ -15,8 +15,9 @@
 //!   shares are built-in roles, so the two never collide on the workspace.
 //! - A V1 permission grant `(subject, resource, role)`: a V2 grant of
 //!   `role@1` on the same `ResourceRef`, the subject being the user's
-//!   principal, the key's principal (a personal key already carries its
-//!   owner's), or the group.
+//!   principal, an agent key's principal, or the group. A grant to a
+//!   personal key has no V2 twin: its principal is the owner's, whose own
+//!   grants it would replace.
 //! - Project visibility `workspace(role)`: a grant of `role@1` on the
 //!   project to the workspace's `members` set; `private` (and `public`,
 //!   MIG-4) revokes it.
@@ -46,9 +47,12 @@ use atlas_custos::entities::authorization::{
     SubjectRecord, TargetRecord,
 };
 use atlas_custos::entities::permissions::ResourceRole;
+use atlas_custos::entities::principals::PrincipalKind;
 use atlas_custos::eval::{DelegationRefused, can_delegate};
 use atlas_custos::ids::PrincipalId;
+use atlas_custos::ports::principals::PrincipalRepo;
 use atlas_custos_postgres::repos::authorization::{PgGrantV2Repo, PgRoleRepo};
+use atlas_custos_postgres::repos::principals::PgPrincipalRepo;
 use atlas_postgres::db_err;
 use sea_orm::DbErr;
 
@@ -175,28 +179,47 @@ fn admin_acta_actions(registry: &Registry) -> Result<BTreeSet<ActionId>, ApiErro
         .collect())
 }
 
-/// The V2 subject of a V1 grantee: the user's principal, the key's
-/// principal (a personal key carries its owner's), or the group.
+/// The V2 subject of a V1 grantee: the user's principal, an agent key's
+/// principal, or the group. `None` for a personal key, whose principal is
+/// its owner's: writing or revoking for it would change the owner's own
+/// grants.
 pub async fn subject_of(
     state: &AppState,
     user_id: Option<UserId>,
     api_key_id: Option<ApiKeyId>,
     group_id: Option<GroupId>,
-) -> Result<SubjectRecord, ApiError> {
+) -> Result<Option<SubjectRecord>, ApiError> {
     match (user_id, api_key_id, group_id) {
-        (Some(user), _, _) => Ok(SubjectRecord::Principal(PrincipalId::from(user))),
-        (_, Some(key), _) => api_key_principal(&state.db, key)
-            .await
-            .map_err(ApiError::Domain)?
-            .map(SubjectRecord::Principal)
-            .ok_or_else(|| ApiError::Internal {
-                message: "the api key names no principal".into(),
-            }),
-        (_, _, Some(group)) => Ok(SubjectRecord::Group(group)),
+        (Some(user), _, _) => Ok(Some(SubjectRecord::Principal(PrincipalId::from(user)))),
+        (_, Some(key), _) => agent_subject_of(state, key).await,
+        (_, _, Some(group)) => Ok(Some(SubjectRecord::Group(group))),
         (None, None, None) => Err(ApiError::Internal {
             message: "a grant needs a grantee".into(),
         }),
     }
+}
+
+async fn agent_subject_of(
+    state: &AppState,
+    key: ApiKeyId,
+) -> Result<Option<SubjectRecord>, ApiError> {
+    let no_principal = || ApiError::Internal {
+        message: "the api key names no principal".into(),
+    };
+    let id = api_key_principal(&state.db, key)
+        .await
+        .map_err(ApiError::Domain)?
+        .ok_or_else(no_principal)?;
+    let principals = PgPrincipalRepo {
+        conn: (*state.db).clone(),
+    };
+    let principal = principals
+        .find_by_id(id)
+        .await
+        .map_err(ApiError::Domain)?
+        .ok_or_else(no_principal)?;
+
+    Ok((principal.kind == PrincipalKind::Agent).then_some(SubjectRecord::Principal(id)))
 }
 
 /// The principal a V1 actor writes V2 rows as (`created_by`).

@@ -27,8 +27,6 @@ use atlas_custos::capability::Capability;
 use atlas_custos::capability::CapabilityAction;
 use atlas_custos::capability::CapabilityFamily;
 
-use atlas_custos::entities::authorization::SubjectRecord;
-
 use crate::{
     authz::v2_access,
     authz::{
@@ -74,7 +72,17 @@ pub(crate) async fn create_project(
 
     let actor = principal_to_actor(&auth.principal);
     let ctx = WorkspaceCtx::new(auth.workspace.id, actor);
+    let created_by_user_id = match &auth.principal {
+        Principal::User(uid) => Some(*uid),
+        Principal::ApiKey(_) | Principal::Group(_) => None,
+    };
+    let created_by_api_key_id = match &auth.principal {
+        Principal::ApiKey(kid) => Some(*kid),
+        Principal::User(_) | Principal::Group(_) => None,
+    };
     let v2_created_by = v2_access::created_by(&state, &auth.principal).await?;
+    let v2_creator =
+        v2_access::subject_of(&state, created_by_user_id, created_by_api_key_id, None).await?;
     let txn = state.db.begin().await.map_err(|e| ApiError::Internal {
         message: e.to_string(),
     })?;
@@ -96,14 +104,6 @@ pub(crate) async fn create_project(
     let creator_role = match auth.effective {
         r if r >= ResourceRole::Admin => ResourceRole::Admin,
         r => r,
-    };
-    let created_by_user_id = match &auth.principal {
-        Principal::User(uid) => Some(*uid),
-        Principal::ApiKey(_) | Principal::Group(_) => None,
-    };
-    let created_by_api_key_id = match &auth.principal {
-        Principal::ApiKey(kid) => Some(*kid),
-        Principal::User(_) | Principal::Group(_) => None,
     };
 
     let project_ref = atlas_acta::permissions::resource_ref_codec::to_core(
@@ -128,14 +128,16 @@ pub(crate) async fn create_project(
         message: e.to_string(),
     })?;
 
-    v2_access::grant_written(
-        &txn,
-        SubjectRecord::Principal(v2_created_by),
-        project_ref.clone(),
-        creator_role,
-        v2_created_by,
-    )
-    .await?;
+    if let Some(creator) = v2_creator {
+        v2_access::grant_written(
+            &txn,
+            creator,
+            project_ref.clone(),
+            creator_role,
+            v2_created_by,
+        )
+        .await?;
+    }
     let v2_visibility_grant = v2_access::visibility_written(
         &txn,
         auth.workspace.id,
