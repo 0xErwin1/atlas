@@ -14,6 +14,10 @@
 //! (a subtask too), and a project directly under its workspace. A folder
 //! chain is walked up to its root-most folder, whose project (if any) sits
 //! between the workspace and the folders.
+//!
+//! Every derived `path` column is fenced with `OFFSET 0`: Postgres otherwise
+//! substitutes its expression into each reference, copying the recursive
+//! folder walk many times over and spending seconds compiling the plan.
 
 use atlas_acta::provider::MAX_CHAIN_DEPTH;
 use atlas_core::ids::{SelectorSegment, Specificity};
@@ -66,7 +70,8 @@ pub fn predicate_to_sql(
 
     SqlFragment {
         where_clause: format!(
-            "EXISTS (SELECT 1 FROM (SELECT {path} AS path) {PATH_ALIAS} WHERE {condition})",
+            "EXISTS (SELECT 1 FROM (SELECT {path} AS path OFFSET 0) {PATH_ALIAS} \
+             WHERE {condition})",
             path = path_sql(kind, alias),
         ),
         binds: binder.binds,
@@ -220,7 +225,7 @@ pub enum VisibleKind {
 pub fn path_sql(kind: VisibleKind, alias: &str) -> String {
     format!(
         "(SELECT CASE WHEN cardinality(bounded.path) <= {MAX_CHAIN_DEPTH} THEN bounded.path END \
-          FROM (SELECT {unbounded} AS path) bounded)",
+          FROM (SELECT {unbounded} AS path OFFSET 0) bounded)",
         unbounded = unbounded_path_sql(kind, alias),
     )
 }
@@ -279,7 +284,7 @@ fn extended_sql(parent: &str, element: &str) -> String {
     format!(
         "(SELECT CASE WHEN parent.path IS NULL THEN NULL \
                       ELSE parent.path || ARRAY[{element}] END \
-          FROM (SELECT ({parent}) AS path) parent)"
+          FROM (SELECT ({parent}) AS path OFFSET 0) parent)"
     )
 }
 
