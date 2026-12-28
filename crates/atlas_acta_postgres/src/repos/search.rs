@@ -665,6 +665,8 @@ fn build_task_open_permission(clauses: &Clauses<'_>) -> String {
             FROM custos.permission_grants pg
             JOIN acta.projects granted_project
               ON pg.resource_ref = 'acta::project::' || granted_project.id::text
+             AND granted_project.workspace_id = $1
+             AND granted_project.deleted_at IS NULL
             WHERE {granted}
         )
         OR t.board_id IN (
@@ -672,6 +674,7 @@ fn build_task_open_permission(clauses: &Clauses<'_>) -> String {
             FROM custos.permission_grants pg
             JOIN acta.boards granted_board
               ON pg.resource_ref = 'acta::board::' || granted_board.id::text
+             AND granted_board.workspace_id = $1
             WHERE {granted}
         )
         OR t.board_id IN (

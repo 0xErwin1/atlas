@@ -838,3 +838,47 @@ async fn a_folder_grant_reaches_as_deep_as_get_does() {
 
     run(world, callers).await;
 }
+
+/// The resolver drops a deleted or foreign project from a task's chain, so a
+/// grant on one opens nothing, whatever board the task sits on.
+#[tokio::test]
+async fn a_grant_on_a_deleted_or_foreign_project_lists_nothing() {
+    let mut world = World::create().await;
+    let live = world.project("live", "LIV", "private").await;
+    let gone = world.project("gone", "GON", "private").await;
+    let away = world.project("away", "AWY", "private").await;
+    let (elsewhere, _) = support::seed_workspace(&world.db, "elsewhere").await;
+    let (deleted, deleted_id) = world.user("deleted", Some(MemberRole::Member)).await;
+    let (foreign, foreign_id) = world.user("foreign", Some(MemberRole::Member)).await;
+    world.grant("user_id", deleted_id, "project", gone.id).await;
+    world.grant("user_id", foreign_id, "project", away.id).await;
+    world
+        .exec(format!(
+            "UPDATE acta.tasks SET project_id = '{gone}' WHERE board_id = '{b0}'; \
+             UPDATE acta.tasks SET project_id = '{away}' WHERE board_id = '{b1}'; \
+             UPDATE acta.projects SET deleted_at = now() WHERE id = '{gone}'; \
+             UPDATE acta.projects SET workspace_id = '{ws}' WHERE id = '{away}'",
+            gone = gone.id,
+            away = away.id,
+            b0 = live.boards[0],
+            b1 = live.boards[1],
+            ws = elsewhere.id.0,
+        ))
+        .await;
+
+    let mut mismatches = Vec::new();
+    for (name, client) in [("deleted project", &deleted), ("foreign project", &foreign)] {
+        let can_open = openable(&world, client).await;
+        let served: BTreeSet<String> =
+            listed(client, &world.ws, &WorkspaceTaskQueryParams::default(), 200)
+                .await
+                .into_iter()
+                .collect();
+        if served != can_open {
+            mismatches.push(format!("{name}: served {served:?}, can open {can_open:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+    world.db.teardown().await;
+}
