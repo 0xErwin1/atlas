@@ -93,6 +93,7 @@ use crate::{
     authz::{
         Authorized, BoardRes, EditorMin, MinRole, TaskRes, TasksCreate, TasksDelete, TasksRead,
         TasksUpdate, ViewerMin, WorkspaceMember, authorize_board_destination,
+        authorized::effective_membership_for_user,
         batch_authorization::{
             BatchAuthorizationService, PgBatchAuthorizationSource, ProjectionSubject,
         },
@@ -4577,36 +4578,78 @@ pub(crate) async fn list_workspace_activity(
 /// approach is intentional: we do NOT re-encode permission rules in SQL. The
 /// SQL filter uses the resulting id sets as a pure data filter.
 ///
-/// Admin bypass (Owner/Admin membership, or root/system_admin) skips the per-project
-/// loop and returns `is_admin = true`, which causes the SQL to omit id-set filtering.
+/// An api key's scope is its own, capped by the scope its creator gets as a user.
 async fn compute_workspace_activity_scope(
     state: &AppState,
     member: &WorkspaceMember,
     ctx: &WorkspaceCtx,
 ) -> Result<WorkspaceActivityScope, ApiError> {
-    let is_admin = match (&member.user, &member.membership) {
-        (Some(user), _) if user.is_root || user.is_system_admin => true,
-        (_, Some(m)) if matches!(m.role, MemberRole::Owner | MemberRole::Admin) => true,
-        _ => false,
-    };
+    let membership = member.membership.as_ref().map(|m| m.role.clone());
 
-    if is_admin {
+    if let Some(user) = &member.user {
+        let is_superadmin = user.is_root || user.is_system_admin;
+        return principal_activity_scope(
+            state,
+            ctx,
+            Principal::User(user.id),
+            membership,
+            is_superadmin,
+        )
+        .await;
+    }
+
+    let key_id = member.api_key_id.ok_or(ApiError::Unauthorized)?;
+    let key = PgApiKeyRepo {
+        conn: (*state.db).clone(),
+    }
+    .get_by_id(key_id)
+    .await
+    .map_err(ApiError::Domain)?
+    .ok_or(ApiError::Unauthorized)?;
+    let creator_membership =
+        effective_membership_for_user(&state.db, key.created_by_user_id, &member.workspace).await?;
+    // Global admins resolve to `Admin`, so membership alone settles the bypass.
+    let creator_scope = principal_activity_scope(
+        state,
+        ctx,
+        Principal::User(key.created_by_user_id),
+        creator_membership,
+        false,
+    )
+    .await?;
+
+    let mut scope =
+        principal_activity_scope(state, ctx, Principal::ApiKey(key_id), membership, false).await?;
+    scope.creator_ceiling = Some(Box::new(creator_scope));
+
+    Ok(scope)
+}
+
+/// The activity scope one principal gets on its own.
+///
+/// Admin bypass (Owner/Admin membership, or root/system_admin) skips the per-project
+/// loop and returns `is_admin = true`, which causes the SQL to omit id-set filtering.
+async fn principal_activity_scope(
+    state: &AppState,
+    ctx: &WorkspaceCtx,
+    principal: Principal,
+    membership_role: Option<MemberRole>,
+    is_superadmin: bool,
+) -> Result<WorkspaceActivityScope, ApiError> {
+    if is_superadmin || matches!(membership_role, Some(MemberRole::Owner | MemberRole::Admin)) {
         return Ok(WorkspaceActivityScope {
             is_admin: true,
             project_ids: vec![],
             board_ids: vec![],
+            creator_ceiling: None,
         });
     }
 
-    let (principal, user_id, api_key_id) = match (&member.user, &member.api_key_id) {
-        (Some(user), _) => (Principal::User(user.id), Some(user.id), None),
-        (None, Some(kid)) => (Principal::ApiKey(*kid), None, Some(*kid)),
-        _ => {
-            return Err(ApiError::Unauthorized);
-        }
+    let (user_id, api_key_id) = match principal {
+        Principal::User(user_id) => (Some(user_id), None),
+        Principal::ApiKey(key_id) => (None, Some(key_id)),
+        Principal::Group(_) => return Err(ApiError::Unauthorized),
     };
-
-    let membership_role = member.membership.as_ref().map(|m| m.role.clone());
 
     let grant_repo = PgPermissionGrantRepo {
         conn: (*state.db).clone(),
@@ -4679,6 +4722,7 @@ async fn compute_workspace_activity_scope(
         is_admin: false,
         project_ids: accessible_project_ids,
         board_ids: accessible_board_ids,
+        creator_ceiling: None,
     })
 }
 

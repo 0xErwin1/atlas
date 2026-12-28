@@ -16,6 +16,7 @@ pub(crate) struct ApiKeyGrantPath {
 use crate::authz::ResourceRole;
 use crate::authz::ShareDenied;
 use crate::authz::authorize_grant_target;
+use crate::authz::authorized::{EntryGate, user_entry};
 use atlas_acta::actor::Actor;
 use atlas_acta::ids::ProjectId;
 use atlas_acta::ids::WorkspaceId;
@@ -343,6 +344,12 @@ pub(crate) async fn create_key_of_kind(
         scopes,
     };
 
+    // Resolved before the key exists, so a refused grant leaves nothing behind.
+    let initial_grant = match &fields.initial_grant {
+        Some(request) => Some(resolve_initial_grant(&state, user_id, request).await?),
+        None => None,
+    };
+
     let txn = (*state.db).begin().await.map_err(|e| ApiError::Internal {
         message: e.to_string(),
     })?;
@@ -383,8 +390,8 @@ pub(crate) async fn create_key_of_kind(
         message: e.to_string(),
     })?;
 
-    if let Some(grant_req) = fields.initial_grant {
-        create_initial_grant(&state, user_id, key.id, &grant_req).await?;
+    if let Some((workspace_id, role)) = initial_grant {
+        create_initial_grant(&state, user_id, key.id, workspace_id, role).await?;
     }
 
     Ok((
@@ -769,25 +776,14 @@ pub(crate) async fn delete_key_grant_core(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Creates a workspace-scope grant for a newly created key. Rejects admin roles
-/// (agent cap enforced via `authorize_grant_target`).
-async fn create_initial_grant(
+/// The workspace and role an `initial_grant` asks for. A workspace the caller
+/// cannot reach answers exactly like an unknown slug.
+async fn resolve_initial_grant(
     state: &AppState,
     user_id: UserId,
-    key_id: ApiKeyId,
     grant_req: &InitialGrantRequest,
-) -> Result<(), ApiError> {
+) -> Result<(WorkspaceId, ResourceRole), ApiError> {
     let role = parse_role(&grant_req.role)?;
-
-    authorize_grant_target(&Principal::ApiKey(key_id), role).map_err(|e| {
-        let message = match e {
-            ShareDenied::AgentCannotBeAdmin => {
-                "agents cannot be granted the Admin role".to_string()
-            }
-            _ => "insufficient permissions to create grant".to_string(),
-        };
-        ApiError::Forbidden { message }
-    })?;
 
     let ws_repo = PgWorkspaceRepo {
         conn: (*state.db).clone(),
@@ -800,18 +796,54 @@ async fn create_initial_grant(
         })?
         .ok_or(ApiError::NotFound)?;
 
+    let user = PgUserRepo {
+        conn: (*state.db).clone(),
+    }
+    .find_by_id(user_id)
+    .await
+    .map_err(|e| ApiError::Internal {
+        message: e.to_string(),
+    })?
+    .ok_or(ApiError::Unauthorized)?;
+
+    user_entry(&state.db, &user, &workspace, EntryGate::MembershipOrGrant)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+    Ok((workspace.id, role))
+}
+
+/// Creates a workspace-scope grant for a newly created key. Rejects admin roles
+/// (agent cap enforced via `authorize_grant_target`).
+async fn create_initial_grant(
+    state: &AppState,
+    user_id: UserId,
+    key_id: ApiKeyId,
+    workspace_id: WorkspaceId,
+    role: ResourceRole,
+) -> Result<(), ApiError> {
+    authorize_grant_target(&Principal::ApiKey(key_id), role).map_err(|e| {
+        let message = match e {
+            ShareDenied::AgentCannotBeAdmin => {
+                "agents cannot be granted the Admin role".to_string()
+            }
+            _ => "insufficient permissions to create grant".to_string(),
+        };
+        ApiError::Forbidden { message }
+    })?;
+
     let grant_repo = PgPermissionGrantRepo {
         conn: (*state.db).clone(),
     };
     grant_repo
         .upsert(NewPermissionGrant {
-            workspace_id: atlas_custos::WorkspaceScope(workspace.id.0),
+            workspace_id: atlas_custos::WorkspaceScope(workspace_id.0),
             user_id: None,
             api_key_id: Some(key_id),
             group_id: None,
             resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
                 &atlas_acta::permissions::ResourceRef::Workspace,
-                workspace.id,
+                workspace_id,
             ),
             role,
             created_by_user_id: Some(user_id),
