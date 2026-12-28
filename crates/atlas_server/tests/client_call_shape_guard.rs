@@ -905,6 +905,7 @@ const ATLAS_SERVER_TEST_PINS: &[(&str, usize)] = &[
     ("purge_audit_string_guard.rs", 0),
     ("rate_limit_field_pin.rs", 0),
     ("recoverable_deletion_migration.rs", 0),
+    ("related_title_leaks_migration.rs", 0),
     ("reg5_idempotent_rule_conformance.rs", 0),
     ("reg5_registry_build.rs", 0),
     ("registry_provider_catalog.rs", 0),
@@ -1815,9 +1816,9 @@ fn api_events_stream_namespaced_sites_match_their_declared_home() {
 
     assert_eq!(
         sites.len(),
-        6,
-        "expected 6 namespaced sites in crates/atlas_server/tests/api_events_stream.rs (PR11c; \
-         one of the file's 7 flat-call-shaped sites is PgBoardRepo::create_board, never migrated), \
+        17,
+        "expected 17 namespaced sites in crates/atlas_server/tests/api_events_stream.rs (PR11c; \
+         one of the file's 18 flat-call-shaped sites is PgBoardRepo::create_board, never migrated), \
          found: {sites:?}"
     );
 

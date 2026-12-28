@@ -25,15 +25,23 @@ use std::time::Duration;
 use atlas_acta::actor::Actor;
 use atlas_acta::actor::WorkspaceCtx;
 use atlas_acta::entities::boards_tasks::NewBoard;
+use atlas_acta::entities::documents::NewDocument;
+use atlas_acta::entities::events::{
+    DocumentCreatedPayload, DomainEvent, FolderCreatedPayload, TaskUpdatedPayload,
+};
 use atlas_acta::entities::identity::MemberRole;
-use atlas_acta::entities::workspace_core::NewProject;
+use atlas_acta::entities::workspace_core::{NewFolder, NewProject};
 use atlas_acta::ids::BoardId;
+use atlas_acta::ids::DocumentId;
+use atlas_acta::ids::FolderId;
 use atlas_acta::ids::ProjectId;
+use atlas_acta::ids::TaskId;
 use atlas_acta::ids::WorkspaceId;
 use atlas_acta::permissions::Visibility;
 use atlas_acta::permissions::VisibilityRole;
 use atlas_acta_postgres::repos::boards_tasks::{BoardRepo, PgBoardRepo};
 use atlas_acta_postgres::repos::identity::MembershipRepo;
+use atlas_acta_postgres::repos::outbox::PgOutboxRepo;
 use atlas_api::dtos::{
     CreateProjectRequest,
     boards_tasks::{CreateColumnRequest, CreateTaskRequest, MoveTaskRequest},
@@ -51,9 +59,14 @@ use atlas_server::authz::policy::NewPermissionGrant;
 use atlas_server::{
     auth::tokens::{generate_api_key, hash_token},
     live::LiveEvent,
-    persistence::repos::{ApiKeyRepo, NewApiKey, PermissionGrantRepo, PgProjectRepo, ProjectRepo},
+    persistence::repos::{
+        ApiKeyRepo, FolderRepo, NewApiKey, PermissionGrantRepo, PgFolderRepo, PgProjectRepo,
+        ProjectRepo,
+    },
+    services::DocumentService,
     state::AppState,
 };
+use sea_orm::TransactionTrait;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -168,9 +181,88 @@ async fn open_stream(base: &str, ws_slug: &str, token: &str) -> reqwest::Respons
     resp
 }
 
+async fn start_outbox_listener(
+    db: &support::TestDb,
+    hub: atlas_server::live::LiveEventHub,
+) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    let pool = db.conn().get_postgres_connection_pool().clone();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(atlas_server::live::run_listener(pool, hub, shutdown_rx));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    (shutdown_tx, handle)
+}
+
+async fn stop_outbox_listener(
+    shutdown_tx: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+) {
+    shutdown_tx.send(true).expect("signal listener shutdown");
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("listener must stop within timeout")
+        .expect("listener task must finish cleanly");
+}
+
+async fn insert_workspace_sentinel(db: &support::TestDb, ctx: &WorkspaceCtx) -> Uuid {
+    let sentinel = Uuid::now_v7();
+    let txn = db.conn().begin().await.expect("begin sentinel txn");
+    PgOutboxRepo::insert_in(
+        &txn,
+        ctx,
+        None,
+        None,
+        DomainEvent::TaskUpdated(TaskUpdatedPayload {
+            task_id: TaskId(sentinel),
+            changed_fields: vec!["sentinel".into()],
+        }),
+    )
+    .await
+    .expect("insert workspace sentinel");
+    txn.commit().await.expect("commit workspace sentinel");
+    sentinel
+}
+
+async fn grant_viewer_to_user(
+    db: &support::TestDb,
+    workspace_id: WorkspaceId,
+    owner_id: UserId,
+    user_id: UserId,
+    resource: atlas_acta::permissions::ResourceRef,
+) {
+    PgPermissionGrantRepo {
+        conn: db.conn().clone(),
+    }
+    .upsert(NewPermissionGrant {
+        workspace_id: atlas_custos::WorkspaceScope(workspace_id.0),
+        user_id: Some(user_id),
+        api_key_id: None,
+        group_id: None,
+        resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(&resource, workspace_id),
+        role: ResourceRole::Viewer,
+        created_by_user_id: Some(owner_id),
+        created_by_api_key_id: None,
+    })
+    .await
+    .expect("grant viewer");
+}
+
 // ---------------------------------------------------------------------------
 // 1. Happy path: a forwarded event reaches the connected principal.
 // ---------------------------------------------------------------------------
+
+fn assert_forbidden_or_not_found<T: std::fmt::Debug>(
+    result: Result<T, atlas_client::ClientError>,
+    context: &str,
+) {
+    match result {
+        Err(atlas_client::ClientError::Api(problem)) => assert!(
+            problem.status == 403 || problem.status == 404,
+            "{context}: expected 403 or 404, got {}",
+            problem.status
+        ),
+        other => panic!("{context}: expected an API error, got {other:?}"),
+    }
+}
 
 #[tokio::test]
 async fn stream_delivers_forwarded_event_to_connected_principal() {
@@ -1053,6 +1145,561 @@ async fn task_move_reaches_authenticated_sse_through_outbox_listener() {
         .await
         .expect("listener must stop within timeout")
         .expect("listener task must finish cleanly");
+    drop(server);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn projectless_document_created_does_not_reach_member_who_cannot_get_it() {
+    let db = support::TestDb::create().await.expect("TestDb");
+    let state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    let hub = state.live.clone();
+    let server = support::TestServer::spawn_with_state(state).await;
+
+    let (owner_client, ws, owner) =
+        support::login_user_with_workspace(&server, &db, "sse-projectless-doc-owner").await;
+    let owner_token = owner_client.token().expect("owner token").to_string();
+    let (member_client, member) =
+        support::login_user(&server, &db, "sse-projectless-doc-member").await;
+    let member_ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(member.id.0)),
+    );
+    db.membership_repo()
+        .add(&member_ctx, member.id, MemberRole::Member)
+        .await
+        .expect("add plain member");
+    let member_token = member_client.token().expect("member token").to_string();
+    let ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(owner.id.0)),
+    );
+
+    let (shutdown_tx, listener) = start_outbox_listener(&db, hub.clone()).await;
+    let mut owner_resp = open_stream(server.base_url(), &ws.slug, &owner_token).await;
+    let mut member_resp = open_stream(server.base_url(), &ws.slug, &member_token).await;
+
+    let documents = DocumentService::new(db.conn().clone(), 50);
+    let doc = documents
+        .create(
+            &ctx,
+            NewDocument {
+                title: "Projectless hidden document".to_owned(),
+                slug: Some("projectless-hidden-doc".to_owned()),
+                content: "top secret body".to_owned(),
+                folder_id: None,
+                project_id: None,
+                frontmatter: None,
+            },
+        )
+        .await
+        .expect("create projectless document");
+    let slug = doc.slug.clone().expect("document slug");
+
+    assert_forbidden_or_not_found(
+        member_client.acta().get_document(&ws.slug, &slug).await,
+        "member must not GET a projectless document they cannot access",
+    );
+    let visible = owner_client
+        .acta()
+        .get_document(&ws.slug, &slug)
+        .await
+        .expect("owner can open the projectless document");
+    assert_eq!(visible.title, "Projectless hidden document");
+
+    let sentinel = insert_workspace_sentinel(&db, &ctx).await;
+    let (member_name, member_data) =
+        next_sse_event(&mut member_resp, &mut String::new(), Duration::from_secs(5))
+            .await
+            .expect("member must receive the workspace sentinel");
+    assert_eq!(
+        member_name, "task.updated",
+        "plain member must not receive a projectless document event; got {member_name}: {member_data}"
+    );
+    assert!(member_data.contains(&sentinel.to_string()));
+    assert!(!member_data.contains("Projectless hidden document"));
+
+    let (owner_name, owner_data) =
+        next_sse_event(&mut owner_resp, &mut String::new(), Duration::from_secs(5))
+            .await
+            .expect("owner must receive the projectless document event");
+    assert_eq!(owner_name, "document.created");
+    assert!(owner_data.contains("Projectless hidden document"));
+
+    drop(owner_resp);
+    drop(member_resp);
+    stop_outbox_listener(shutdown_tx, listener).await;
+    drop(server);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn projectless_folder_created_does_not_reach_member_who_cannot_open_it() {
+    let db = support::TestDb::create().await.expect("TestDb");
+    let state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    let hub = state.live.clone();
+    let server = support::TestServer::spawn_with_state(state).await;
+
+    let (owner_client, ws, owner) =
+        support::login_user_with_workspace(&server, &db, "sse-projectless-folder-owner").await;
+    let owner_token = owner_client.token().expect("owner token").to_string();
+    let (member_client, member) =
+        support::login_user(&server, &db, "sse-projectless-folder-member").await;
+    let member_ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(member.id.0)),
+    );
+    db.membership_repo()
+        .add(&member_ctx, member.id, MemberRole::Member)
+        .await
+        .expect("add plain member");
+    let member_token = member_client.token().expect("member token").to_string();
+    let ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(owner.id.0)),
+    );
+
+    let (shutdown_tx, listener) = start_outbox_listener(&db, hub.clone()).await;
+    let mut owner_resp = open_stream(server.base_url(), &ws.slug, &owner_token).await;
+    let mut member_resp = open_stream(server.base_url(), &ws.slug, &member_token).await;
+
+    let folder = PgFolderRepo {
+        conn: db.conn().clone(),
+    }
+    .create(
+        &ctx,
+        NewFolder {
+            project_id: None,
+            parent_folder_id: None,
+            name: "Projectless hidden folder".to_owned(),
+        },
+    )
+    .await
+    .expect("create projectless folder");
+
+    assert_forbidden_or_not_found(
+        member_client.acta().get_folder(&ws.slug, folder.id.0).await,
+        "member must not open a projectless folder they cannot access",
+    );
+    let visible = owner_client
+        .acta()
+        .get_folder(&ws.slug, folder.id.0)
+        .await
+        .expect("owner can open the projectless folder");
+    assert_eq!(visible.name, "Projectless hidden folder");
+
+    let sentinel = insert_workspace_sentinel(&db, &ctx).await;
+    let (member_name, member_data) =
+        next_sse_event(&mut member_resp, &mut String::new(), Duration::from_secs(5))
+            .await
+            .expect("member must receive the workspace sentinel");
+    assert_eq!(
+        member_name, "task.updated",
+        "plain member must not receive a projectless folder event; got {member_name}: {member_data}"
+    );
+    assert!(member_data.contains(&sentinel.to_string()));
+    assert!(!member_data.contains("Projectless hidden folder"));
+
+    let (owner_name, owner_data) =
+        next_sse_event(&mut owner_resp, &mut String::new(), Duration::from_secs(5))
+            .await
+            .expect("owner must receive the projectless folder event");
+    assert_eq!(owner_name, "folder.created");
+    assert!(owner_data.contains("Projectless hidden folder"));
+
+    drop(owner_resp);
+    drop(member_resp);
+    stop_outbox_listener(shutdown_tx, listener).await;
+    drop(server);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn projectless_document_event_resolves_through_its_folder_grant() {
+    let db = support::TestDb::create().await.expect("TestDb");
+    let state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    let hub = state.live.clone();
+    let server = support::TestServer::spawn_with_state(state).await;
+
+    let (_owner_client, ws, owner) =
+        support::login_user_with_workspace(&server, &db, "sse-folder-grant-owner").await;
+    let (member_client, member) =
+        support::login_user(&server, &db, "sse-folder-grant-member").await;
+    let member_ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(member.id.0)),
+    );
+    db.membership_repo()
+        .add(&member_ctx, member.id, MemberRole::Member)
+        .await
+        .expect("add plain member");
+    let member_token = member_client.token().expect("member token").to_string();
+    let ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(owner.id.0)),
+    );
+
+    let folder = PgFolderRepo {
+        conn: db.conn().clone(),
+    }
+    .create(
+        &ctx,
+        NewFolder {
+            project_id: None,
+            parent_folder_id: None,
+            name: "Shared projectless folder".to_owned(),
+        },
+    )
+    .await
+    .expect("create projectless folder");
+    grant_viewer_to_user(
+        &db,
+        ws.id,
+        owner.id,
+        member.id,
+        atlas_acta::permissions::ResourceRef::Folder(folder.id),
+    )
+    .await;
+    let folder_view = member_client
+        .acta()
+        .get_folder(&ws.slug, folder.id.0)
+        .await
+        .expect("folder grant opens the folder");
+    assert_eq!(folder_view.name, "Shared projectless folder");
+
+    let (shutdown_tx, listener) = start_outbox_listener(&db, hub.clone()).await;
+    let mut member_resp = open_stream(server.base_url(), &ws.slug, &member_token).await;
+
+    let documents = DocumentService::new(db.conn().clone(), 50);
+    let doc = documents
+        .create(
+            &ctx,
+            NewDocument {
+                title: "Granted projectless document".to_owned(),
+                slug: Some("granted-projectless-doc".to_owned()),
+                content: "body".to_owned(),
+                folder_id: Some(folder.id),
+                project_id: None,
+                frontmatter: None,
+            },
+        )
+        .await
+        .expect("create projectless document in granted folder");
+
+    let (name, data) = next_sse_event(&mut member_resp, &mut String::new(), Duration::from_secs(5))
+        .await
+        .expect("folder grant must admit the document event");
+    assert_eq!(name, "document.created");
+    assert!(data.contains(&doc.id.0.to_string()));
+    assert!(data.contains("Granted projectless document"));
+
+    drop(member_resp);
+    stop_outbox_listener(shutdown_tx, listener).await;
+    drop(server);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn projectless_document_deleted_reaches_only_those_who_could_see_it() {
+    let db = support::TestDb::create().await.expect("TestDb");
+    let state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    let hub = state.live.clone();
+    let server = support::TestServer::spawn_with_state(state).await;
+
+    let (_owner_client, ws, owner) =
+        support::login_user_with_workspace(&server, &db, "sse-doc-deleted-owner").await;
+    let (granted_client, granted) =
+        support::login_user(&server, &db, "sse-doc-deleted-granted").await;
+    let granted_ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(granted.id.0)),
+    );
+    db.membership_repo()
+        .add(&granted_ctx, granted.id, MemberRole::Member)
+        .await
+        .expect("add granted member");
+    let granted_token = granted_client.token().expect("granted token").to_string();
+    let (unpriv_client, unpriv) = support::login_user(&server, &db, "sse-doc-deleted-unpriv").await;
+    let unpriv_ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(unpriv.id.0)),
+    );
+    db.membership_repo()
+        .add(&unpriv_ctx, unpriv.id, MemberRole::Member)
+        .await
+        .expect("add unpriv member");
+    let unpriv_token = unpriv_client.token().expect("unpriv token").to_string();
+    let ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(owner.id.0)),
+    );
+
+    let documents = DocumentService::new(db.conn().clone(), 50);
+    let doc = documents
+        .create(
+            &ctx,
+            NewDocument {
+                title: "Deletable projectless document".to_owned(),
+                slug: Some("deletable-projectless-doc".to_owned()),
+                content: "body".to_owned(),
+                folder_id: None,
+                project_id: None,
+                frontmatter: None,
+            },
+        )
+        .await
+        .expect("create projectless document");
+    grant_viewer_to_user(
+        &db,
+        ws.id,
+        owner.id,
+        granted.id,
+        atlas_acta::permissions::ResourceRef::Document(DocumentId(doc.id.0)),
+    )
+    .await;
+    let slug = doc.slug.clone().expect("document slug");
+    granted_client
+        .acta()
+        .get_document(&ws.slug, &slug)
+        .await
+        .expect("grant opens the document before deletion");
+    assert_forbidden_or_not_found(
+        unpriv_client.acta().get_document(&ws.slug, &slug).await,
+        "ungranted member must not GET the document",
+    );
+
+    let (shutdown_tx, listener) = start_outbox_listener(&db, hub.clone()).await;
+    let mut granted_resp = open_stream(server.base_url(), &ws.slug, &granted_token).await;
+    let mut unpriv_resp = open_stream(server.base_url(), &ws.slug, &unpriv_token).await;
+
+    documents
+        .soft_delete(&ctx, doc.id)
+        .await
+        .expect("delete projectless document");
+    assert_forbidden_or_not_found(
+        granted_client.acta().get_document(&ws.slug, &slug).await,
+        "deleted document is no longer GETtable",
+    );
+
+    let sentinel = insert_workspace_sentinel(&db, &ctx).await;
+    let (granted_name, granted_data) = next_sse_event(
+        &mut granted_resp,
+        &mut String::new(),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("granted member must receive the deletion event");
+    assert_eq!(granted_name, "document.deleted");
+    assert!(granted_data.contains(&doc.id.0.to_string()));
+
+    let (unpriv_name, unpriv_data) =
+        next_sse_event(&mut unpriv_resp, &mut String::new(), Duration::from_secs(5))
+            .await
+            .expect("unpriv member must receive the workspace sentinel");
+    assert_eq!(
+        unpriv_name, "task.updated",
+        "ungranted member must not receive the deletion event; got {unpriv_name}: {unpriv_data}"
+    );
+    assert!(unpriv_data.contains(&sentinel.to_string()));
+
+    drop(granted_resp);
+    drop(unpriv_resp);
+    stop_outbox_listener(shutdown_tx, listener).await;
+    drop(server);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn projectless_folder_deleted_reaches_only_those_who_could_open_it() {
+    let db = support::TestDb::create().await.expect("TestDb");
+    let state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    let hub = state.live.clone();
+    let server = support::TestServer::spawn_with_state(state).await;
+
+    let (_owner_client, ws, owner) =
+        support::login_user_with_workspace(&server, &db, "sse-folder-deleted-owner").await;
+    let (granted_client, granted) =
+        support::login_user(&server, &db, "sse-folder-deleted-granted").await;
+    let granted_ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(granted.id.0)),
+    );
+    db.membership_repo()
+        .add(&granted_ctx, granted.id, MemberRole::Member)
+        .await
+        .expect("add granted member");
+    let granted_token = granted_client.token().expect("granted token").to_string();
+    let (unpriv_client, unpriv) =
+        support::login_user(&server, &db, "sse-folder-deleted-unpriv").await;
+    let unpriv_ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(unpriv.id.0)),
+    );
+    db.membership_repo()
+        .add(&unpriv_ctx, unpriv.id, MemberRole::Member)
+        .await
+        .expect("add unpriv member");
+    let unpriv_token = unpriv_client.token().expect("unpriv token").to_string();
+    let ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(owner.id.0)),
+    );
+
+    let repo = PgFolderRepo {
+        conn: db.conn().clone(),
+    };
+    let folder = repo
+        .create(
+            &ctx,
+            NewFolder {
+                project_id: None,
+                parent_folder_id: None,
+                name: "Deletable projectless folder".to_owned(),
+            },
+        )
+        .await
+        .expect("create projectless folder");
+    grant_viewer_to_user(
+        &db,
+        ws.id,
+        owner.id,
+        granted.id,
+        atlas_acta::permissions::ResourceRef::Folder(FolderId(folder.id.0)),
+    )
+    .await;
+    granted_client
+        .acta()
+        .get_folder(&ws.slug, folder.id.0)
+        .await
+        .expect("grant opens the folder before deletion");
+    assert_forbidden_or_not_found(
+        unpriv_client.acta().get_folder(&ws.slug, folder.id.0).await,
+        "ungranted member must not open the folder",
+    );
+
+    let (shutdown_tx, listener) = start_outbox_listener(&db, hub.clone()).await;
+    let mut granted_resp = open_stream(server.base_url(), &ws.slug, &granted_token).await;
+    let mut unpriv_resp = open_stream(server.base_url(), &ws.slug, &unpriv_token).await;
+
+    repo.soft_delete(&ctx, folder.id)
+        .await
+        .expect("delete projectless folder");
+    assert_forbidden_or_not_found(
+        granted_client
+            .acta()
+            .get_folder(&ws.slug, folder.id.0)
+            .await,
+        "deleted folder is no longer openable",
+    );
+
+    let sentinel = insert_workspace_sentinel(&db, &ctx).await;
+    let (granted_name, granted_data) = next_sse_event(
+        &mut granted_resp,
+        &mut String::new(),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("granted member must receive the folder deletion event");
+    assert_eq!(granted_name, "folder.deleted");
+    assert!(granted_data.contains(&folder.id.0.to_string()));
+
+    let (unpriv_name, unpriv_data) =
+        next_sse_event(&mut unpriv_resp, &mut String::new(), Duration::from_secs(5))
+            .await
+            .expect("unpriv member must receive the workspace sentinel");
+    assert_eq!(
+        unpriv_name, "task.updated",
+        "ungranted member must not receive the folder deletion event; got {unpriv_name}: {unpriv_data}"
+    );
+    assert!(unpriv_data.contains(&sentinel.to_string()));
+
+    drop(granted_resp);
+    drop(unpriv_resp);
+    stop_outbox_listener(shutdown_tx, listener).await;
+    drop(server);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn unresolvable_document_and_folder_events_fail_closed_even_for_owner() {
+    let db = support::TestDb::create().await.expect("TestDb");
+    let state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    let hub = state.live.clone();
+    let server = support::TestServer::spawn_with_state(state).await;
+
+    let (owner_client, ws, owner) =
+        support::login_user_with_workspace(&server, &db, "sse-unresolvable-owner").await;
+    let owner_token = owner_client.token().expect("owner token").to_string();
+    let ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(owner.id.0)),
+    );
+
+    let (shutdown_tx, listener) = start_outbox_listener(&db, hub.clone()).await;
+    let mut owner_resp = open_stream(server.base_url(), &ws.slug, &owner_token).await;
+
+    let missing_doc = Uuid::now_v7();
+    let missing_folder = Uuid::now_v7();
+    let txn = db
+        .conn()
+        .begin()
+        .await
+        .expect("begin unresolved events txn");
+    PgOutboxRepo::insert_in(
+        &txn,
+        &ctx,
+        None,
+        None,
+        DomainEvent::DocumentCreated(DocumentCreatedPayload {
+            document_id: DocumentId(missing_doc),
+            slug: "missing-secret".to_owned(),
+            title: "Missing secret document".to_owned(),
+            project_id: None,
+            folder_id: None,
+        }),
+    )
+    .await
+    .expect("insert missing document event");
+    PgOutboxRepo::insert_in(
+        &txn,
+        &ctx,
+        None,
+        None,
+        DomainEvent::FolderCreated(FolderCreatedPayload {
+            folder_id: FolderId(missing_folder),
+            project_id: None,
+            name: "Missing secret folder".to_owned(),
+        }),
+    )
+    .await
+    .expect("insert missing folder event");
+    txn.commit().await.expect("commit unresolved events txn");
+
+    let sentinel = insert_workspace_sentinel(&db, &ctx).await;
+    let (name, data) = next_sse_event(&mut owner_resp, &mut String::new(), Duration::from_secs(5))
+        .await
+        .expect("owner must receive the workspace sentinel");
+    assert_eq!(
+        name, "task.updated",
+        "unresolvable document/folder events must fail closed; got {name}: {data}"
+    );
+    assert!(data.contains(&sentinel.to_string()));
+    assert!(!data.contains("Missing secret"));
+
+    drop(owner_resp);
+    stop_outbox_listener(shutdown_tx, listener).await;
     drop(server);
     db.teardown().await;
 }
