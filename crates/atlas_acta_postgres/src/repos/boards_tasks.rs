@@ -63,6 +63,7 @@ use atlas_acta::ports::boards_tasks::WorkspaceActivityScope;
 use atlas_core::error::DomainError;
 use atlas_core::position;
 use atlas_core::principal::ApiKeyId;
+use atlas_core::principal::Principal;
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
@@ -81,6 +82,7 @@ use crate::live_ancestors::{
     live_project, live_task_ancestor_chain, live_task_chain,
 };
 use crate::repos::outbox::PgOutboxRepo;
+use crate::repos::search::{principal_bind_id, task_open_permission};
 use atlas_postgres::db_err;
 
 pub use atlas_acta::ports::boards_tasks::BoardRepo;
@@ -1294,6 +1296,8 @@ impl TaskRepo for PgTaskRepo {
     async fn list_by_workspace_filtered(
         &self,
         ctx: &WorkspaceCtx,
+        principal: &Principal,
+        bypass: bool,
         filters: &TaskViewFilters,
         after: Option<TaskListCursor>,
         limit: u64,
@@ -1304,6 +1308,9 @@ impl TaskRepo for PgTaskRepo {
 
         // $1 — workspace_id (always-on predicate)
         values.push(ctx.workspace_id.0.into());
+
+        // $2 — principal id, read by the permission predicate
+        values.push(principal_bind_id(principal).into());
 
         let mut clauses: Vec<String> = Vec::new();
 
@@ -1466,16 +1473,20 @@ impl TaskRepo for PgTaskRepo {
             r#"
             SELECT t.*
             FROM acta.tasks t
+            LEFT JOIN acta.projects p
+              ON p.id = t.project_id AND p.workspace_id = $1 AND p.deleted_at IS NULL
             WHERE t.workspace_id = $1
               AND t.parent_task_id IS NULL
               AND t.deleted_at IS NULL
               AND {task_board_live}
+              AND ({permission})
               {extra_where}
               {cursor_cond}
             {order_clause}
             LIMIT ${limit_param}
             "#,
             task_board_live = board_chain_is_live_sql("t.board_id"),
+            permission = task_open_permission(principal, bypass),
         );
 
         task::Model::find_by_statement(Statement::from_sql_and_values(

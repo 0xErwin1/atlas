@@ -841,6 +841,7 @@ const ATLAS_SERVER_TEST_PINS: &[(&str, usize)] = &[
     ("api_webhooks.rs", 0),
     ("api_workspace_activity.rs", 0),
     ("api_workspace_attachments.rs", 0),
+    ("api_workspace_task_visibility.rs", 0),
     ("api_workspace_tasks.rs", 0),
     ("api_workspaces.rs", 0),
     ("app_state.rs", 0),

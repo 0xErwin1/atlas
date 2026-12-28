@@ -4850,11 +4850,21 @@ pub(crate) async fn list_workspace_tasks(
 ) -> Result<Json<Page<TaskSummaryDto>>, ApiError> {
     let q = parse_workspace_task_query(raw_query.as_deref().unwrap_or(""))?;
 
-    let actor = match (&member.user, &member.api_key_id) {
-        (Some(user), _) => Actor::User(atlas_acta::actor::UserAttributionId(user.id.0)),
-        (None, Some(key_id)) => Actor::ApiKey(atlas_acta::actor::ApiKeyAttributionId(key_id.0)),
+    let (actor, principal) = match (&member.user, &member.api_key_id) {
+        (Some(user), _) => (
+            Actor::User(atlas_acta::actor::UserAttributionId(user.id.0)),
+            Principal::User(user.id),
+        ),
+        (None, Some(key_id)) => (
+            Actor::ApiKey(atlas_acta::actor::ApiKeyAttributionId(key_id.0)),
+            Principal::ApiKey(*key_id),
+        ),
         (None, None) => return Err(ApiError::Unauthorized),
     };
+    let bypass = member
+        .user
+        .as_ref()
+        .is_some_and(|user| user.is_root || user.is_system_admin);
 
     if let Some(key_id) = member.api_key_id {
         enforce_api_key_scope(
@@ -4971,7 +4981,7 @@ pub(crate) async fn list_workspace_tasks(
     let repo = PgTaskRepo::new((*state.db).clone());
 
     let mut tasks = repo
-        .list_by_workspace_filtered(&ctx, &filters, after, limit + 1)
+        .list_by_workspace_filtered(&ctx, &principal, bypass, &filters, after, limit + 1)
         .await
         .map_err(ApiError::Domain)?;
 

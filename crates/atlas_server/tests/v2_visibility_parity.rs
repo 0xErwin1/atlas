@@ -16,7 +16,7 @@
 //! or the key's agent principal. Root sees everything in both models.
 //!
 //! Named divergences, where V2 deliberately differs from what V1 serves. The
-//! ones the parity sweep meets (Q3, Q6, Q7, Q9) are rows of
+//! ones the parity sweep meets (Q3, Q7, Q9) are rows of
 //! [`named_divergences`], each with the exact ids V1 and V2 serve, and the
 //! sweep asserts them; the others (Q2, Q4, Q5, Q8) sit outside the sweep's
 //! listings and have one test each. E13's MIG-5 verification reuses this
@@ -33,9 +33,9 @@
 //!   board route's gate honors folder grants, so lists agree.)
 //! - Q5: the V1 project list SQL shows non-private projects to any user, even
 //!   a non-member; the V1 member gate masks it.
-//! - Q6: the V1 workspace task list shows every top-level task to whoever
-//!   passes its member gate (a plain member, an agent key with workspace
-//!   access), private projects included; V2 closes that leak.
+//! - Q6 (closed): the V1 workspace task list shows a top-level task only to
+//!   who can open it, private projects, group grants and folder grants
+//!   included, so it agrees with V2 and the sweep expects parity.
 //! - Q7: a folder or board grant alone cannot pass V1's project or board
 //!   gate, so V1 lists nothing, while V2 lists the rows the grant covers.
 //! - Q8: V1 hides nothing below a gate; a V2 block rule or an enforced deny
@@ -1029,7 +1029,6 @@ fn divergence(
 /// (principal, listing) pair must serve the same pages in both models.
 fn named_divergences(world: &World) -> Vec<Divergence> {
     let (public, private) = (&world.public, &world.private);
-    let every_task = [public.all_tasks(), private.all_tasks()].concat();
     let private_folders = vec![private.root_folder, private.subfolder];
 
     let mut table = vec![
@@ -1039,27 +1038,6 @@ fn named_divergences(world: &World) -> Vec<Divergence> {
             "Q3",
             vec![public.id],
             vec![public.id, private.id],
-        ),
-        divergence(
-            "member",
-            Listing::WorkspaceTasks,
-            "Q6",
-            every_task.clone(),
-            public.all_tasks(),
-        ),
-        divergence(
-            "agent",
-            Listing::WorkspaceTasks,
-            "Q6",
-            every_task.clone(),
-            public.all_tasks(),
-        ),
-        divergence(
-            "foldered",
-            Listing::WorkspaceTasks,
-            "Q6",
-            every_task,
-            [public.all_tasks(), private.tasks[1].clone()].concat(),
         ),
         divergence(
             "foldered",
@@ -1363,6 +1341,29 @@ async fn q5_the_member_gate_masks_the_v1_project_sql_for_non_members() {
     );
     assert!(v1.is_empty());
     assert!(v2.is_empty());
+}
+
+/// Q6, closed: each model serves a member exactly the public tasks, and
+/// reaches the private ones through the group or folder grant that opens them.
+#[tokio::test]
+async fn q6_the_workspace_task_list_hides_what_the_caller_cannot_open() {
+    let world = seed_world().await;
+    let service = service(&world, DenyMode::Disabled);
+    let (public, private) = (&world.public, &world.private);
+    let every_task = [public.all_tasks(), private.all_tasks()].concat();
+    let foldered = [public.all_tasks(), private.tasks[1].clone()].concat();
+
+    for (name, expected) in [
+        ("member", public.all_tasks()),
+        ("agent", public.all_tasks()),
+        ("grouped", every_task),
+        ("foldered", foldered),
+    ] {
+        let (v1, v2) = both_ids(&world, &service, name, Listing::WorkspaceTasks).await;
+
+        assert_eq!(v1, expected, "{name} under V1");
+        assert_eq!(v2, expected, "{name} under V2");
+    }
 }
 
 /// Q8: V1 hides nothing below its gate. A V2 grant on a folder without the

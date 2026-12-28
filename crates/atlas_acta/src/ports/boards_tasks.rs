@@ -13,6 +13,7 @@ use crate::{
     },
 };
 use async_trait::async_trait;
+use atlas_core::principal::Principal;
 use chrono::{DateTime, Utc};
 
 /// Resolved access scope for workspace activity queries.
@@ -278,9 +279,13 @@ pub trait TaskRepo: Send + Sync {
     /// - `workspace_id = ctx.workspace_id`
     /// - `parent_task_id IS NULL` (top-level only)
     /// - `deleted_at IS NULL`
+    /// - `principal` can open the task; `bypass` marks a root or system admin
+    ///   user
     async fn list_by_workspace_filtered(
         &self,
         ctx: &WorkspaceCtx,
+        principal: &Principal,
+        bypass: bool,
         filters: &TaskViewFilters,
         after: Option<TaskListCursor>,
         limit: u64,

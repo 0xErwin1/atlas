@@ -582,16 +582,21 @@ fn permission_for(
 ) -> String {
     match principal {
         Principal::User(_) => disjunction(&Clauses::user("$2", bypass)),
-        Principal::ApiKey(_) => key_within_creator(
+        Principal::ApiKey(_) => key_permission(
             &disjunction(&Clauses::grants_only("api_key_id")),
-            |creator, superadmin| {
-                let mut clauses = Clauses::user(creator, false);
-                clauses.owner_admin = format!("{} OR {superadmin}", clauses.owner_admin);
-                disjunction(&clauses)
-            },
+            disjunction,
         ),
         Principal::Group(_) => disjunction(&Clauses::grants_only("user_id")),
     }
+}
+
+/// `as_key` capped by what the key's creator passes under `disjunction`.
+fn key_permission(as_key: &str, disjunction: fn(&Clauses<'_>) -> String) -> String {
+    key_within_creator(as_key, |creator, superadmin| {
+        let mut clauses = Clauses::user(creator, false);
+        clauses.owner_admin = format!("{} OR {superadmin}", clauses.owner_admin);
+        disjunction(&clauses)
+    })
 }
 
 /// The condition under which `principal` reads the document row `d`, joined to
@@ -603,6 +608,85 @@ pub fn doc_permission(principal: &Principal, bypass: bool) -> String {
 /// The task counterpart of [`doc_permission`], over the row `t`.
 pub fn task_permission(principal: &Principal, bypass: bool) -> String {
     permission_for(principal, bypass, build_task_permission)
+}
+
+/// The condition under which `principal` can open the task row `t`, joined to
+/// its live project `p`: the answer the V1 resolver gives on the task itself.
+/// Beyond [`task_permission`], which search keeps, it counts folder grants,
+/// group grants, and a global key's inherited reach.
+pub fn task_open_permission(principal: &Principal, bypass: bool) -> String {
+    match principal {
+        Principal::ApiKey(_) => {
+            let as_key = build_task_open_permission(&Clauses::grants_only("api_key_id"));
+            key_permission(
+                &format!("(SELECT is_global FROM custos.api_keys WHERE id = $2) OR {as_key}"),
+                build_task_open_permission,
+            )
+        }
+        Principal::User(_) | Principal::Group(_) => {
+            permission_for(principal, bypass, build_task_open_permission)
+        }
+    }
+}
+
+fn build_task_open_permission(clauses: &Clauses<'_>) -> String {
+    let Clauses {
+        column: principal_col,
+        id: principal_id,
+        ..
+    } = clauses;
+    let direct = format!("pg.{principal_col} = {principal_id}");
+    // Api keys are never group members, so their id matches no row here.
+    let groups = format!(
+        "SELECT gm.group_id
+         FROM custos.group_members gm
+         JOIN custos.groups g ON g.id = gm.group_id
+         WHERE gm.user_id = {principal_id}
+           AND g.workspace_id = $1
+           AND g.deleted_at IS NULL"
+    );
+    let base = build_task_permission(clauses);
+
+    // The folder branch is uncorrelated so the tree is walked once per query,
+    // not once per task; its depth bound is the resolver's.
+    format!(
+        r#"
+        {base}
+        OR EXISTS (
+            SELECT 1 FROM custos.permission_grants pg
+            WHERE pg.workspace_id = $1
+              AND pg.group_id IN ({groups})
+              AND pg.resource_ref IN (
+                    'acta::workspace::' || $1::text,
+                    'acta::project::' || t.project_id::text,
+                    'acta::board::' || t.board_id::text
+                  )
+        )
+        OR t.board_id IN (
+            SELECT granted_board.id FROM acta.boards granted_board
+            WHERE granted_board.workspace_id = $1
+              AND granted_board.folder_id IN (
+                WITH RECURSIVE granted (id, depth) AS (
+                    SELECT f.id, 1
+                    FROM custos.permission_grants pg
+                    JOIN acta.folders f ON pg.resource_ref = 'acta::folder::' || f.id::text
+                    WHERE pg.workspace_id = $1
+                      AND ({direct} OR pg.group_id IN ({groups}))
+                      AND f.workspace_id = $1
+                      AND f.deleted_at IS NULL
+                    UNION
+                    SELECT child.id, granted.depth + 1
+                    FROM acta.folders child
+                    JOIN granted ON child.parent_folder_id = granted.id
+                    WHERE child.workspace_id = $1
+                      AND child.deleted_at IS NULL
+                      AND granted.depth < 32
+                )
+                SELECT id FROM granted
+              )
+        )
+        "#
+    )
 }
 
 /// Permission disjunction for documents, mirroring the domain `resolve()` authority.
