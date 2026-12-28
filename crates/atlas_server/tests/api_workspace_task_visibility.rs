@@ -15,7 +15,9 @@ use std::collections::BTreeSet;
 use atlas_acta::actor::{Actor, UserAttributionId, WorkspaceCtx};
 use atlas_acta::entities::identity::MemberRole;
 use atlas_acta_postgres::repos::identity::MembershipRepo;
-use atlas_api::dtos::boards_tasks::WorkspaceTaskQueryParams;
+use atlas_api::dtos::boards_tasks::{
+    SetTaskParentRequest, TaskSummaryDto, WorkspaceTaskQueryParams,
+};
 use atlas_api::dtos::{ApiKeyScope, CreatePersonalApiKeyRequest, LoginRequest};
 use atlas_client::{AtlasClient, ClientError};
 use atlas_server::persistence::repos::{NewUser, UserRepo};
@@ -620,6 +622,219 @@ async fn api_keys_list_exactly_the_tasks_they_can_open() {
             boards,
         });
     }
+
+    run(world, callers).await;
+}
+
+/// Every workspace and board list row of `readable` shows `expected` sub-tasks.
+async fn counts_of(world: &World, client: &AtlasClient, board: Uuid, readable: &str) -> [i64; 2] {
+    let workspace = client
+        .acta()
+        .list_workspace_tasks(&world.ws, &WorkspaceTaskQueryParams::default())
+        .await
+        .expect("list workspace tasks");
+    let board = client
+        .acta()
+        .list_tasks(&world.ws, board, None, None)
+        .await
+        .expect("list board tasks");
+    let count = |items: &[TaskSummaryDto]| {
+        items
+            .iter()
+            .find(|task| task.readable_id == readable)
+            .expect("the parent is listed")
+            .subtask_count
+    };
+
+    [count(&workspace.items), count(&board.items)]
+}
+
+/// Which of `candidates` `client` can `GET`.
+async fn open_among(world: &World, client: &AtlasClient, candidates: &[&str]) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+
+    for &readable in candidates {
+        match client.acta().get_task(&world.ws, readable).await {
+            Ok(_) => {
+                ids.insert(readable.to_string());
+            }
+            Err(ClientError::Api(problem)) if problem.status == 404 => {}
+            Err(error) => panic!("GET {readable}: {error:?}"),
+        }
+    }
+
+    ids
+}
+
+#[tokio::test]
+async fn subtasks_are_counted_and_listed_only_for_callers_who_can_open_them() {
+    let mut world = World::create().await;
+    let open = world.project("open", "OPN", "workspace").await;
+    world.project("grouped", "GRP", "private").await;
+    let grouped_board = world.tasks[2].0;
+    let hidden = world.project("hidden", "HID", "private").await;
+
+    // OPN-03 is seeded under OPN-00; the rest are moved there by the owner.
+    let (parent, child) = ("OPN-00", "OPN-03");
+    for (task, under) in [("GRP-01", parent), ("HID-01", parent), ("HID-02", child)] {
+        world
+            .owner
+            .acta()
+            .set_task_parent(
+                &world.ws,
+                task,
+                SetTaskParentRequest {
+                    parent_readable_id: under.to_string(),
+                },
+            )
+            .await
+            .expect("set parent");
+    }
+
+    let (plain, _) = world.user("plain", Some(MemberRole::Member)).await;
+    let (grouped, grouped_id) = world.user("grouped", Some(MemberRole::Member)).await;
+    world.group_grant(grouped_id, "board", grouped_board).await;
+
+    let (capped, key) = world.key(&plain).await;
+    world
+        .grant("api_key_id", key, "workspace", world.workspace)
+        .await;
+    let (narrow, key) = world.key(&world.owner).await;
+    world.grant("api_key_id", key, "project", open.id).await;
+    let (wide, key) = world.key(&world.owner).await;
+    world.grant("api_key_id", key, "project", open.id).await;
+    world
+        .grant("api_key_id", key, "board", hidden.boards[0])
+        .await;
+    let (plain_global, plain_key) = world.key(&plain).await;
+    let (owner_global, owner_key) = world.key(&world.owner).await;
+    world
+        .exec(format!(
+            "UPDATE custos.api_keys SET is_global = true WHERE id IN ('{plain_key}', '{owner_key}')"
+        ))
+        .await;
+
+    let every: &[&str] = &[child, "GRP-01", "HID-01"];
+    let callers: [(&str, &AtlasClient, &[&str], i64); 8] = [
+        ("owner", &world.owner, every, 1),
+        ("global key of the owner", &owner_global, every, 1),
+        ("plain member", &plain, &[child], 0),
+        ("group member", &grouped, &[child, "GRP-01"], 0),
+        ("key capped by a plain member", &capped, &[child], 0),
+        ("key with the open project", &narrow, &[child], 0),
+        ("key with a hidden board too", &wide, &[child, "HID-01"], 1),
+        ("global key of a plain member", &plain_global, &[child], 0),
+    ];
+
+    let mut mismatches = Vec::new();
+    for (name, client, expected, grandchildren) in callers {
+        let expected: BTreeSet<String> = expected.iter().map(|id| id.to_string()).collect();
+        let can_open = open_among(&world, client, every).await;
+        if can_open != expected {
+            mismatches.push(format!("{name}: GET opens {can_open:?}, not {expected:?}"));
+        }
+
+        let subtasks = client
+            .acta()
+            .list_subtasks(&world.ws, parent)
+            .await
+            .expect("list subtasks");
+        let listed: BTreeSet<String> = subtasks.iter().map(|t| t.readable_id.clone()).collect();
+        if listed != expected {
+            mismatches.push(format!(
+                "{name}: sub-tasks {listed:?}, can open {expected:?}"
+            ));
+        }
+
+        let nested = subtasks
+            .iter()
+            .find(|task| task.readable_id == child)
+            .map(|task| task.subtask_count);
+        if nested != Some(grandchildren) {
+            mismatches.push(format!(
+                "{name}: {child} counts {nested:?}, not {grandchildren}"
+            ));
+        }
+
+        let counts = counts_of(&world, client, open.boards[0], parent).await;
+        if counts != [expected.len() as i64; 2] {
+            mismatches.push(format!(
+                "{name}: workspace and board counts {counts:?}, can open {}",
+                expected.len()
+            ));
+        }
+
+        let graph = client
+            .acta()
+            .get_task_graph(&world.ws, parent, Some(2))
+            .await
+            .expect("task graph");
+        let leaked: Vec<String> = graph
+            .nodes
+            .into_iter()
+            .filter_map(|node| node.readable_id)
+            .filter(|id| every.contains(&id.as_str()) && !can_open.contains(id))
+            .collect();
+        if !leaked.is_empty() {
+            mismatches.push(format!("{name}: the task graph shows {leaked:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+    world.db.teardown().await;
+}
+
+#[tokio::test]
+async fn a_folder_grant_reaches_as_deep_as_get_does() {
+    let mut world = World::create().await;
+    let deep = world.project("deep", "DEP", "private").await;
+    let (workspace, owner) = (world.workspace, world.owner_id);
+
+    // `root_folder` is level 1 of the chain.
+    let mut parent = deep.root_folder;
+    let mut levels = vec![parent];
+    for level in 2..=33 {
+        let folder = Uuid::now_v7();
+        world
+            .exec(format!(
+                "INSERT INTO acta.folders (id, workspace_id, project_id, parent_folder_id, name, \
+                     created_by_user_id, created_at, updated_at) \
+                 VALUES ('{folder}', '{workspace}', '{}', '{parent}', 'L{level}', '{owner}', now(), now())",
+                deep.id
+            ))
+            .await;
+        parent = folder;
+        levels.push(folder);
+    }
+    for (board, level) in deep.boards.iter().zip([32, 33]) {
+        world
+            .exec(format!(
+                "UPDATE acta.boards SET folder_id = '{}' WHERE id = '{board}'",
+                levels[level - 1]
+            ))
+            .await;
+    }
+
+    let (direct, direct_id) = world.user("direct", Some(MemberRole::Member)).await;
+    world
+        .grant("user_id", direct_id, "folder", deep.root_folder)
+        .await;
+    let (grouped, grouped_id) = world.user("grouped", Some(MemberRole::Member)).await;
+    world
+        .group_grant(grouped_id, "folder", deep.root_folder)
+        .await;
+
+    let callers = [
+        ("direct folder grant", direct),
+        ("group folder grant", grouped),
+    ]
+    .into_iter()
+    .map(|(name, client)| Caller {
+        name,
+        client: Some(client),
+        boards: vec![deep.boards[0]],
+    })
+    .collect();
 
     run(world, callers).await;
 }

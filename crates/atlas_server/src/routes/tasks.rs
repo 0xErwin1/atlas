@@ -738,20 +738,42 @@ async fn board_column_names_by_task(
     Ok(by_column)
 }
 
+/// Whether `principal` is a root or system admin user, who opens every task
+/// without a membership row.
+async fn principal_bypasses_grants(
+    state: &AppState,
+    principal: &Principal,
+) -> Result<bool, ApiError> {
+    let Principal::User(user_id) = principal else {
+        return Ok(false);
+    };
+    let user = PgUserRepo {
+        conn: (*state.db).clone(),
+    }
+    .find_by_id(*user_id)
+    .await
+    .map_err(ApiError::Domain)?;
+
+    Ok(user.is_some_and(|user| user.is_root || user.is_system_admin))
+}
+
 /// Counts the direct sub-tasks of each task in a page in a single query.
 ///
-/// Returns a map from task id to child count. Tasks with no sub-tasks are absent
+/// Returns a map from task id to the count of sub-tasks `principal` can open.
+/// Tasks with none are absent
 /// from the map; callers default those to 0. Used to populate `subtask_count` on
 /// each `TaskSummaryDto` without an N+1 query.
 async fn subtask_counts_by_task(
     state: &AppState,
     ctx: &WorkspaceCtx,
+    principal: &Principal,
+    bypass: bool,
     tasks: &[Task],
 ) -> Result<std::collections::HashMap<uuid::Uuid, i64>, ApiError> {
     let task_ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
 
     let counts = PgTaskRepo::new((*state.db).clone())
-        .count_children_for_parents(ctx, &task_ids)
+        .count_children_for_parents(ctx, principal, bypass, &task_ids)
         .await
         .map_err(ApiError::Domain)?;
 
@@ -1281,7 +1303,9 @@ pub(crate) async fn list_tasks(
 
     let mut assignees_by_task = board_assignees_by_task(&state, &ctx, &all).await?;
     let board_column_names = board_column_names_by_task(&state, &ctx, &all).await?;
-    let subtask_counts = subtask_counts_by_task(&state, &ctx, &all).await?;
+    let bypass = principal_bypasses_grants(&state, &auth.principal).await?;
+    let subtask_counts =
+        subtask_counts_by_task(&state, &ctx, &auth.principal, bypass, &all).await?;
     let board_name_fallback = auth.resource.0.name.clone();
 
     let board_id_fallback = auth.resource.0.id.0;
@@ -3901,11 +3925,13 @@ pub(crate) async fn promote_checklist_item(
 async fn tasks_to_summaries(
     state: &AppState,
     ctx: &WorkspaceCtx,
+    principal: &Principal,
+    bypass: bool,
     tasks: Vec<Task>,
 ) -> Result<Vec<TaskSummaryDto>, ApiError> {
     let mut assignees_by_task = board_assignees_by_task(state, ctx, &tasks).await?;
     let board_column_names = board_column_names_by_task(state, ctx, &tasks).await?;
-    let subtask_counts = subtask_counts_by_task(state, ctx, &tasks).await?;
+    let subtask_counts = subtask_counts_by_task(state, ctx, principal, bypass, &tasks).await?;
 
     Ok(tasks
         .into_iter()
@@ -3958,12 +3984,13 @@ pub(crate) async fn list_subtasks(
     let ctx = WorkspaceCtx::new(auth.workspace.id, actor);
     let repo = PgTaskRepo::new((*state.db).clone());
 
+    let bypass = principal_bypasses_grants(&state, &auth.principal).await?;
     let children = repo
-        .list_children(&ctx, auth.resource.0.id)
+        .list_children(&ctx, &auth.principal, bypass, auth.resource.0.id)
         .await
         .map_err(ApiError::Domain)?;
 
-    let dtos = tasks_to_summaries(&state, &ctx, children).await?;
+    let dtos = tasks_to_summaries(&state, &ctx, &auth.principal, bypass, children).await?;
     Ok(Json(dtos))
 }
 
@@ -5001,7 +5028,7 @@ pub(crate) async fn list_workspace_tasks(
 
     let mut assignees_by_task = board_assignees_by_task(&state, &ctx, &tasks).await?;
     let board_column_names = board_column_names_by_task(&state, &ctx, &tasks).await?;
-    let subtask_counts = subtask_counts_by_task(&state, &ctx, &tasks).await?;
+    let subtask_counts = subtask_counts_by_task(&state, &ctx, &principal, bypass, &tasks).await?;
 
     let dtos = tasks
         .into_iter()

@@ -633,56 +633,67 @@ fn build_task_open_permission(clauses: &Clauses<'_>) -> String {
     let Clauses {
         column: principal_col,
         id: principal_id,
-        ..
+        owner_admin: owner_admin_clause,
+        member: member_clause,
     } = clauses;
-    let direct = format!("pg.{principal_col} = {principal_id}");
-    // Api keys are never group members, so their id matches no row here.
-    let groups = format!(
-        "SELECT gm.group_id
-         FROM custos.group_members gm
-         JOIN custos.groups g ON g.id = gm.group_id
-         WHERE gm.user_id = {principal_id}
-           AND g.workspace_id = $1
-           AND g.deleted_at IS NULL"
+    // Api keys are never group members, so their id matches no group row.
+    let granted = format!(
+        "pg.workspace_id = $1
+         AND (pg.{principal_col} = {principal_id} OR pg.group_id IN (
+             SELECT gm.group_id
+             FROM custos.group_members gm
+             JOIN custos.groups g ON g.id = gm.group_id
+             WHERE gm.user_id = {principal_id}
+               AND g.workspace_id = $1
+               AND g.deleted_at IS NULL
+         ))"
     );
-    let base = build_task_permission(clauses);
 
-    // The folder branch is uncorrelated so the tree is walked once per query,
-    // not once per task; its depth bound is the resolver's.
+    // No subquery refers to the task row, so each is evaluated once per query
+    // and not once per task. The folder depth bound is the resolver's.
     format!(
         r#"
-        {base}
+        {owner_admin_clause}
+        OR ({member_clause} AND p.id IS NOT NULL AND p.visibility <> 'private')
         OR EXISTS (
             SELECT 1 FROM custos.permission_grants pg
-            WHERE pg.workspace_id = $1
-              AND pg.group_id IN ({groups})
-              AND pg.resource_ref IN (
-                    'acta::workspace::' || $1::text,
-                    'acta::project::' || t.project_id::text,
-                    'acta::board::' || t.board_id::text
-                  )
+            WHERE {granted}
+              AND pg.resource_ref = 'acta::workspace::' || $1::text
+        )
+        OR t.project_id IN (
+            SELECT granted_project.id
+            FROM custos.permission_grants pg
+            JOIN acta.projects granted_project
+              ON pg.resource_ref = 'acta::project::' || granted_project.id::text
+            WHERE {granted}
         )
         OR t.board_id IN (
-            SELECT granted_board.id FROM acta.boards granted_board
-            WHERE granted_board.workspace_id = $1
-              AND granted_board.folder_id IN (
-                WITH RECURSIVE granted (id, depth) AS (
+            SELECT granted_board.id
+            FROM custos.permission_grants pg
+            JOIN acta.boards granted_board
+              ON pg.resource_ref = 'acta::board::' || granted_board.id::text
+            WHERE {granted}
+        )
+        OR t.board_id IN (
+            SELECT filed_board.id FROM acta.boards filed_board
+            WHERE filed_board.workspace_id = $1
+              AND filed_board.folder_id IN (
+                WITH RECURSIVE granted_folder (id, depth) AS (
                     SELECT f.id, 1
                     FROM custos.permission_grants pg
                     JOIN acta.folders f ON pg.resource_ref = 'acta::folder::' || f.id::text
-                    WHERE pg.workspace_id = $1
-                      AND ({direct} OR pg.group_id IN ({groups}))
+                    WHERE {granted}
                       AND f.workspace_id = $1
                       AND f.deleted_at IS NULL
                     UNION
-                    SELECT child.id, granted.depth + 1
+                    SELECT child.id, granted_folder.depth + 1
                     FROM acta.folders child
-                    JOIN granted ON child.parent_folder_id = granted.id
+                    JOIN granted_folder ON child.parent_folder_id = granted_folder.id
                     WHERE child.workspace_id = $1
                       AND child.deleted_at IS NULL
-                      AND granted.depth < 32
+                      AND granted_folder.depth < 32
                 )
-                SELECT id FROM granted
+                SELECT id FROM granted_folder
               )
         )
         "#
