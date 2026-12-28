@@ -169,6 +169,35 @@ impl PgPermissionGrantRepo {
         Ok(())
     }
 
+    /// Deletes a grant only if it belongs to `api_key_id`, returning the deleted
+    /// grant's resource, or `None` when the key holds no grant with that id.
+    pub async fn delete_for_api_key_in<C: ConnectionTrait>(
+        conn: &C,
+        grant_id: PermissionGrantId,
+        api_key_id: ApiKeyId,
+    ) -> Result<Option<ResourceRef>, DomainError> {
+        let existing = permission_grant::Entity::find()
+            .filter(permission_grant::Column::Id.eq(grant_id.0))
+            .filter(permission_grant::Column::ApiKeyId.eq(api_key_id.0))
+            .one(conn)
+            .await
+            .map_err(db_err)?;
+
+        let Some(existing) = existing else {
+            return Ok(None);
+        };
+        let resource_ref = parse_resource_ref(&existing.resource_ref)?;
+
+        permission_grant::Entity::delete_many()
+            .filter(permission_grant::Column::Id.eq(grant_id.0))
+            .filter(permission_grant::Column::ApiKeyId.eq(api_key_id.0))
+            .exec(conn)
+            .await
+            .map_err(db_err)?;
+
+        Ok(Some(resource_ref))
+    }
+
     /// Returns all grants the principal holds anywhere in the given workspace.
     ///
     /// Used by the workspace activity feed handler to collect board-only grants
@@ -436,32 +465,6 @@ impl PermissionGrantRepoTrait for PgPermissionGrantRepo {
             .map_err(db_err)?;
 
         rows.into_iter().map(grant_from).collect()
-    }
-
-    async fn delete_for_api_key(
-        &self,
-        grant_id: PermissionGrantId,
-        api_key_id: ApiKeyId,
-    ) -> Result<bool, DomainError> {
-        let existing = permission_grant::Entity::find()
-            .filter(permission_grant::Column::Id.eq(grant_id.0))
-            .filter(permission_grant::Column::ApiKeyId.eq(api_key_id.0))
-            .one(&self.conn)
-            .await
-            .map_err(db_err)?;
-
-        if existing.is_none() {
-            return Ok(false);
-        }
-
-        permission_grant::Entity::delete_many()
-            .filter(permission_grant::Column::Id.eq(grant_id.0))
-            .filter(permission_grant::Column::ApiKeyId.eq(api_key_id.0))
-            .exec(&self.conn)
-            .await
-            .map_err(db_err)?;
-
-        Ok(true)
     }
 }
 

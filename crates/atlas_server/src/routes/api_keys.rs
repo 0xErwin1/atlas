@@ -17,6 +17,7 @@ use crate::authz::ResourceRole;
 use crate::authz::ShareDenied;
 use crate::authz::authorize_grant_target;
 use crate::authz::authorized::{EntryGate, user_entry};
+use crate::authz::v2_access;
 use atlas_acta::actor::Actor;
 use atlas_acta::ids::ProjectId;
 use atlas_acta::ids::WorkspaceId;
@@ -758,20 +759,26 @@ pub(crate) async fn delete_key_grant_core(
     let _key = load_owned_key_of_kind(&state, key_id, user_id, expected).await?;
 
     let grant_id = PermissionGrantId(params.grant_id);
-    let grant_repo = PgPermissionGrantRepo {
-        conn: (*state.db).clone(),
-    };
+    let v2_subject = v2_access::subject_of(&state, None, Some(key_id), None).await?;
 
-    let deleted = grant_repo
-        .delete_for_api_key(grant_id, key_id)
+    let txn = (*state.db).begin().await.map_err(|e| ApiError::Internal {
+        message: e.to_string(),
+    })?;
+
+    let resource = PgPermissionGrantRepo::delete_for_api_key_in(&txn, grant_id, key_id)
         .await
         .map_err(|e| ApiError::Internal {
             message: e.to_string(),
-        })?;
+        })?
+        .ok_or(ApiError::NotFound)?;
 
-    if !deleted {
-        return Err(ApiError::NotFound);
+    if let Some(subject) = v2_subject {
+        v2_access::grant_revoked(&txn, subject, resource).await?;
     }
+
+    txn.commit().await.map_err(|e| ApiError::Internal {
+        message: e.to_string(),
+    })?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -832,27 +839,50 @@ async fn create_initial_grant(
         ApiError::Forbidden { message }
     })?;
 
-    let grant_repo = PgPermissionGrantRepo {
-        conn: (*state.db).clone(),
-    };
-    grant_repo
-        .upsert(NewPermissionGrant {
+    let resource_ref = atlas_acta::permissions::resource_ref_codec::to_core(
+        &atlas_acta::permissions::ResourceRef::Workspace,
+        workspace_id,
+    );
+    let actor = Principal::User(user_id);
+    let v2_subject = v2_access::subject_of(state, None, Some(key_id), None).await?;
+    let v2_created_by = v2_access::created_by(state, &actor).await?;
+
+    let txn = (*state.db).begin().await.map_err(|e| ApiError::Internal {
+        message: e.to_string(),
+    })?;
+
+    PgPermissionGrantRepo::upsert_in(
+        &txn,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope(workspace_id.0),
             user_id: None,
             api_key_id: Some(key_id),
             group_id: None,
-            resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
-                &atlas_acta::permissions::ResourceRef::Workspace,
-                workspace_id,
-            ),
+            resource_ref: resource_ref.clone(),
             role,
             created_by_user_id: Some(user_id),
             created_by_api_key_id: None,
-        })
-        .await
-        .map_err(|e| ApiError::Internal {
-            message: e.to_string(),
-        })?;
+        },
+    )
+    .await
+    .map_err(|e| ApiError::Internal {
+        message: e.to_string(),
+    })?;
+
+    let v2_grant = match v2_subject {
+        Some(subject) => {
+            Some(v2_access::grant_written(&txn, subject, resource_ref, role, v2_created_by).await?)
+        }
+        None => None,
+    };
+
+    txn.commit().await.map_err(|e| ApiError::Internal {
+        message: e.to_string(),
+    })?;
+
+    if let Some(v2_grant) = &v2_grant {
+        v2_access::audit_delegation(state, "create_key_initial_grant", &actor, v2_grant);
+    }
 
     Ok(())
 }

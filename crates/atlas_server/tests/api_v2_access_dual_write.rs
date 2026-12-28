@@ -37,6 +37,7 @@ use support::{TestDb, TestServer, login_user, login_user_with_workspace};
 
 #[derive(Debug, FromQueryResult, PartialEq)]
 struct GrantRow {
+    id: uuid::Uuid,
     subject_kind: String,
     subject_principal_id: Option<uuid::Uuid>,
     subject_principal_set: Option<String>,
@@ -69,7 +70,7 @@ struct OwnerRow {
 async fn grants_on(db: &TestDb, target: &str) -> Vec<GrantRow> {
     GrantRow::find_by_statement(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "SELECT subject_kind, subject_principal_id, subject_principal_set, authority_kind, \
+        "SELECT id, subject_kind, subject_principal_id, subject_principal_set, authority_kind, \
          role_name, role_version, role_id, created_by \
          FROM custos.grants_v2 WHERE target = $1 ORDER BY created_at ASC, id ASC",
         [target.into()],
@@ -1041,6 +1042,385 @@ async fn re_roling_a_member_keeps_their_share() {
     let grants = grants_on(&db, &target).await;
     assert_eq!(grants.len(), 1, "only the share is left: {grants:?}");
     assert_eq!(only_share(&grants), 1);
+
+    db.teardown().await;
+}
+
+async fn agent_key(client: &atlas_client::AtlasClient, name: &str) -> (uuid::Uuid, uuid::Uuid) {
+    let agent = client
+        .custos()
+        .create_agent(CreateAgentRequest {
+            display_name: name.to_string(),
+        })
+        .await
+        .expect("create agent");
+    let key = client
+        .custos()
+        .create_agent_api_key(CreateAgentApiKeyRequest {
+            agent_id: agent.id,
+            name: format!("{name}-key"),
+            r#type: None,
+            expires_at: None,
+            initial_grant: None,
+            scopes: None,
+        })
+        .await
+        .expect("create agent key");
+
+    (agent.id, key.id)
+}
+
+/// The status of `DELETE /{family}/{key_id}/grants/{grant_id}`.
+async fn revoke_key_grant(
+    client: &atlas_client::AtlasClient,
+    family: &str,
+    key_id: uuid::Uuid,
+    grant_id: uuid::Uuid,
+) -> u16 {
+    reqwest::Client::new()
+        .delete(format!(
+            "{}/api/v2/custos/{family}/{key_id}/grants/{grant_id}",
+            client.base_url()
+        ))
+        .bearer_auth(client.token().expect("session token"))
+        .header("x-atlas-csrf", "1")
+        .send()
+        .await
+        .expect("revoke request")
+        .status()
+        .as_u16()
+}
+
+/// Creates a key of `family` with a workspace `initial_grant`, returning its id.
+async fn key_with_initial_grant(
+    client: &atlas_client::AtlasClient,
+    family: &str,
+    mut body: serde_json::Value,
+    workspace: &str,
+) -> uuid::Uuid {
+    body["initial_grant"] = serde_json::json!({ "workspace": workspace, "role": "editor" });
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/v2/custos/{family}", client.base_url()))
+        .bearer_auth(client.token().expect("session token"))
+        .header("x-atlas-csrf", "1")
+        .json(&body)
+        .send()
+        .await
+        .expect("create request");
+    assert_eq!(response.status().as_u16(), 201);
+    let created: serde_json::Value = response.json().await.expect("created key");
+
+    created["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("key id")
+}
+
+async fn private_project(client: &atlas_client::AtlasClient, ws: &str) -> (uuid::Uuid, String) {
+    let project = client
+        .acta()
+        .create_project(
+            ws,
+            CreateProjectRequest {
+                name: "Key Side".to_string(),
+                slug: "key-side".to_string(),
+                task_prefix: "KSID".to_string(),
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("create project");
+
+    (project.id, project.slug)
+}
+
+/// Revoking an agent key's grant from the key side revokes its V2 twin, on the
+/// workspace and on a project.
+#[tokio::test]
+async fn revoking_an_agent_keys_grant_from_the_key_side_revokes_its_twin() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (client, ws, _user) = login_user_with_workspace(&server, &db, "key-side-revoke").await;
+    let (project_id, project_slug) = private_project(&client, &ws.slug).await;
+    let (_, key) = agent_key(&client, "key-side-agent").await;
+    let workspace = workspace_target(ws.id.0);
+    let project = project_target(project_id);
+    let project_before = grants_on(&db, &project).await;
+
+    let workspace_grant = client
+        .custos()
+        .create_workspace_grant(&ws.slug, key_grant_req(key, "viewer"))
+        .await
+        .expect("share the workspace");
+    let project_grant = client
+        .custos()
+        .create_project_grant(&ws.slug, &project_slug, key_grant_req(key, "editor"))
+        .await
+        .expect("share the project");
+    assert_eq!(grants_on(&db, &workspace).await.len(), 1);
+    let project_shared = grants_on(&db, &project).await;
+    assert_eq!(project_shared.len(), project_before.len() + 1);
+
+    let status = revoke_key_grant(&client, "agent-api-keys", key, workspace_grant.id).await;
+    assert_eq!(status, 204);
+    let listed = client
+        .custos()
+        .list_agent_api_key_grants(key)
+        .await
+        .expect("list");
+    assert_eq!(listed.len(), 1, "only the revoked V1 row is gone");
+    assert_eq!(listed[0].id, project_grant.id);
+    let v2 = grants_on(&db, &workspace).await;
+    assert!(v2.is_empty(), "{v2:?}");
+    assert_eq!(
+        grants_on(&db, &project).await,
+        project_shared,
+        "the other grant keeps its twin"
+    );
+
+    let status = revoke_key_grant(&client, "agent-api-keys", key, project_grant.id).await;
+    assert_eq!(status, 204);
+    let listed = client
+        .custos()
+        .list_agent_api_key_grants(key)
+        .await
+        .expect("list");
+    assert!(listed.is_empty());
+    assert_eq!(grants_on(&db, &project).await, project_before);
+
+    db.teardown().await;
+}
+
+/// An agent key created with `initial_grant` holds the grant in V2 too.
+#[tokio::test]
+async fn an_agent_keys_initial_grant_is_mirrored() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (client, ws, user) = login_user_with_workspace(&server, &db, "initial-agent").await;
+    let agent = client
+        .custos()
+        .create_agent(CreateAgentRequest {
+            display_name: "initial-agent".to_string(),
+        })
+        .await
+        .expect("create agent");
+
+    let key = key_with_initial_grant(
+        &client,
+        "agent-api-keys",
+        serde_json::json!({ "agent_id": agent.id, "name": "initial-agent-key" }),
+        &ws.slug,
+    )
+    .await;
+
+    let listed = client
+        .custos()
+        .list_agent_api_key_grants(key)
+        .await
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].role, "editor");
+    assert_eq!(listed[0].resource_kind, "workspace");
+    let v2 = grants_on(&db, &workspace_target(ws.id.0)).await;
+    assert_eq!(v2.len(), 1, "{v2:?}");
+    assert_eq!(v2[0].subject_principal_id, Some(agent.id));
+    assert_eq!(builtin(&v2[0]), ("builtin", Some("editor"), Some(1)));
+    assert_eq!(v2[0].created_by, user.id.0);
+
+    db.teardown().await;
+}
+
+/// The personal-key versions of both key-side routes leave the user's own V2
+/// grants as they were and add none.
+#[tokio::test]
+async fn personal_key_side_grant_writes_leave_the_users_v2_grants() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (client, ws, user) = login_user_with_workspace(&server, &db, "personal-side").await;
+    let (project_id, project_slug) = private_project(&client, &ws.slug).await;
+    client
+        .custos()
+        .create_workspace_grant(&ws.slug, user_grant_req(user.id.0, "editor"))
+        .await
+        .expect("share with self");
+    let workspace = workspace_target(ws.id.0);
+    let project = project_target(project_id);
+    let workspace_before = grants_on(&db, &workspace).await;
+    let project_before = grants_on(&db, &project).await;
+    assert_eq!(workspace_before.len(), 1, "{workspace_before:?}");
+    assert_eq!(project_before.len(), 1, "{project_before:?}");
+
+    let key = key_with_initial_grant(
+        &client,
+        "personal-api-keys",
+        serde_json::json!({ "name": "personal-side-key" }),
+        &ws.slug,
+    )
+    .await;
+    assert_eq!(grants_on(&db, &workspace).await, workspace_before);
+    client
+        .custos()
+        .create_project_grant(&ws.slug, &project_slug, key_grant_req(key, "viewer"))
+        .await
+        .expect("share the project with the key");
+
+    let listed = client
+        .custos()
+        .list_personal_api_key_grants(key)
+        .await
+        .expect("list");
+    assert_eq!(listed.len(), 2, "the initial grant and the project share");
+    for grant in &listed {
+        let status = revoke_key_grant(&client, "personal-api-keys", key, grant.id).await;
+        assert_eq!(status, 204);
+    }
+
+    let listed = client
+        .custos()
+        .list_personal_api_key_grants(key)
+        .await
+        .expect("list");
+    assert!(listed.is_empty());
+    assert_eq!(grants_on(&db, &workspace).await, workspace_before);
+    assert_eq!(grants_on(&db, &project).await, project_before);
+
+    db.teardown().await;
+}
+
+/// A key-side revoke that answers 404 (unknown grant id, another key's grant,
+/// a key the caller does not own) changes neither V1 nor V2.
+#[tokio::test]
+async fn a_refused_key_side_revoke_changes_nothing() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (client, ws, _user) = login_user_with_workspace(&server, &db, "refused-owner").await;
+    let (stranger, _) = login_user(&server, &db, "refused-stranger").await;
+    let target = workspace_target(ws.id.0);
+    let (_, key) = agent_key(&client, "refused-agent").await;
+    let (_, other_key) = agent_key(&client, "refused-other-agent").await;
+    let grant = client
+        .custos()
+        .create_workspace_grant(&ws.slug, key_grant_req(key, "viewer"))
+        .await
+        .expect("share the workspace");
+    let before = grants_on(&db, &target).await;
+    assert_eq!(before.len(), 1, "{before:?}");
+
+    for (caller, key_id, grant_id) in [
+        (&client, key, uuid::Uuid::now_v7()),
+        (&client, other_key, grant.id),
+        (&client, uuid::Uuid::now_v7(), grant.id),
+        (&stranger, key, grant.id),
+    ] {
+        let status = revoke_key_grant(caller, "agent-api-keys", key_id, grant_id).await;
+        assert_eq!(status, 404);
+    }
+
+    let listed = client
+        .custos()
+        .list_agent_api_key_grants(key)
+        .await
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, grant.id);
+    assert_eq!(grants_on(&db, &target).await, before);
+
+    db.teardown().await;
+}
+
+async fn break_v2_grants(db: &TestDb, event: &str) {
+    use sea_orm::ConnectionTrait;
+
+    db.conn()
+        .execute_unprepared(&format!(
+            "CREATE FUNCTION custos.refuse_v2() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$; \
+             CREATE TRIGGER refuse_v2 BEFORE {event} ON custos.grants_v2 \
+             FOR EACH ROW EXECUTE FUNCTION custos.refuse_v2()"
+        ))
+        .await
+        .expect("install the failing trigger");
+}
+
+/// A V2 failure rolls the V1 grant back; the key, committed before, survives.
+#[tokio::test]
+async fn a_failed_twin_of_an_initial_grant_rolls_back_the_v1_grant_only() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (client, ws, _user) = login_user_with_workspace(&server, &db, "initial-broken").await;
+    let agent = client
+        .custos()
+        .create_agent(CreateAgentRequest {
+            display_name: "broken".to_string(),
+        })
+        .await
+        .expect("create agent");
+    break_v2_grants(&db, "INSERT").await;
+
+    let status = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v2/custos/agent-api-keys",
+            client.base_url()
+        ))
+        .bearer_auth(client.token().expect("session token"))
+        .header("x-atlas-csrf", "1")
+        .json(&serde_json::json!({
+            "agent_id": agent.id,
+            "name": "broken-key",
+            "initial_grant": { "workspace": ws.slug, "role": "editor" },
+        }))
+        .send()
+        .await
+        .expect("create request")
+        .status()
+        .as_u16();
+    assert_eq!(status, 500);
+
+    let keys = client
+        .custos()
+        .list_agent_api_keys(None, None)
+        .await
+        .expect("list keys");
+    assert_eq!(keys.items.len(), 1, "the key survives");
+    let listed = client
+        .custos()
+        .list_agent_api_key_grants(keys.items[0].id)
+        .await
+        .expect("list grants");
+    assert!(listed.is_empty(), "the V1 grant rolled back");
+    assert!(grants_on(&db, &workspace_target(ws.id.0)).await.is_empty());
+
+    db.teardown().await;
+}
+
+/// A V2 failure keeps the V1 grant a key-side revoke asked to delete.
+#[tokio::test]
+async fn a_failed_twin_revoke_keeps_the_v1_grant() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (client, ws, _user) = login_user_with_workspace(&server, &db, "revoke-broken").await;
+    let (_, key) = agent_key(&client, "revoke-broken-agent").await;
+    let grant = client
+        .custos()
+        .create_workspace_grant(&ws.slug, key_grant_req(key, "viewer"))
+        .await
+        .expect("share the workspace");
+    let before = grants_on(&db, &workspace_target(ws.id.0)).await;
+    break_v2_grants(&db, "DELETE").await;
+
+    assert_eq!(
+        revoke_key_grant(&client, "agent-api-keys", key, grant.id).await,
+        500
+    );
+
+    let listed = client
+        .custos()
+        .list_agent_api_key_grants(key)
+        .await
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(grants_on(&db, &workspace_target(ws.id.0)).await, before);
 
     db.teardown().await;
 }
