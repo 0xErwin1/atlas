@@ -107,69 +107,15 @@ impl SearchRepo for PgSearchRepo {
         may_read_docs: bool,
         may_read_tasks: bool,
     ) -> Result<Vec<SearchHit>, DomainError> {
-        let mut values: Vec<sea_orm::Value> = Vec::new();
-
-        // $1 — workspace_id
-        values.push(ctx.workspace_id.0.into());
-
-        // $2 — principal id
-        //
-        // The permission predicate mirrors the domain `resolve()` authority
-        // (crate::authz::policy::resolve). For a User principal, three access paths
-        // exist: implicit admin (Owner/Admin membership → sees all), explicit
-        // grants (resource/ancestor/workspace-scope), and the member-only
-        // visibility contribution (a plain member sees a resource whose effective
-        // visibility is non-Private). An ApiKey is never a member and has no
-        // visibility contribution, so it sees only grant-backed rows.
-        let principal_col: &str;
-        let owner_admin_clause: String;
-        let member_clause: String;
-
-        match principal {
-            Principal::User(uid) => {
-                principal_col = "user_id";
-                values.push(uid.0.into());
-
-                if bypass {
-                    // Global-admin bypass: short-circuit the permission predicate so
-                    // every non-deleted row in the workspace is visible, mirroring
-                    // the "Owner/Admin sees all" semantics a real member already gets.
-                    owner_admin_clause = "TRUE".to_string();
-                } else {
-                    owner_admin_clause = "EXISTS (
-                            SELECT 1 FROM acta.workspace_memberships
-                            WHERE workspace_id = $1
-                              AND user_id = $2
-                              AND role IN ('owner', 'admin')
-                        )"
-                    .to_string();
-                }
-
-                member_clause = "EXISTS (
-                        SELECT 1 FROM acta.workspace_memberships
-                        WHERE workspace_id = $1
-                          AND user_id = $2
-                    )"
-                .to_string();
-            }
-            Principal::ApiKey(kid) => {
-                principal_col = "api_key_id";
-                values.push(kid.0.into());
-                owner_admin_clause = "FALSE".to_string();
-                member_clause = "FALSE".to_string();
-            }
-            Principal::Group(_) => {
-                principal_col = "user_id";
-                values.push(uuid::Uuid::nil().into());
-                owner_admin_clause = "FALSE".to_string();
-                member_clause = "FALSE".to_string();
-            }
-        }
+        // $1 is the workspace, $2 the principal id.
+        let values: Vec<sea_orm::Value> = vec![
+            ctx.workspace_id.0.into(),
+            principal_bind_id(principal).into(),
+        ];
 
         let permission = ArmPermission::V1 {
-            owner_admin_clause: &owner_admin_clause,
-            member_clause: &member_clause,
-            principal_col,
+            principal,
+            bypass,
             may_read_docs,
             may_read_tasks,
         };
@@ -430,9 +376,8 @@ struct ArmCtx<'a> {
 #[derive(Clone, Copy)]
 enum ArmPermission<'a> {
     V1 {
-        owner_admin_clause: &'a str,
-        member_clause: &'a str,
-        principal_col: &'a str,
+        principal: &'a Principal,
+        bypass: bool,
         may_read_docs: bool,
         may_read_tasks: bool,
     },
@@ -511,11 +456,8 @@ fn build_doc_arm(
     // Permission pushdown: embedded in WHERE so LIMIT applies after permission filtering.
     let perm = match ctx.permission {
         ArmPermission::V1 {
-            owner_admin_clause,
-            member_clause,
-            principal_col,
-            ..
-        } => build_doc_permission(owner_admin_clause, member_clause, principal_col),
+            principal, bypass, ..
+        } => doc_permission(principal, bypass),
         ArmPermission::V2 { documents, .. } => {
             build_visibility_from_predicate(values, documents, VisibleKind::Document, "d")
         }
@@ -554,6 +496,115 @@ fn build_doc_arm(
     )
 }
 
+// ---------------------------------------------------------------------------
+// Principal permission predicates
+// ---------------------------------------------------------------------------
+
+/// The id to bind as `$2` for the permission predicates of `principal`.
+pub fn principal_bind_id(principal: &Principal) -> uuid::Uuid {
+    match principal {
+        Principal::User(user_id) => user_id.0,
+        Principal::ApiKey(key_id) => key_id.0,
+        Principal::Group(_) => uuid::Uuid::nil(),
+    }
+}
+
+/// The principal-dependent SQL fragments of a permission disjunction.
+struct Clauses<'a> {
+    column: &'static str,
+    id: &'a str,
+    owner_admin: String,
+    member: String,
+}
+
+impl<'a> Clauses<'a> {
+    fn user(id: &'a str, bypass: bool) -> Self {
+        let owner_admin = if bypass {
+            "TRUE".to_string()
+        } else {
+            format!(
+                "EXISTS (
+                    SELECT 1 FROM acta.workspace_memberships
+                    WHERE workspace_id = $1
+                      AND user_id = {id}
+                      AND role IN ('owner', 'admin')
+                )"
+            )
+        };
+
+        Self {
+            column: "user_id",
+            id,
+            owner_admin,
+            member: format!(
+                "EXISTS (
+                    SELECT 1 FROM acta.workspace_memberships
+                    WHERE workspace_id = $1
+                      AND user_id = {id}
+                )"
+            ),
+        }
+    }
+
+    fn grants_only(column: &'static str) -> Self {
+        Self {
+            column,
+            id: "$2",
+            owner_admin: "FALSE".to_string(),
+            member: "FALSE".to_string(),
+        }
+    }
+}
+
+/// A key's row must pass both the key's own condition and the condition its
+/// creator passes as a user. `as_user` receives the SQL expression of the
+/// creator's id and whether the creator is root or a system admin. `$2` is the
+/// key id; a disabled creator gets no rows.
+pub fn key_within_creator(as_key: &str, as_user: impl FnOnce(&str, &str) -> String) -> String {
+    const CREATOR: &str = "(SELECT created_by_user_id FROM custos.api_keys WHERE id = $2)";
+
+    let superadmin = format!(
+        "EXISTS (SELECT 1 FROM custos.users WHERE id = {CREATOR} AND (is_root OR is_system_admin))"
+    );
+    let as_creator = as_user(CREATOR, &superadmin);
+
+    format!(
+        "({as_key})
+         AND ({as_creator})
+         AND EXISTS (SELECT 1 FROM custos.users WHERE id = {CREATOR} AND disabled_at IS NULL)"
+    )
+}
+
+fn permission_for(
+    principal: &Principal,
+    bypass: bool,
+    disjunction: fn(&Clauses<'_>) -> String,
+) -> String {
+    match principal {
+        Principal::User(_) => disjunction(&Clauses::user("$2", bypass)),
+        Principal::ApiKey(_) => key_within_creator(
+            &disjunction(&Clauses::grants_only("api_key_id")),
+            |creator, superadmin| {
+                let mut clauses = Clauses::user(creator, false);
+                clauses.owner_admin = format!("{} OR {superadmin}", clauses.owner_admin);
+                disjunction(&clauses)
+            },
+        ),
+        Principal::Group(_) => disjunction(&Clauses::grants_only("user_id")),
+    }
+}
+
+/// The condition under which `principal` reads the document row `d`, joined to
+/// its live project `p`. `bypass` applies to a user principal only.
+pub fn doc_permission(principal: &Principal, bypass: bool) -> String {
+    permission_for(principal, bypass, build_doc_permission)
+}
+
+/// The task counterpart of [`doc_permission`], over the row `t`.
+pub fn task_permission(principal: &Principal, bypass: bool) -> String {
+    permission_for(principal, bypass, build_task_permission)
+}
+
 /// Permission disjunction for documents, mirroring the domain `resolve()` authority.
 ///
 /// A row is returned to the principal IFF `resolve()` would grant it >= Viewer:
@@ -565,16 +616,19 @@ fn build_doc_arm(
 ///    project; a document with no project has no visibility contribution (the
 ///    LEFT JOIN yields NULL `p.visibility`), exactly as `build_document_chain`
 ///    produces no Project segment in that case. ApiKey principals are never
-///    members (`member_clause` = FALSE), so they get no visibility contribution.
+///    members, so their own condition gets no visibility contribution.
 ///
 /// Permission pushdown: the disjunction is embedded in the WHERE clause so that
 /// LIMIT applies only to rows the principal can actually see. Fetching then
 /// filtering in Rust would require unbounded row reads and could leak row counts.
-pub fn build_doc_permission(
-    owner_admin_clause: &str,
-    member_clause: &str,
-    principal_col: &str,
-) -> String {
+fn build_doc_permission(clauses: &Clauses<'_>) -> String {
+    let Clauses {
+        column: principal_col,
+        id: principal_id,
+        owner_admin: owner_admin_clause,
+        member: member_clause,
+    } = clauses;
+
     format!(
         r#"
         {owner_admin_clause}
@@ -582,19 +636,19 @@ pub fn build_doc_permission(
         OR EXISTS (
             SELECT 1 FROM custos.permission_grants
             WHERE workspace_id = $1
-              AND {principal_col} = $2
+              AND {principal_col} = {principal_id}
               AND resource_ref = 'acta::workspace::' || $1::text
         )
         OR EXISTS (
             SELECT 1 FROM custos.permission_grants
             WHERE workspace_id = $1
-              AND {principal_col} = $2
+              AND {principal_col} = {principal_id}
               AND resource_ref = 'acta::document::' || d.id::text
         )
         OR EXISTS (
             SELECT 1 FROM custos.permission_grants
             WHERE workspace_id = $1
-              AND {principal_col} = $2
+              AND {principal_col} = {principal_id}
               AND resource_ref = 'acta::project::' || d.project_id::text
         )
         OR EXISTS (
@@ -621,7 +675,7 @@ pub fn build_doc_permission(
             SELECT 1 FROM custos.permission_grants pg
             JOIN ancestor_refs ON ancestor_refs.resource_ref = pg.resource_ref
             WHERE pg.workspace_id = $1
-              AND pg.{principal_col} = $2
+              AND pg.{principal_col} = {principal_id}
         )
         "#
     )
@@ -699,11 +753,8 @@ fn build_task_arm(
 
     let perm = match ctx.permission {
         ArmPermission::V1 {
-            owner_admin_clause,
-            member_clause,
-            principal_col,
-            ..
-        } => build_task_permission(owner_admin_clause, member_clause, principal_col),
+            principal, bypass, ..
+        } => task_permission(principal, bypass),
         ArmPermission::V2 { tasks, .. } => {
             build_visibility_from_predicate(values, tasks, VisibleKind::Task, "t")
         }
@@ -756,11 +807,14 @@ fn build_task_arm(
 ///    LEFT JOIN, removing the contribution exactly as a soft-deleted project
 ///    drops out of the resolved chain (`PgProjectRepo::find` filters deleted
 ///    rows). ApiKey principals get no visibility contribution.
-pub fn build_task_permission(
-    owner_admin_clause: &str,
-    member_clause: &str,
-    principal_col: &str,
-) -> String {
+fn build_task_permission(clauses: &Clauses<'_>) -> String {
+    let Clauses {
+        column: principal_col,
+        id: principal_id,
+        owner_admin: owner_admin_clause,
+        member: member_clause,
+    } = clauses;
+
     format!(
         r#"
         {owner_admin_clause}
@@ -768,19 +822,19 @@ pub fn build_task_permission(
         OR EXISTS (
             SELECT 1 FROM custos.permission_grants
             WHERE workspace_id = $1
-              AND {principal_col} = $2
+              AND {principal_col} = {principal_id}
               AND resource_ref = 'acta::workspace::' || $1::text
         )
         OR EXISTS (
             SELECT 1 FROM custos.permission_grants
             WHERE workspace_id = $1
-              AND {principal_col} = $2
+              AND {principal_col} = {principal_id}
               AND resource_ref = 'acta::project::' || t.project_id::text
         )
         OR EXISTS (
             SELECT 1 FROM custos.permission_grants
             WHERE workspace_id = $1
-              AND {principal_col} = $2
+              AND {principal_col} = {principal_id}
               AND resource_ref = 'acta::board::' || t.board_id::text
         )
         "#

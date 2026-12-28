@@ -9,6 +9,7 @@ mod support;
 
 use atlas_acta::actor::Actor;
 use atlas_acta::actor::WorkspaceCtx;
+use atlas_acta_postgres::repos::identity::MembershipRepo;
 use atlas_api::dtos::{
     AdminUpdateWorkspaceRequest, CreateGrantRequest, GrantPrincipal, UpdateWorkspaceRequest,
 };
@@ -769,6 +770,19 @@ async fn api_key_with_grants_in_two_workspaces_sees_both_distinct() {
         )
         .await
         .expect("grant workspace-a editor");
+
+    // The key only reaches workspace B while its creator does.
+    db.membership_repo()
+        .add(
+            &WorkspaceCtx::new(
+                ws_b.id,
+                Actor::User(atlas_acta::actor::UserAttributionId(owner_b_user.id.0)),
+            ),
+            owner_a_user.id,
+            atlas_acta::entities::identity::MemberRole::Member,
+        )
+        .await
+        .expect("add the key's creator to workspace-b");
 
     // Grant in workspace B directly via the repo so we can use a different workspace owner
     let grant_repo = PgPermissionGrantRepo {

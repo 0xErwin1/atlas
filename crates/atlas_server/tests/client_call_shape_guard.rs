@@ -792,6 +792,7 @@ const ATLAS_SERVER_TEST_PINS: &[(&str, usize)] = &[
     ("api_groups.rs", 0),
     ("api_health.rs", 0),
     ("api_integration_configs.rs", 0),
+    ("api_key_foreign_workspace.rs", 0),
     ("api_key_grant_access.rs", 0),
     ("api_key_revoke_split.rs", 0),
     ("api_key_scope_gate.rs", 0),

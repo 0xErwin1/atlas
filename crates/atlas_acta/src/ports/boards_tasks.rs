@@ -33,6 +33,9 @@ pub struct WorkspaceActivityScope {
     /// Boards whose task activity the caller may see via a direct board grant in a
     /// private project (board-only grants reach tasks even without a project grant).
     pub board_ids: Vec<BoardId>,
+    /// A second scope every row must also be in: an api key's creator's. `None`
+    /// for users.
+    pub creator_ceiling: Option<Box<WorkspaceActivityScope>>,
 }
 
 /// Optional filters for the workspace activity feed.

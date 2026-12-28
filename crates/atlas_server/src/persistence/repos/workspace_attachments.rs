@@ -21,7 +21,7 @@ use sea_orm::{DatabaseConnection, FromQueryResult, Statement};
 use atlas_acta_postgres::live_ancestors::{
     board_chain_is_live_sql, folder_chain_is_live_sql, project_is_live_sql,
 };
-use atlas_acta_postgres::repos::search::{build_doc_permission, build_task_permission};
+use atlas_acta_postgres::repos::search::{doc_permission, principal_bind_id, task_permission};
 use atlas_postgres::db_err;
 
 pub struct PgWorkspaceAttachmentRepo {
@@ -100,15 +100,15 @@ impl WorkspaceAttachmentRepo for PgWorkspaceAttachmentRepo {
         query: &WorkspaceAttachmentQuery,
         bypass: bool,
     ) -> Result<Vec<WorkspaceAttachment>, DomainError> {
-        let mut values: Vec<sea_orm::Value> = vec![ctx.workspace_id.0.into()];
-        let clauses = PrincipalClauses::build(principal, bypass, &mut values);
+        let mut values: Vec<sea_orm::Value> = vec![
+            ctx.workspace_id.0.into(),
+            principal_bind_id(principal).into(),
+        ];
 
         let filters = build_filters(query, &mut values);
 
-        let document_perm =
-            build_doc_permission(&clauses.owner_admin, &clauses.member, clauses.principal_col);
-        let task_perm =
-            build_task_permission(&clauses.owner_admin, &clauses.member, clauses.principal_col);
+        let document_perm = doc_permission(principal, bypass);
+        let task_perm = task_permission(principal, bypass);
 
         let mut arms: Vec<String> = Vec::new();
         if query.owner_kind != Some(AttachmentOwnerKind::Task) {
@@ -164,65 +164,6 @@ impl WorkspaceAttachmentRepo for PgWorkspaceAttachmentRepo {
 
         row.map(|row| row_to_workspace_attachment(row).map(|item| item.owner))
             .transpose()
-    }
-}
-
-/// The three principal-dependent SQL fragments the permission disjunctions need.
-///
-/// Built exactly as `PgSearchRepo::search` builds them so a row listed here is a
-/// row search would list, and both mirror `permissions::resolve()`.
-struct PrincipalClauses {
-    owner_admin: String,
-    member: String,
-    principal_col: &'static str,
-}
-
-impl PrincipalClauses {
-    fn build(principal: &Principal, bypass: bool, values: &mut Vec<sea_orm::Value>) -> Self {
-        match principal {
-            Principal::User(uid) => {
-                values.push(uid.0.into());
-
-                let owner_admin = if bypass {
-                    "TRUE".to_string()
-                } else {
-                    "EXISTS (
-                        SELECT 1 FROM acta.workspace_memberships
-                        WHERE workspace_id = $1
-                          AND user_id = $2
-                          AND role IN ('owner', 'admin')
-                    )"
-                    .to_string()
-                };
-
-                Self {
-                    owner_admin,
-                    member: "EXISTS (
-                        SELECT 1 FROM acta.workspace_memberships
-                        WHERE workspace_id = $1
-                          AND user_id = $2
-                    )"
-                    .to_string(),
-                    principal_col: "user_id",
-                }
-            }
-            Principal::ApiKey(kid) => {
-                values.push(kid.0.into());
-                Self {
-                    owner_admin: "FALSE".to_string(),
-                    member: "FALSE".to_string(),
-                    principal_col: "api_key_id",
-                }
-            }
-            Principal::Group(_) => {
-                values.push(uuid::Uuid::nil().into());
-                Self {
-                    owner_admin: "FALSE".to_string(),
-                    member: "FALSE".to_string(),
-                    principal_col: "user_id",
-                }
-            }
-        }
     }
 }
 

@@ -13,7 +13,9 @@ use atlas_custos::entities::identity::User;
 use crate::authz::v2_shadow::{ShadowProbe, V1Outcome, observe};
 use crate::{
     auth::middleware::Principal,
-    authz::authorized::ReadScopeSet,
+    authz::authorized::{
+        EntryGate, ReadScopeSet, UserEntry, api_key_can_access_workspace, user_entry,
+    },
     error::ApiError,
     persistence::repos::{ApiKeyRepo, UserRepo},
     state::AppState,
@@ -22,7 +24,6 @@ use atlas_acta_postgres::repos::identity::{
     MembershipRepo, PgMembershipRepo, PgWorkspaceRepo, Workspace, WorkspaceRepo,
 };
 use atlas_custos_postgres::repos::identity::{PgApiKeyRepo, PgUserRepo};
-use atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo;
 
 /// Proof that the request's principal is an authenticated, non-disabled workspace member.
 ///
@@ -100,36 +101,14 @@ impl WorkspaceMember {
                     return Err(ApiError::Unauthorized);
                 }
 
-                // is_root and is_system_admin get global admin access to every workspace
-                // without being a member. This is a security-load-bearing short-circuit:
-                // weakening this check would silently remove global-admin visibility.
-                if user.is_root || user.is_system_admin {
-                    return Ok(WorkspaceMember {
-                        workspace,
-                        user: Some(user),
-                        api_key_id: None,
-                        membership: None,
-                    });
-                }
-
-                let membership_repo = PgMembershipRepo {
-                    conn: (*state.db).clone(),
-                };
-                let ctx = atlas_acta::actor::WorkspaceCtx::new(
-                    workspace.id,
-                    atlas_acta::actor::Actor::User(atlas_acta::actor::UserAttributionId(user_id.0)),
-                );
                 let membership =
-                    membership_repo
-                        .find(&ctx, user_id)
-                        .await
-                        .map_err(|e| ApiError::Internal {
-                            message: e.to_string(),
-                        })?;
-
-                if membership.is_none() {
-                    return Err(ApiError::NotFound);
-                }
+                    match user_entry(&state.db, &user, &workspace, EntryGate::Membership)
+                        .await?
+                        .ok_or(ApiError::NotFound)?
+                    {
+                        UserEntry::Member(membership) => Some(membership),
+                        UserEntry::Superadmin | UserEntry::GrantOnly => None,
+                    };
 
                 Ok(WorkspaceMember {
                     workspace,
@@ -139,8 +118,11 @@ impl WorkspaceMember {
                 })
             }
             Principal::ApiKey(key_id) => {
-                if !crate::authz::authorized::api_key_can_access_workspace(
-                    &state.db, key_id, &workspace,
+                if !api_key_can_access_workspace(
+                    &state.db,
+                    key_id,
+                    &workspace,
+                    EntryGate::Membership,
                 )
                 .await?
                 {
@@ -232,10 +214,6 @@ impl WorkspaceAccess {
             .ok_or(ApiError::NotFound)?;
         probe.set_target(&params, &workspace, || None);
 
-        let grant_repo = PgPermissionGrantRepo {
-            conn: (*state.db).clone(),
-        };
-
         match principal {
             Principal::User(user_id) => {
                 let user_repo = PgUserRepo {
@@ -253,63 +231,34 @@ impl WorkspaceAccess {
                     return Err(ApiError::Unauthorized);
                 }
 
-                // is_root and is_system_admin bypass membership and grant checks.
                 // bypass = true signals the search SQL to short-circuit the permission predicate.
-                if user.is_root || user.is_system_admin {
-                    return Ok(WorkspaceAccess {
-                        principal: atlas_core::principal::Principal::User(user_id),
-                        workspace,
-                        membership: Some(atlas_acta::entities::identity::MemberRole::Admin),
-                        bypass: true,
-                        read_scopes: None,
-                    });
-                }
-
-                let membership_repo = PgMembershipRepo {
-                    conn: (*state.db).clone(),
-                };
-                let ctx = atlas_acta::actor::WorkspaceCtx::new(
-                    workspace.id,
-                    atlas_acta::actor::Actor::User(atlas_acta::actor::UserAttributionId(user_id.0)),
-                );
-                let membership =
-                    membership_repo
-                        .find(&ctx, user_id)
-                        .await
-                        .map_err(|e| ApiError::Internal {
-                            message: e.to_string(),
-                        })?;
-
-                let role = membership.map(|m| m.role);
-
-                if role.is_none() {
-                    let has_grant = grant_repo
-                        .principal_has_any_grant_in_workspace(
-                            atlas_custos::WorkspaceScope(workspace.id.0),
-                            Some(user_id),
-                            None,
-                        )
-                        .await
-                        .map_err(|e| ApiError::Internal {
-                            message: e.to_string(),
-                        })?;
-
-                    if !has_grant {
-                        return Err(ApiError::NotFound);
-                    }
-                }
+                let (membership, bypass) =
+                    match user_entry(&state.db, &user, &workspace, EntryGate::MembershipOrGrant)
+                        .await?
+                        .ok_or(ApiError::NotFound)?
+                    {
+                        UserEntry::Superadmin => (
+                            Some(atlas_acta::entities::identity::MemberRole::Admin),
+                            true,
+                        ),
+                        UserEntry::Member(membership) => (Some(membership.role), false),
+                        UserEntry::GrantOnly => (None, false),
+                    };
 
                 Ok(WorkspaceAccess {
                     principal: atlas_core::principal::Principal::User(user_id),
                     workspace,
-                    membership: role,
-                    bypass: false,
+                    membership,
+                    bypass,
                     read_scopes: None,
                 })
             }
             Principal::ApiKey(key_id) => {
-                if !crate::authz::authorized::api_key_can_access_workspace(
-                    &state.db, key_id, &workspace,
+                if !api_key_can_access_workspace(
+                    &state.db,
+                    key_id,
+                    &workspace,
+                    EntryGate::MembershipOrGrant,
                 )
                 .await?
                 {

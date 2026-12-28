@@ -15,6 +15,7 @@ use atlas_acta::entities::boards_tasks::Task;
 use atlas_acta::entities::documents::Document;
 use atlas_acta::entities::identity::MemberRole;
 use atlas_acta::entities::identity::Workspace;
+use atlas_acta::entities::identity::WorkspaceMembership;
 use atlas_acta::entities::workspace_core::Project;
 use atlas_acta::ids::DocumentId;
 use atlas_acta::ids::FolderId;
@@ -28,6 +29,7 @@ use atlas_custos::capability::Capability;
 use atlas_custos::capability::CapabilityAction;
 use atlas_custos::capability::CapabilityFamily;
 use atlas_custos::entities::identity::ApiKey;
+use atlas_custos::entities::identity::User;
 
 use super::batch_authorization::ProjectionAuthContext;
 use super::policy::{ChainSegment, ResolutionInput, ResolutionQuery, ResourceChain, resolve};
@@ -1127,42 +1129,21 @@ where
                     return Err(ApiError::Unauthorized);
                 }
 
-                // is_root and is_system_admin synthesize Admin membership to gain
-                // global admin access to every workspace's content without being a member.
-                // This is a security-load-bearing short-circuit: weakening this check
-                // would silently remove global-admin content visibility.
-                if user.is_root || user.is_system_admin {
-                    let role = Some(atlas_acta::entities::identity::MemberRole::Admin);
-                    (Principal::User(*uid), role)
-                } else {
-                    let membership_repo = PgMembershipRepo {
-                        conn: (*state.db).clone(),
-                    };
-                    let ctx = atlas_acta::actor::WorkspaceCtx::new(
-                        workspace.id,
-                        atlas_acta::actor::Actor::User(atlas_acta::actor::UserAttributionId(uid.0)),
-                    );
-                    let membership =
-                        membership_repo
-                            .find(&ctx, *uid)
-                            .await
-                            .map_err(|e| ApiError::Internal {
-                                message: e.to_string(),
-                            })?;
-
-                    if membership.is_none() {
-                        return Err(ApiError::NotFound);
-                    }
-
-                    let role = membership.map(|m| m.role);
-                    (Principal::User(*uid), role)
-                }
+                // Global admins synthesize Admin membership.
+                let role = match user_entry(&state.db, &user, &workspace, EntryGate::Membership)
+                    .await?
+                    .ok_or(ApiError::NotFound)?
+                {
+                    UserEntry::Superadmin => Some(MemberRole::Admin),
+                    UserEntry::Member(membership) => Some(membership.role),
+                    UserEntry::GrantOnly => None,
+                };
+                (Principal::User(*uid), role)
             }
             MiddlewarePrincipal::ApiKey(kid) => {
-                // Workspace access for an api key: it must hold a grant in this workspace, or
-                // be global with a creator that can reach it. resolve_effective_role is the
-                // downstream authority and returns None (→ 404) when the creator has no reach.
-                if !api_key_can_access_workspace(&state.db, *kid, &workspace).await? {
+                if !api_key_can_access_workspace(&state.db, *kid, &workspace, EntryGate::Membership)
+                    .await?
+                {
                     return Err(ApiError::NotFound);
                 }
 
@@ -1497,7 +1478,7 @@ async fn user_is_active(
 /// The effective workspace membership a user would resolve with: `Admin` for a
 /// global superadmin (root/system-admin), `None` for a disabled or missing user,
 /// otherwise their stored membership role (or `None` when they are not a member).
-async fn effective_membership_for_user(
+pub(crate) async fn effective_membership_for_user(
     db: &sea_orm::DatabaseConnection,
     user_id: UserId,
     workspace: &Workspace,
@@ -1545,14 +1526,81 @@ fn min_role(a: Option<ResourceRole>, b: Option<ResourceRole>) -> Option<Resource
     }
 }
 
+/// The entry rule a workspace gate applies to a user, and therefore to every
+/// api key that user created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryGate {
+    /// Members and global admins (`WorkspaceMember`, `Authorized`).
+    Membership,
+    /// Also non-members holding a direct grant in the workspace (`WorkspaceAccess`).
+    MembershipOrGrant,
+}
+
+/// How a user passed an [`EntryGate`].
+pub(crate) enum UserEntry {
+    /// Root or system admin: global access without being a member.
+    Superadmin,
+    Member(WorkspaceMembership),
+    GrantOnly,
+}
+
+/// The single user entry rule. `None` means the gate conceals the workspace.
+/// The caller has already rejected a missing or disabled user.
+pub(crate) async fn user_entry(
+    db: &sea_orm::DatabaseConnection,
+    user: &User,
+    workspace: &Workspace,
+    gate: EntryGate,
+) -> Result<Option<UserEntry>, ApiError> {
+    // Weakening this short-circuit would silently remove global-admin visibility.
+    if user.is_root || user.is_system_admin {
+        return Ok(Some(UserEntry::Superadmin));
+    }
+
+    let membership_repo = PgMembershipRepo { conn: db.clone() };
+    let ctx = WorkspaceCtx::new(
+        workspace.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(user.id.0)),
+    );
+    let membership = membership_repo
+        .find(&ctx, user.id)
+        .await
+        .map_err(|e| ApiError::Internal {
+            message: e.to_string(),
+        })?;
+
+    if let Some(membership) = membership {
+        return Ok(Some(UserEntry::Member(membership)));
+    }
+
+    if gate == EntryGate::Membership {
+        return Ok(None);
+    }
+
+    let grant_repo = PgPermissionGrantRepo { conn: db.clone() };
+    let has_grant = grant_repo
+        .principal_has_any_grant_in_workspace(
+            atlas_custos::WorkspaceScope(workspace.id.0),
+            Some(user.id),
+            None,
+        )
+        .await
+        .map_err(|e| ApiError::Internal {
+            message: e.to_string(),
+        })?;
+
+    Ok(has_grant.then_some(UserEntry::GrantOnly))
+}
+
 /// Workspace-entry gate for an api key, shared by every workspace extractor: the
-/// key is admitted when it holds a grant anywhere in the workspace, or when it is
-/// global and its creator can reach the workspace. Per-resource role (and the
-/// editor cap) is still enforced downstream by `resolve_effective_role`.
+/// key must hold a grant in the workspace or be global, and its creator must
+/// pass the same `gate` as a user right now. Per-resource role (and the editor
+/// cap) is still enforced downstream by `resolve_effective_role`.
 pub async fn api_key_can_access_workspace(
     db: &sea_orm::DatabaseConnection,
     key_id: ApiKeyId,
     workspace: &Workspace,
+    gate: EntryGate,
 ) -> Result<bool, ApiError> {
     let key_repo = PgApiKeyRepo { conn: db.clone() };
     let Some(key) = key_repo
@@ -1565,59 +1613,37 @@ pub async fn api_key_can_access_workspace(
         return Ok(false);
     };
 
-    if !user_is_active(db, key.created_by_user_id).await? {
-        return Ok(false);
-    }
-
-    let grant_repo = PgPermissionGrantRepo { conn: db.clone() };
-    let has_grant = grant_repo
-        .principal_has_any_grant_in_workspace(
-            atlas_custos::WorkspaceScope(workspace.id.0),
-            None,
-            Some(key_id),
-        )
+    let user_repo = PgUserRepo { conn: db.clone() };
+    let Some(creator) = user_repo
+        .find_by_id(key.created_by_user_id)
         .await
         .map_err(|e| ApiError::Internal {
             message: e.to_string(),
-        })?;
-
-    if has_grant {
-        return Ok(true);
-    }
+        })?
+        .filter(|user| user.disabled_at.is_none())
+    else {
+        return Ok(false);
+    };
 
     if !key.is_global {
-        return Ok(false);
+        let grant_repo = PgPermissionGrantRepo { conn: db.clone() };
+        let has_grant = grant_repo
+            .principal_has_any_grant_in_workspace(
+                atlas_custos::WorkspaceScope(workspace.id.0),
+                None,
+                Some(key_id),
+            )
+            .await
+            .map_err(|e| ApiError::Internal {
+                message: e.to_string(),
+            })?;
+
+        if !has_grant {
+            return Ok(false);
+        }
     }
 
-    creator_can_reach_workspace(db, key.created_by_user_id, workspace).await
-}
-
-/// Whether a user can reach a workspace at all: a global superadmin or a member
-/// (both surface via `effective_membership_for_user`), or a non-member who holds
-/// at least one grant in the workspace.
-async fn creator_can_reach_workspace(
-    db: &sea_orm::DatabaseConnection,
-    user_id: UserId,
-    workspace: &Workspace,
-) -> Result<bool, ApiError> {
-    if effective_membership_for_user(db, user_id, workspace)
-        .await?
-        .is_some()
-    {
-        return Ok(true);
-    }
-
-    let grant_repo = PgPermissionGrantRepo { conn: db.clone() };
-    grant_repo
-        .principal_has_any_grant_in_workspace(
-            atlas_custos::WorkspaceScope(workspace.id.0),
-            Some(user_id),
-            None,
-        )
-        .await
-        .map_err(|e| ApiError::Internal {
-            message: e.to_string(),
-        })
+    Ok(user_entry(db, &creator, workspace, gate).await?.is_some())
 }
 
 async fn build_resolution_query(

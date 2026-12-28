@@ -1490,6 +1490,40 @@ impl TaskRepo for PgTaskRepo {
     }
 }
 
+/// The `AND` condition restricting activity rows to `scope`'s own id sets.
+fn activity_scope_cond(scope: &WorkspaceActivityScope, values: &mut Vec<sea_orm::Value>) -> String {
+    // Admin bypass: return all without id-set filtering.
+    if scope.is_admin {
+        return String::new();
+    }
+
+    let mut id_set_cond = |column: &str, ids: Vec<uuid::Uuid>| {
+        if ids.is_empty() {
+            return "FALSE".to_string();
+        }
+        let placeholders = ids
+            .into_iter()
+            .map(|id| {
+                values.push(id.into());
+                format!("${}", values.len())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{column} = ANY(ARRAY[{placeholders}]::uuid[])")
+    };
+
+    let project_cond = id_set_cond(
+        "t.project_id",
+        scope.project_ids.iter().map(|id| id.0).collect(),
+    );
+    let board_cond = id_set_cond(
+        "t.board_id",
+        scope.board_ids.iter().map(|id| id.0).collect(),
+    );
+
+    format!("AND ({project_cond} OR {board_cond})")
+}
+
 pub struct PgTaskReferenceRepo {
     pub conn: DatabaseConnection,
 }
@@ -2365,42 +2399,10 @@ impl TaskActivityRepo for PgTaskActivityRepo {
         values.push(ctx.workspace_id.0.into());
         let ws_param = values.len();
 
-        // Admin bypass: return all without id-set filtering.
-        let scope_cond = if scope.is_admin {
-            String::new()
-        } else {
-            let project_cond = if scope.project_ids.is_empty() {
-                "FALSE".to_string()
-            } else {
-                let placeholders: String = scope
-                    .project_ids
-                    .iter()
-                    .map(|pid| {
-                        values.push(pid.0.into());
-                        format!("${}", values.len())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("t.project_id = ANY(ARRAY[{placeholders}]::uuid[])")
-            };
-
-            let board_cond = if scope.board_ids.is_empty() {
-                "FALSE".to_string()
-            } else {
-                let placeholders: String = scope
-                    .board_ids
-                    .iter()
-                    .map(|bid| {
-                        values.push(bid.0.into());
-                        format!("${}", values.len())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("t.board_id = ANY(ARRAY[{placeholders}]::uuid[])")
-            };
-
-            format!("AND ({project_cond} OR {board_cond})")
-        };
+        let mut scope_cond = activity_scope_cond(&scope, &mut values);
+        if let Some(ceiling) = &scope.creator_ceiling {
+            scope_cond.push_str(&activity_scope_cond(ceiling, &mut values));
+        }
 
         // Actor-type filter
         let actor_cond = match filters.actor_type {

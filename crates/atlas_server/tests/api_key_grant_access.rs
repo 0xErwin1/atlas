@@ -338,6 +338,7 @@ async fn granted_api_key_is_denied_after_its_creator_is_disabled() {
         db.conn(),
         atlas_core::principal::ApiKeyId(key_id),
         &ws,
+        atlas_server::authz::authorized::EntryGate::MembershipOrGrant,
     )
     .await
     .expect("workspace entry check");

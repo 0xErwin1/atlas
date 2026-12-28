@@ -8,7 +8,6 @@ use atlas_acta::semantic_search::SemanticSearchQuery;
 use atlas_acta::semantic_search::SemanticSearchRepo;
 use atlas_acta::semantic_search::SemanticSearchSource;
 use atlas_core::error::DomainError;
-use atlas_core::principal::Principal;
 use sea_orm::{ConnectionTrait, DatabaseConnection, FromQueryResult, Statement};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -16,6 +15,7 @@ use uuid::Uuid;
 use crate::live_ancestors::{
     board_chain_is_live_sql, folder_chain_is_live_sql, project_is_live_sql,
 };
+use crate::repos::search::{doc_permission, principal_bind_id, task_permission};
 use atlas_postgres::db_err;
 
 pub struct PgSemanticIndexWriter {
@@ -277,7 +277,6 @@ impl SemanticSearchRepo for PgSemanticSearchRepo {
             });
         }
 
-        let (_, principal_id, _, _) = principal_sql(&query.principal, query.bypass);
         let sql = semantic_search_sql(query);
         let limit = query.limit as i64;
         let candidate_pool = candidate_pool_size(query.limit, query.after.map_or(0, |a| a.seen));
@@ -287,7 +286,7 @@ impl SemanticSearchRepo for PgSemanticSearchRepo {
             sql,
             vec![
                 query.workspace_id.0.into(),
-                principal_id.into(),
+                principal_bind_id(&query.principal).into(),
                 vector_literal(query_vector).into(),
                 self.provider.model().to_owned().into(),
                 (self.provider.dimensions() as i32).into(),
@@ -333,10 +332,8 @@ fn candidate_pool_size(limit: u64, seen: u64) -> i64 {
 pub fn semantic_search_sql(query: &SemanticSearchQuery) -> String {
     let emit_docs = query.type_filter.documents && query.may_read_documents;
     let emit_tasks = query.type_filter.tasks && query.may_read_tasks;
-    let (principal_col, _, owner_admin_clause, member_clause) =
-        principal_sql(&query.principal, query.bypass);
-    let doc_perm = build_doc_permission(&owner_admin_clause, &member_clause, principal_col);
-    let task_perm = build_task_permission(&owner_admin_clause, &member_clause, principal_col);
+    let doc_perm = doc_permission(&query.principal, query.bypass);
+    let task_perm = task_permission(&query.principal, query.bypass);
     let kind_cond = match (emit_docs, emit_tasks) {
         (true, false) => "AND ranked.resource_kind = 'document'".to_owned(),
         (false, true) => "AND ranked.resource_kind = 'task'".to_owned(),
@@ -510,122 +507,6 @@ fn parse_source(value: &str) -> Result<SemanticSearchSource, DomainError> {
             message: format!("unknown semantic source in DB: {other}"),
         }),
     }
-}
-
-fn principal_sql(principal: &Principal, bypass: bool) -> (&'static str, Uuid, String, String) {
-    match principal {
-        Principal::User(user_id) => {
-            let owner_admin_clause = if bypass {
-                "TRUE".to_owned()
-            } else {
-                "EXISTS (SELECT 1 FROM acta.workspace_memberships WHERE workspace_id = $1 AND user_id = $2 AND role IN ('owner', 'admin'))".to_owned()
-            };
-            let member_clause =
-                "EXISTS (SELECT 1 FROM acta.workspace_memberships WHERE workspace_id = $1 AND user_id = $2)"
-                    .to_owned();
-            ("user_id", user_id.0, owner_admin_clause, member_clause)
-        }
-        Principal::ApiKey(api_key_id) => (
-            "api_key_id",
-            api_key_id.0,
-            "FALSE".to_owned(),
-            "FALSE".to_owned(),
-        ),
-        Principal::Group(_) => (
-            "user_id",
-            Uuid::nil(),
-            "FALSE".to_owned(),
-            "FALSE".to_owned(),
-        ),
-    }
-}
-
-fn build_doc_permission(
-    owner_admin_clause: &str,
-    member_clause: &str,
-    principal_col: &str,
-) -> String {
-    format!(
-        r#"
-        {owner_admin_clause}
-        OR ({member_clause} AND p.id IS NOT NULL AND p.visibility <> 'private')
-        OR EXISTS (
-            SELECT 1 FROM custos.permission_grants
-            WHERE workspace_id = $1
-              AND {principal_col} = $2
-              AND resource_ref = 'acta::workspace::' || $1::text
-        )
-        OR EXISTS (
-            SELECT 1 FROM custos.permission_grants
-            WHERE workspace_id = $1
-              AND {principal_col} = $2
-              AND resource_ref = 'acta::document::' || d.id::text
-        )
-        OR EXISTS (
-            SELECT 1 FROM custos.permission_grants
-            WHERE workspace_id = $1
-              AND {principal_col} = $2
-              AND resource_ref = 'acta::project::' || d.project_id::text
-        )
-        OR EXISTS (
-            WITH RECURSIVE ancestors AS (
-                SELECT f.id, f.parent_folder_id, f.project_id,
-                       ARRAY[f.id] AS path, 1 AS depth
-                FROM acta.folders f
-                WHERE f.id = d.folder_id
-                  AND f.workspace_id = $1
-                UNION ALL
-                SELECT pf.id, pf.parent_folder_id, pf.project_id,
-                       a.path || pf.id, a.depth + 1
-                FROM acta.folders pf
-                JOIN ancestors a ON pf.id = a.parent_folder_id
-                WHERE pf.workspace_id = $1
-                  AND NOT pf.id = ANY(a.path)
-                  AND a.depth < 32
-            ), ancestor_refs AS (
-                SELECT 'acta::folder::' || id::text AS resource_ref FROM ancestors
-                UNION ALL
-                SELECT 'acta::project::' || project_id::text FROM ancestors
-                WHERE project_id IS NOT NULL
-            )
-            SELECT 1 FROM custos.permission_grants pg
-            JOIN ancestor_refs ON ancestor_refs.resource_ref = pg.resource_ref
-            WHERE pg.workspace_id = $1
-              AND pg.{principal_col} = $2
-        )
-        "#
-    )
-}
-
-fn build_task_permission(
-    owner_admin_clause: &str,
-    member_clause: &str,
-    principal_col: &str,
-) -> String {
-    format!(
-        r#"
-        {owner_admin_clause}
-        OR ({member_clause} AND p.id IS NOT NULL AND p.visibility <> 'private')
-        OR EXISTS (
-            SELECT 1 FROM custos.permission_grants
-            WHERE workspace_id = $1
-              AND {principal_col} = $2
-              AND resource_ref = 'acta::workspace::' || $1::text
-        )
-        OR EXISTS (
-            SELECT 1 FROM custos.permission_grants
-            WHERE workspace_id = $1
-              AND {principal_col} = $2
-              AND resource_ref = 'acta::project::' || t.project_id::text
-        )
-        OR EXISTS (
-            SELECT 1 FROM custos.permission_grants
-            WHERE workspace_id = $1
-              AND {principal_col} = $2
-              AND resource_ref = 'acta::board::' || t.board_id::text
-        )
-        "#
-    )
 }
 
 fn vector_literal(values: &[f32]) -> String {

@@ -29,6 +29,7 @@ use atlas_acta_postgres::entities::workspace_core::{
 };
 use atlas_acta_postgres::live_ancestors::{live_folder_chain, live_project};
 use atlas_acta_postgres::repos::outbox::PgOutboxRepo;
+use atlas_acta_postgres::repos::search::{key_within_creator, principal_bind_id};
 
 pub use atlas_acta::ports::workspace_core::FolderRepo;
 pub use atlas_acta::ports::workspace_core::ProjectRepo;
@@ -84,6 +85,47 @@ impl PgProjectRepo {
     }
 }
 
+/// The condition under which the user `id` lists the project row `p`.
+fn user_project_permission(id: &str) -> String {
+    let membership = format!(
+        "(
+            EXISTS (
+                SELECT 1 FROM acta.workspace_memberships
+                WHERE workspace_id = $1
+                  AND user_id = {id}
+                  AND role IN ('owner', 'admin')
+            )
+            OR EXISTS (
+                SELECT 1 FROM custos.users
+                WHERE id = {id}
+                  AND (is_root OR is_system_admin)
+                  AND disabled_at IS NULL
+            )
+        )"
+    );
+
+    project_permission("user_id", id, "p.visibility != 'private'", &membership)
+}
+
+fn project_permission(column: &str, id: &str, visibility: &str, membership: &str) -> String {
+    format!(
+        "{visibility}
+        OR {membership}
+        OR EXISTS (
+            SELECT 1 FROM custos.permission_grants
+            WHERE workspace_id = $1
+              AND {column} = {id}
+              AND resource_ref = 'acta::workspace::' || $1::text
+        )
+        OR EXISTS (
+            SELECT 1 FROM custos.permission_grants
+            WHERE workspace_id = $1
+              AND {column} = {id}
+              AND resource_ref = 'acta::project::' || p.id::text
+        )"
+    )
+}
+
 #[async_trait]
 impl ProjectRepo for PgProjectRepo {
     async fn create(&self, ctx: &WorkspaceCtx, new: NewProject) -> Result<Project, DomainError> {
@@ -120,61 +162,19 @@ impl ProjectRepo for PgProjectRepo {
         // $1 — workspace_id (appears in every sub-clause)
         values.push(ctx.workspace_id.0.into());
 
-        // Build principal-type-specific clauses that mirror the domain resolve() rules:
-        //
-        // Users get:
-        //   - visibility contribution (non-private projects)
-        //   - implicit admin via workspace_memberships
-        //   - workspace-scope grant (all target columns NULL)
-        //   - project-scope grant
-        //
-        // ApiKeys get only:
-        //   - workspace-scope grant
-        //   - project-scope grant
-        //
-        // Visibility NEVER contributes for api keys (mirrors permissions.rs:~94).
-        let visibility_clause;
-        let membership_clause;
-        let principal_col;
+        // Users get the visibility contribution (non-private projects), implicit
+        // admin, and workspace- or project-scope grants. An api key's own
+        // condition is its grants alone: visibility never contributes to it.
+        values.push(principal_bind_id(principal).into()); // $2
 
-        match principal {
-            Principal::User(uid) => {
-                principal_col = "user_id";
-                values.push(uid.0.into()); // $2 — user_id
-
-                // $2 already pushed; re-use for membership sub-query
-                visibility_clause = "p.visibility != 'private'".to_string();
-                membership_clause = "(
-                    EXISTS (
-                        SELECT 1 FROM acta.workspace_memberships
-                        WHERE workspace_id = $1
-                          AND user_id = $2
-                          AND role IN ('owner', 'admin')
-                    )
-                    OR EXISTS (
-                        SELECT 1 FROM custos.users
-                        WHERE id = $2
-                          AND (is_root OR is_system_admin)
-                          AND disabled_at IS NULL
-                    )
-                )"
-                .to_string();
-            }
-            Principal::ApiKey(kid) => {
-                principal_col = "api_key_id";
-                values.push(kid.0.into()); // $2 — api_key_id
-
-                visibility_clause = "FALSE".to_string();
-                membership_clause = "FALSE".to_string();
-            }
-            Principal::Group(_) => {
-                principal_col = "user_id";
-                values.push(uuid::Uuid::nil().into());
-
-                visibility_clause = "FALSE".to_string();
-                membership_clause = "FALSE".to_string();
-            }
-        }
+        let permission = match principal {
+            Principal::User(_) => user_project_permission("$2"),
+            Principal::ApiKey(_) => key_within_creator(
+                &project_permission("api_key_id", "$2", "FALSE", "FALSE"),
+                |creator, _| user_project_permission(creator),
+            ),
+            Principal::Group(_) => project_permission("user_id", "$2", "FALSE", "FALSE"),
+        };
 
         let cursor_cond = if let Some(cursor) = after_id {
             values.push(cursor.into());
@@ -192,22 +192,7 @@ impl ProjectRepo for PgProjectRepo {
             FROM acta.projects p
             WHERE p.workspace_id = $1
               AND p.deleted_at IS NULL
-              AND (
-                    {visibility_clause}
-                    OR {membership_clause}
-                    OR EXISTS (
-                        SELECT 1 FROM custos.permission_grants
-                        WHERE workspace_id = $1
-                          AND {principal_col} = $2
-                          AND resource_ref = 'acta::workspace::' || $1::text
-                    )
-                    OR EXISTS (
-                        SELECT 1 FROM custos.permission_grants
-                        WHERE workspace_id = $1
-                          AND {principal_col} = $2
-                          AND resource_ref = 'acta::project::' || p.id::text
-                    )
-              )
+              AND ({permission})
               {cursor_cond}
             ORDER BY p.id
             LIMIT {limit}

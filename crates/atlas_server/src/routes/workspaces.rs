@@ -277,9 +277,9 @@ async fn seed_status_templates(state: &AppState, ctx: &WorkspaceCtx) -> Result<(
 /// Returns the workspaces the authenticated principal can access.
 ///
 /// For users: their member workspaces (or all workspaces for root/system_admin).
-/// For api_keys: a global key mirrors its creator's reach (so it does NOT need
-/// per-workspace grants); a non-global key lists the workspaces where it holds at
-/// least one grant.
+/// For api_keys: a global key mirrors its creator's list (so it does NOT need
+/// per-workspace grants); a non-global key lists the workspaces from that list
+/// where it holds at least one grant.
 pub(crate) async fn list_workspaces(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -296,17 +296,24 @@ pub(crate) async fn list_workspaces(
             })?
             .ok_or(ApiError::Unauthorized)?;
 
+            let reachable = reachable_workspaces_for_user(&state, key.created_by_user_id).await?;
+
             if key.is_global {
-                reachable_workspaces_for_user(&state, key.created_by_user_id).await?
+                reachable
             } else {
-                PgWorkspaceRepo {
+                let granted = PgWorkspaceRepo {
                     conn: (*state.db).clone(),
                 }
                 .list_for_api_key(kid)
                 .await
                 .map_err(|e| ApiError::Internal {
                     message: e.to_string(),
-                })?
+                })?;
+
+                granted
+                    .into_iter()
+                    .filter(|workspace| reachable.iter().any(|r| r.id == workspace.id))
+                    .collect()
             }
         }
 

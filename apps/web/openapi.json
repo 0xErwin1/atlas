@@ -829,7 +829,7 @@
           "acta"
         ],
         "summary": "Returns the workspaces the authenticated principal can access.",
-        "description": "For users: their member workspaces (or all workspaces for root/system_admin).\nFor api_keys: a global key mirrors its creator's reach (so it does NOT need\nper-workspace grants); a non-global key lists the workspaces where it holds at\nleast one grant.",
+        "description": "For users: their member workspaces (or all workspaces for root/system_admin).\nFor api_keys: a global key mirrors its creator's list (so it does NOT need\nper-workspace grants); a non-global key lists the workspaces from that list\nwhere it holds at least one grant.",
         "operationId": "list_workspaces",
         "responses": {
           "200": {
