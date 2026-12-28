@@ -71,6 +71,7 @@ use crate::{
         },
         batch_authorization::{
             BatchAuthorizationService, PgBatchAuthorizationSource, ProjectionSubject,
+            authorize_projection_subjects,
         },
         resolve_folder_ancestry,
     },
@@ -1205,6 +1206,46 @@ pub(crate) async fn list_backlinks(
         .await
         .map_err(ApiError::Domain)?;
 
+    let source_ids = links
+        .iter()
+        .filter_map(|link| link.source_document_id.map(|id| id.0))
+        .collect::<Vec<_>>();
+    let subjects = source_ids
+        .iter()
+        .map(|id| ProjectionSubject::Document(*id))
+        .collect::<Vec<_>>();
+    let decisions = authorize_projection_subjects(&state.db, auth.projection_context(), &subjects)
+        .await
+        .map_err(ApiError::Domain)?;
+    let allowed_source_ids: std::collections::HashSet<uuid::Uuid> = source_ids
+        .iter()
+        .copied()
+        .zip(decisions)
+        .filter_map(|(id, allowed)| allowed.then_some(id))
+        .collect();
+    let sources = if allowed_source_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        document::Entity::find()
+            .filter(document::Column::WorkspaceId.eq(ctx.workspace_id.0))
+            .filter(document::Column::DeletedAt.is_null())
+            .filter(
+                document::Column::Id.is_in(allowed_source_ids.iter().copied().collect::<Vec<_>>()),
+            )
+            .all(&*state.db)
+            .await
+            .map_err(|error| ApiError::Internal {
+                message: error.to_string(),
+            })?
+            .into_iter()
+            .map(|source| (source.id, source))
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    links.retain(|link| {
+        link.source_document_id
+            .is_some_and(|id| sources.contains_key(&id.0))
+    });
+
     if let Some(cursor_uuid) = after_id
         && let Some(pos) = links.iter().position(|l| l.id.0 == cursor_uuid)
     {
@@ -1221,23 +1262,6 @@ pub(crate) async fn list_backlinks(
     } else {
         None
     };
-
-    let source_ids = links
-        .iter()
-        .filter_map(|link| link.source_document_id.map(|id| id.0))
-        .collect::<Vec<_>>();
-    let sources = document::Entity::find()
-        .filter(document::Column::WorkspaceId.eq(ctx.workspace_id.0))
-        .filter(document::Column::DeletedAt.is_null())
-        .filter(document::Column::Id.is_in(source_ids))
-        .all(&*state.db)
-        .await
-        .map_err(|error| ApiError::Internal {
-            message: error.to_string(),
-        })?
-        .into_iter()
-        .map(|source| (source.id, source))
-        .collect::<std::collections::HashMap<_, _>>();
 
     let mut dtos: Vec<BacklinkDto> = Vec::with_capacity(links.len());
     for link in links {

@@ -462,6 +462,18 @@ WITH RECURSIVE requested AS (
         AND folders.workspace_id = $1::uuid
         AND folders.deleted_at IS NULL
     UNION ALL
+    SELECT subject_targets.ordinal, folders.id, folders.parent_folder_id, folders.project_id, 0 AS depth
+    FROM subject_targets
+    JOIN acta.tasks ON tasks.id = subject_targets.task_id
+        AND tasks.workspace_id = $1::uuid
+        AND tasks.deleted_at IS NULL
+    JOIN acta.boards ON boards.id = tasks.board_id
+        AND boards.workspace_id = $1::uuid
+        AND boards.deleted_at IS NULL
+    JOIN acta.folders ON folders.id = boards.folder_id
+        AND folders.workspace_id = $1::uuid
+        AND folders.deleted_at IS NULL
+    UNION ALL
     SELECT folder_ancestry.ordinal, folders.id, folders.parent_folder_id, folders.project_id,
            folder_ancestry.depth + 1
     FROM folder_ancestry
@@ -493,6 +505,7 @@ WITH RECURSIVE requested AS (
 ), task_chains AS (
     SELECT subject_targets.ordinal,
            jsonb_build_array(jsonb_build_object('resource', 'acta::board::' || tasks.board_id::text, 'visibility', NULL))
+           || COALESCE(folder_rows.folders, '[]'::jsonb)
            || CASE WHEN projects.id IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_object(
                'resource', 'acta::project::' || projects.id::text,
                'visibility', jsonb_build_object('visibility', projects.visibility, 'role', projects.visibility_role)
@@ -500,6 +513,11 @@ WITH RECURSIVE requested AS (
            || jsonb_build_array(jsonb_build_object('resource', 'acta::workspace::' || $1::text, 'visibility', NULL)) AS chain
     FROM subject_targets
     JOIN acta.tasks ON tasks.id = subject_targets.task_id
+    LEFT JOIN LATERAL (
+        SELECT jsonb_agg(jsonb_build_object('resource', 'acta::folder::' || id::text, 'visibility', NULL) ORDER BY depth) AS folders
+        FROM folder_ancestry
+        WHERE folder_ancestry.ordinal = subject_targets.ordinal
+    ) folder_rows ON true
     LEFT JOIN acta.projects ON projects.id = tasks.project_id
         AND projects.workspace_id = $1::uuid
         AND projects.deleted_at IS NULL
@@ -778,10 +796,13 @@ fn validate_subject_chain(chain: &ResourceChain, family: SubjectFamily) -> Resul
             if !matches!(board.resource, ResourceRef::Board(_)) || board.visibility.is_some() {
                 return Err(invalid_subject_chain());
             }
-            if rest.len() > 1
-                || rest
-                    .first()
-                    .is_some_and(|segment| !is_project_segment(segment))
+            let (folders, project) = split_document_chain(rest);
+            if folders.len() > 32
+                || folders.iter().any(|segment| {
+                    !matches!(segment.resource, ResourceRef::Folder(_))
+                        || segment.visibility.is_some()
+                })
+                || project.is_some_and(|segment| !is_project_segment(segment))
             {
                 return Err(invalid_subject_chain());
             }
@@ -968,6 +989,19 @@ where
 
         Ok(decisions)
     }
+}
+
+pub(crate) async fn authorize_projection_subjects(
+    connection: &DatabaseConnection,
+    context: &ProjectionAuthContext,
+    subjects: &[ProjectionSubject],
+) -> Result<Vec<bool>, DomainError> {
+    if subjects.is_empty() {
+        return Ok(Vec::new());
+    }
+    BatchAuthorizationService::new(PgBatchAuthorizationSource::new(connection.clone()))
+        .authorize(context, subjects)
+        .await
 }
 
 fn validate_subject_facts(

@@ -60,6 +60,8 @@ impl PgSemanticIndexer {
         let subtasks = task::Entity::find()
             .filter(task::Column::WorkspaceId.eq(workspace_id.0))
             .filter(task::Column::ParentTaskId.eq(task_id))
+            .filter(task::Column::BoardId.eq(task.board_id))
+            .filter(task::Column::ProjectId.eq(task.project_id))
             .filter(task::Column::DeletedAt.is_null())
             .order_by_asc(task::Column::PositionKey)
             .all(&self.conn)
