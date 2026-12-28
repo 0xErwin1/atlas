@@ -17,7 +17,8 @@ mod support;
 
 use atlas_api::dtos::{
     ApiKeyScope, CreateAgentApiKeyRequest, CreateAgentRequest, CreateGrantRequest,
-    CreatePersonalApiKeyRequest, CreateProjectRequest, GrantPrincipal, UpdateProjectRequest,
+    CreatePersonalApiKeyRequest, CreateProjectRequest, CreateUserRequest, GrantPrincipal,
+    UpdateProjectRequest,
 };
 use atlas_server::authz::v2_access::{ADMIN_ROLE_NAME, OWNER_ROLE_NAME, WOULD_REFUSE_TOTAL};
 use std::sync::Arc;
@@ -32,7 +33,7 @@ use atlas_custos_postgres::repos::authorize::{PgAuthorizationFactsStore, PgGroup
 use atlas_server::authz::v2_service::{TokioSleeper, validation_catalog};
 use atlas_server::state::AppState;
 use metrics_exporter_prometheus::PrometheusBuilder;
-use sea_orm::{DatabaseBackend, FromQueryResult, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, FromQueryResult, Statement};
 use support::{TestDb, TestServer, login_user, login_user_with_workspace};
 
 #[derive(Debug, FromQueryResult, PartialEq)]
@@ -90,6 +91,39 @@ async fn members_of(db: &TestDb, workspace_id: uuid::Uuid) -> Vec<MemberRow> {
     .all(db.conn())
     .await
     .expect("query projection")
+}
+
+#[derive(Debug, FromQueryResult)]
+struct CountRow {
+    count: i64,
+}
+
+async fn v1_member_count(db: &TestDb, workspace_id: uuid::Uuid) -> i64 {
+    CountRow::find_by_statement(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT COUNT(*)::bigint AS count FROM acta.workspace_memberships \
+         WHERE workspace_id = $1",
+        [workspace_id.into()],
+    ))
+    .one(db.conn())
+    .await
+    .expect("query v1 memberships")
+    .expect("count row")
+    .count
+}
+
+async fn v1_memberships_for_username(db: &TestDb, username: &str) -> i64 {
+    CountRow::find_by_statement(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT COUNT(*)::bigint AS count FROM acta.workspace_memberships m \
+         JOIN custos.users u ON u.id = m.user_id WHERE u.username = $1",
+        [username.into()],
+    ))
+    .one(db.conn())
+    .await
+    .expect("query v1 memberships by username")
+    .expect("count row")
+    .count
 }
 
 async fn role_named(db: &TestDb, name: &str) -> Option<RoleRow> {
@@ -351,6 +385,240 @@ async fn membership_writes_replace_the_role_grant_and_the_projection() {
         owner_of(&db, ws.id.0).await,
         Some(owner.id.0),
         "the owner metadata falls back to the oldest remaining owner membership"
+    );
+
+    db.teardown().await;
+}
+
+/// Inviting a user as `admin` through `POST /users` writes the same V2 rows
+/// the members route writes when it adds an existing user as `admin`.
+#[tokio::test]
+async fn inviting_an_admin_writes_the_same_v2_rows_as_the_members_route() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (sysadmin, sysadmin_user) = support::login_system_admin(&server, &db).await;
+    let (_, invited_ws, _) = login_user_with_workspace(&server, &db, "invite-admin-ws").await;
+    let (_, added_ws, _) = login_user_with_workspace(&server, &db, "add-admin-ws").await;
+    let (_, added_user) = login_user(&server, &db, "added-admin").await;
+
+    let invited = sysadmin
+        .custos()
+        .create_user(CreateUserRequest {
+            username: "invited-admin".to_string(),
+            display_name: "Invited Admin".to_string(),
+            email: None,
+            workspace: invited_ws.slug.clone(),
+            role: "admin".to_string(),
+        })
+        .await
+        .expect("create_user as admin");
+    let invited_id = invited.user.id;
+
+    sysadmin
+        .acta()
+        .add_member(&added_ws.slug, added_user.id.0, "admin")
+        .await
+        .expect("add_member as admin");
+
+    let role = admin_role(&db).await.expect("admin role");
+    let invited_grants = grants_on(&db, &workspace_target(invited_ws.id.0)).await;
+    let added_grants = grants_on(&db, &workspace_target(added_ws.id.0)).await;
+    assert_eq!(invited_grants.len(), 1, "{invited_grants:?}");
+    assert_eq!(added_grants.len(), 1, "{added_grants:?}");
+    assert_eq!(invited_grants[0].subject_kind, added_grants[0].subject_kind);
+    assert_eq!(invited_grants[0].subject_principal_id, Some(invited_id));
+    assert_eq!(added_grants[0].subject_principal_id, Some(added_user.id.0));
+    assert_eq!(
+        invited_grants[0].subject_principal_set,
+        added_grants[0].subject_principal_set
+    );
+    assert_eq!(
+        invited_grants[0].authority_kind,
+        added_grants[0].authority_kind
+    );
+    assert_eq!(invited_grants[0].role_name, added_grants[0].role_name);
+    assert_eq!(invited_grants[0].role_version, added_grants[0].role_version);
+    assert_eq!(invited_grants[0].role_id, Some(role.id));
+    assert_eq!(added_grants[0].role_id, Some(role.id));
+    assert_eq!(invited_grants[0].created_by, added_grants[0].created_by);
+    assert_eq!(invited_grants[0].created_by, sysadmin_user.id.0);
+
+    assert_eq!(
+        members_of(&db, invited_ws.id.0).await,
+        vec![MemberRow {
+            principal_id: invited_id,
+            role: "admin".to_string(),
+            source: "membership".to_string(),
+        }]
+    );
+    assert_eq!(
+        members_of(&db, added_ws.id.0).await,
+        vec![MemberRow {
+            principal_id: added_user.id.0,
+            role: "admin".to_string(),
+            source: "membership".to_string(),
+        }]
+    );
+    assert_eq!(owner_of(&db, invited_ws.id.0).await, None);
+
+    db.teardown().await;
+}
+
+/// Inviting a user as `member` writes the projection row and no workspace
+/// grant, identical to adding the same role through the members route.
+#[tokio::test]
+async fn inviting_a_member_writes_the_same_v2_projection_as_the_members_route() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (sysadmin, _) = support::login_system_admin(&server, &db).await;
+    let (_, invited_ws, _) = login_user_with_workspace(&server, &db, "invite-member-ws").await;
+    let (_, added_ws, _) = login_user_with_workspace(&server, &db, "add-member-ws").await;
+    let (_, added_user) = login_user(&server, &db, "added-member").await;
+
+    let invited = sysadmin
+        .custos()
+        .create_user(CreateUserRequest {
+            username: "invited-member".to_string(),
+            display_name: "Invited Member".to_string(),
+            email: None,
+            workspace: invited_ws.slug.clone(),
+            role: "member".to_string(),
+        })
+        .await
+        .expect("create_user as member");
+    let invited_id = invited.user.id;
+
+    sysadmin
+        .acta()
+        .add_member(&added_ws.slug, added_user.id.0, "member")
+        .await
+        .expect("add_member as member");
+
+    assert!(
+        grants_on(&db, &workspace_target(invited_ws.id.0))
+            .await
+            .is_empty(),
+        "a plain member holds no workspace role grant"
+    );
+    assert!(
+        grants_on(&db, &workspace_target(added_ws.id.0))
+            .await
+            .is_empty(),
+        "the members route also leaves no grant for a plain member"
+    );
+    assert_eq!(
+        members_of(&db, invited_ws.id.0).await,
+        vec![MemberRow {
+            principal_id: invited_id,
+            role: "member".to_string(),
+            source: "membership".to_string(),
+        }]
+    );
+    assert_eq!(
+        members_of(&db, added_ws.id.0).await,
+        vec![MemberRow {
+            principal_id: added_user.id.0,
+            role: "member".to_string(),
+            source: "membership".to_string(),
+        }]
+    );
+    assert_eq!(owner_of(&db, invited_ws.id.0).await, None);
+
+    db.teardown().await;
+}
+
+/// The invite route refuses `owner` with 422 and writes no V2 rows.
+#[tokio::test]
+async fn inviting_an_owner_is_refused_without_v2_rows() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (sysadmin, _) = support::login_system_admin(&server, &db).await;
+    let (_, ws, _) = login_user_with_workspace(&server, &db, "invite-owner-ws").await;
+
+    let result = sysadmin
+        .custos()
+        .create_user(CreateUserRequest {
+            username: "invited-owner".to_string(),
+            display_name: "Invited Owner".to_string(),
+            email: None,
+            workspace: ws.slug.clone(),
+            role: "owner".to_string(),
+        })
+        .await;
+
+    assert!(
+        matches!(result, Err(atlas_client::ClientError::Api(ref p)) if p.status == 422),
+        "role=owner must return 422, got {result:?}"
+    );
+    assert!(grants_on(&db, &workspace_target(ws.id.0)).await.is_empty());
+    assert!(members_of(&db, ws.id.0).await.is_empty());
+    assert_eq!(v1_memberships_for_username(&db, "invited-owner").await, 0);
+    assert_eq!(owner_of(&db, ws.id.0).await, None);
+
+    db.teardown().await;
+}
+
+/// A V2 projection insert failure rolls the whole invite back: no V1
+/// membership row, grant or projection row stays behind.
+#[tokio::test]
+async fn a_failed_v2_write_leaves_no_v1_membership_from_an_invite() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (sysadmin, _) = support::login_system_admin(&server, &db).await;
+    let (_, ws, _) = login_user_with_workspace(&server, &db, "invite-fail-ws").await;
+    let before = v1_member_count(&db, ws.id.0).await;
+
+    db.conn()
+        .execute_unprepared(
+            "CREATE OR REPLACE FUNCTION platform.fail_workspace_member_insert() \
+             RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'forced V2 write failure'; END; $$",
+        )
+        .await
+        .expect("create trigger function");
+    db.conn()
+        .execute_unprepared(
+            "CREATE TRIGGER fail_workspace_member_insert \
+             BEFORE INSERT ON acta.workspace_members \
+             FOR EACH ROW EXECUTE FUNCTION platform.fail_workspace_member_insert()",
+        )
+        .await
+        .expect("create trigger");
+
+    let result = sysadmin
+        .custos()
+        .create_user(CreateUserRequest {
+            username: "invite-fail-user".to_string(),
+            display_name: "Invite Fail".to_string(),
+            email: None,
+            workspace: ws.slug.clone(),
+            role: "admin".to_string(),
+        })
+        .await;
+
+    match result {
+        Err(atlas_client::ClientError::Api(ref problem)) => {
+            assert_eq!(problem.status, 500, "forced V2 failure: {problem:?}")
+        }
+        other => panic!("expected the invite to fail with 500, got {other:?}"),
+    }
+    assert_eq!(
+        v1_memberships_for_username(&db, "invite-fail-user").await,
+        0,
+        "no V1 membership row for the invited user may stay behind"
+    );
+    assert_eq!(
+        v1_member_count(&db, ws.id.0).await,
+        before,
+        "the workspace memberships are unchanged"
+    );
+    assert!(
+        grants_on(&db, &workspace_target(ws.id.0)).await.is_empty(),
+        "no V2 grant may stay behind"
+    );
+    assert!(
+        members_of(&db, ws.id.0).await.is_empty(),
+        "no projection row may stay behind"
     );
 
     db.teardown().await;
