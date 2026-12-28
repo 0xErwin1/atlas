@@ -14,13 +14,15 @@ use atlas_api::dtos::{
     SetSystemAdminRequest, UserDto, UserMembershipDto,
 };
 use atlas_core::principal::UserId;
+use atlas_custos::entities::authorization::GrantRecord;
 use atlas_custos::entities::identity::NewUser;
 use atlas_custos::entities::security_audit::NewSecurityAuditEvent;
 use atlas_custos::entities::security_audit::SecurityAction;
+use atlas_custos::ids::PrincipalId;
 
 use crate::{
     auth::tokens::{generate_session_token, hash_token},
-    authz::{RequireRoot, RequireUserAdmin},
+    authz::{RequireRoot, RequireUserAdmin, v2_access},
     error::ApiError,
     persistence::repos::{ActivationTokenRepo, SessionRepo, UserRepo},
     state::AppState,
@@ -100,7 +102,7 @@ pub(crate) async fn create_user(
     // The user, membership, and activation-token writes are one atomic unit: a
     // partial failure would otherwise leave an orphaned pending user with no
     // membership or no usable activation link.
-    let user = create_pending_user_txn(
+    let (user, v2_grant) = create_pending_user_txn(
         &state,
         NewUser {
             username: body.username,
@@ -117,6 +119,11 @@ pub(crate) async fn create_user(
         expires_at,
     )
     .await?;
+
+    if let Some(grant) = &v2_grant {
+        let actor = atlas_core::principal::Principal::User(admin.user.id);
+        v2_access::audit_delegation(&state, "create_user", &actor, grant);
+    }
 
     let activation_link = build_activation_link(state.server_url.as_deref(), &plaintext);
 
@@ -668,7 +675,7 @@ async fn create_pending_user_txn(
     role: MemberRole,
     token_hash: &str,
     token_expires_at: chrono::DateTime<Utc>,
-) -> Result<atlas_custos::entities::identity::User, ApiError> {
+) -> Result<(atlas_custos::entities::identity::User, Option<GrantRecord>), ApiError> {
     use atlas_acta::ids::MembershipId;
     use atlas_custos::ids::ActivationTokenId;
     use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
@@ -750,6 +757,16 @@ async fn create_pending_user_txn(
         message: e.to_string(),
     })?;
 
+    let v2_grant = v2_access::membership_written(
+        &txn,
+        &state.registry,
+        workspace_id,
+        user_id,
+        role.clone(),
+        PrincipalId::from(actor_user_id),
+    )
+    .await?;
+
     let token_id = ActivationTokenId::new();
     txn.execute_raw(Statement::from_sql_and_values(
         sea_orm::DatabaseBackend::Postgres,
@@ -796,7 +813,7 @@ async fn create_pending_user_txn(
         conn: (*state.db).clone(),
     };
 
-    user_repo
+    let user = user_repo
         .find_by_id(user_id)
         .await
         .map_err(|e| ApiError::Internal {
@@ -804,7 +821,9 @@ async fn create_pending_user_txn(
         })?
         .ok_or(ApiError::Internal {
             message: "user not found after create commit".into(),
-        })
+        })?;
+
+    Ok((user, v2_grant))
 }
 
 /// Detects a Postgres unique-constraint violation (SQLSTATE 23505) from a
