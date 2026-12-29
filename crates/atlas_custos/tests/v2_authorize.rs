@@ -58,6 +58,7 @@ struct FakeProvider {
     answer: Answer,
     resources: HashMap<ResourceRef, Option<ResourcePath>>,
     members: HashMap<PrincipalSetId, Result<Vec<atlas_core::ids::PrincipalId>, CapabilityError>>,
+    batch_sets: Option<Result<Vec<bool>, CapabilityError>>,
     hanging_sets: Vec<PrincipalSetId>,
     facts_calls: AtomicUsize,
     members_calls: AtomicUsize,
@@ -69,6 +70,7 @@ impl FakeProvider {
             answer,
             resources: HashMap::new(),
             members: HashMap::new(),
+            batch_sets: None,
             hanging_sets: Vec::new(),
             facts_calls: AtomicUsize::new(0),
             members_calls: AtomicUsize::new(0),
@@ -130,6 +132,31 @@ impl ResourceProvider for FakeProvider {
             .get(set)
             .cloned()
             .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    async fn member_of_sets(
+        &self,
+        actor: &atlas_core::ids::PrincipalId,
+        sets: &[PrincipalSetId],
+    ) -> Result<Vec<bool>, CapabilityError> {
+        if let Some(answer) = &self.batch_sets {
+            return answer.clone();
+        }
+
+        let mut answers = Vec::with_capacity(sets.len());
+        for set in sets {
+            match self.members_of(set).await {
+                Ok(members) => answers.push(
+                    members
+                        .iter()
+                        .any(|member| member.as_str() == actor.as_str()),
+                ),
+                Err(CapabilityError::NotFound { .. }) => answers.push(false),
+                Err(error) => return Err(error),
+            }
+        }
+
+        Ok(answers)
     }
 
     async fn catalog(&self) -> Result<ProviderCatalog, CapabilityError> {
@@ -1626,4 +1653,99 @@ async fn a_principal_set_provider_failure_or_timeout_makes_the_evaluation_unavai
 
         assert_eq!(outcome, Err(EvalError::FactsUnavailable { cause }));
     }
+}
+
+#[tokio::test]
+async fn a_wrong_length_set_answer_makes_the_evaluation_unavailable() {
+    let principal = PrincipalId::new();
+    let set: PrincipalSetId = "acta::workspace::w1::members".parse().unwrap();
+    let mut provider = FakeProvider::new(Answer::Facts).with_resource(DOC_PATH);
+    provider.batch_sets = Some(Ok(Vec::new()));
+    let harness = Harness::new(
+        provider,
+        store_with(
+            vec![grant_record(
+                SubjectRecord::PrincipalSet(set),
+                "acta::workspace::w1",
+                explicit(&[READ]),
+            )],
+            Vec::new(),
+        ),
+    );
+
+    let outcome = harness
+        .service
+        .authorize(&actor(principal), &action(READ), &target(DOC))
+        .await;
+
+    assert_eq!(
+        outcome,
+        Err(EvalError::FactsUnavailable {
+            cause: FactFailure::Provider
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_set_from_a_missing_provider_is_unavailable_while_an_actor_naming_no_set_is_unaffected() {
+    let read = action("custos::grant::read");
+    let target_ref = "custos::grant::g1";
+    let set_actor = PrincipalId::new();
+    let plain_actor = PrincipalId::new();
+    let set: PrincipalSetId = "acta::workspace::w1::members".parse().unwrap();
+    let mut per_principal = HashMap::new();
+    per_principal.insert(
+        set_actor,
+        StoredAuthorizationFacts {
+            grants: vec![grant_record(
+                SubjectRecord::PrincipalSet(set),
+                target_ref,
+                explicit(&["custos::grant::read"]),
+            )],
+            denies: Vec::new(),
+            custom_roles: Vec::new(),
+        },
+    );
+    per_principal.insert(
+        plain_actor,
+        StoredAuthorizationFacts {
+            grants: vec![grant_record(
+                SubjectRecord::Principal(plain_actor),
+                target_ref,
+                explicit(&["custos::grant::read"]),
+            )],
+            denies: Vec::new(),
+            custom_roles: Vec::new(),
+        },
+    );
+    let store = Arc::new(FakeStore {
+        per_principal,
+        ..FakeStore::default()
+    });
+    let service = AuthorizationService::new(
+        ProviderSet::new().with(
+            "custos",
+            Arc::new(FakeProvider::new(Answer::Facts).with_resource(target_ref)),
+        ),
+        SharedStore(store),
+        SharedMembership(Arc::new(FakeMembership::default())),
+        Arc::new(NeverSleeper),
+        AuthorizationSettings::new(catalog(), DenyMode::Enforced),
+    );
+    let target: ResourceRef = target_ref.parse().unwrap();
+
+    assert_eq!(
+        service.authorize(&actor(set_actor), &read, &target).await,
+        Err(EvalError::FactsUnavailable {
+            cause: FactFailure::Internal
+        })
+    );
+    assert_eq!(
+        service
+            .authorize(&actor(plain_actor), &read, &target)
+            .await
+            .unwrap()
+            .decision,
+        Decision::Allowed
+    );
 }

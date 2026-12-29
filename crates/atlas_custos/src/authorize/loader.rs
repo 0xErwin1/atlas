@@ -289,8 +289,8 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
     /// compared with the actor's id as canonical lowercase hyphenated UUID
     /// text; any other spelling leaves the actor a nonmember, so a deny
     /// addressed to the set would not reach it. An unknown set answers
-    /// nonmember, while a provider failure or timeout fails the evaluation
-    /// as unavailable.
+    /// nonmember, while a provider failure, timeout, wrong-length answer or
+    /// unregistered product provider fails the evaluation as unavailable.
     async fn resolve_set_memberships(
         &self,
         actor: PrincipalId,
@@ -317,10 +317,9 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
         let mut answers = Vec::new();
         for (product, product_sets) in by_product {
             let Some(provider) = self.providers.get(&product) else {
-                for set in product_sets {
-                    answers.push((set, Membership::Indeterminate));
-                }
-                continue;
+                return Err(EvalError::FactsUnavailable {
+                    cause: FactFailure::Internal,
+                });
             };
 
             let reported = self

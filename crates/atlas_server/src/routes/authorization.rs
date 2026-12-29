@@ -18,6 +18,19 @@
 //!   translates to a delegation action (`authz::v2_ceiling`). Every refusal
 //!   writes a `grant.denied` row with a reason code, in its own committed
 //!   transaction, and answers 403 without saying whether the target exists.
+//! - **Acta grant recipients follow V1's share rules (E7-S5 E1).** After the
+//!   caller's authority and next to the reserved-membership check, an Acta
+//!   grant confined to one workspace — a ref resolved through the Acta
+//!   provider's current path, a path whose first segment is a concrete
+//!   workspace, or a selector whose first segment is a concrete workspace —
+//!   applies the full rules against that live workspace: an agent gets no
+//!   action beyond its editor cap (403), a user must be a member (422), a
+//!   group must belong to it (422), and a principal set must be its `members`
+//!   set (422). A target that spans workspaces applies only the agent cap to
+//!   a principal, accepts a user or a group, and refuses a principal set
+//!   (422). Paths and selectors stay platform-admin only (delegates get the
+//!   audited 403); unavailable target facts are 503, Custos targets are
+//!   unchanged, and platform admins and root keep the same recipient rules.
 //! - **Unavailable facts are 503, never a decision (AVAIL-1).** Every
 //!   `EvalError` maps to `authorization-unavailable` with the cause logged.
 //! - **Deny administration follows `ATLAS_EXPLICIT_DENY_MODE`.** Creating
@@ -50,36 +63,46 @@ use chrono::Utc;
 use sea_orm::{DatabaseTransaction, TransactionTrait};
 use serde::Deserialize;
 
+use atlas_acta::ids::WorkspaceId;
+use atlas_acta::provider::ActaResourceProvider;
+use atlas_acta_postgres::repos::resource_store::PgActaResourceStore;
 use atlas_api::dtos::authorization::{
     AuthorityDto, CreateDenyRequest, CreateGrantV2Request, CreateRoleRequest, DenyRuleDto,
     GrantV2Dto, RoleDto, SubjectDto, TargetDto, UpdateRoleRequest,
 };
 use atlas_core::Attribution;
+use atlas_core::capabilities::{ResourceExistence, ResourceFacts, ResourceProvider};
 use atlas_core::error::DomainError;
-use atlas_core::ids::ActionId;
-use atlas_core::registry::Registry;
+use atlas_core::ids::{ActionId, ResourcePath, SelectorSegment};
+use atlas_core::principal::UserId;
+use atlas_core::registry::{ComponentId, Registry};
 use atlas_custos::authorize::ActorContext;
 use atlas_custos::entities::authorization::{
     CustomRole, DenyRecord, DenyRuleId, GrantAuthority, GrantId, GrantRecord, NewCustomRole,
     NewDenyRecord, NewGrantRecord, RoleId, SubjectRecord, TargetKind, TargetRecord,
 };
 use atlas_custos::entities::identity::User;
+use atlas_custos::entities::principals::PrincipalKind;
 use atlas_custos::entities::security_audit::{NewSecurityAuditEvent, SecurityAction};
 use atlas_custos::eval::{
-    ActionSet, Catalog, CatalogError, Ceiling, DelegationRefused, GrantSpec, GrantTarget, Subject,
-    can_delegate, is_sharing_role,
+    ACTA_PRODUCT, ActionSet, Catalog, CatalogError, Ceiling, DelegationRefused, GrantSpec,
+    GrantTarget, Subject, can_delegate, is_sharing_role,
 };
 use atlas_custos::ids::{GroupId, PrincipalId};
+use atlas_custos::ports::principals::PrincipalRepo;
 use atlas_custos_postgres::repos::authorization::{PgDenyRuleRepo, PgGrantV2Repo, PgRoleRepo};
+use atlas_custos_postgres::repos::principals::PgPrincipalRepo;
 use atlas_custos_postgres::repos::security_audit::PgSecurityAuditRepo;
 
 use crate::{
     auth::middleware::Principal as AuthPrincipal,
-    authz::v2_access::{MEMBERSHIP_ROLE_PREFIX, is_workspace_members_grant},
+    authz::policy::authorize_agent_grant,
+    authz::v2_access::{MEMBERSHIP_ROLE_PREFIX, members_set, workspace_ref},
     authz::v2_caller::{Caller, actor_of, caller, unavailable},
     authz::v2_service::{product_specs, resolve_grant_actions, validation_catalog},
     config::DenyModeConfig,
     error::{ApiError, custos_conflict},
+    routes::grants::{require_group_in_workspace, require_user_member, share_denied_to_api_error},
     state::AppState,
 };
 
@@ -206,6 +229,181 @@ async fn refuse_membership_authority(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ActaTargetScope {
+    Confined(WorkspaceId),
+    Spanning,
+}
+
+/// Applies V1's share-recipient rules to an Acta grant: an agent never gets an
+/// action beyond its editor cap (403). On a target confined to one workspace,
+/// a user must be a member (422), a group must belong to it (422), and a
+/// principal set must be the workspace's own `members` set (422). A target
+/// spanning workspaces has no single workspace, so only the agent cap applies
+/// to a principal, users and groups are accepted, and principal sets are
+/// refused (422).
+async fn check_share_recipient(
+    state: &AppState,
+    validation: &Validation,
+    candidate: &GrantRecord,
+    granted: &ActionSet,
+) -> Result<(), ApiError> {
+    if candidate.target.product() != ACTA_PRODUCT {
+        return Ok(());
+    }
+
+    let scope = acta_target_scope(state, &candidate.target).await?;
+    match &candidate.subject {
+        SubjectRecord::Principal(principal_id) => {
+            let principal = PgPrincipalRepo {
+                conn: (*state.db).clone(),
+            }
+            .find_by_id(*principal_id)
+            .await
+            .map_err(ApiError::Domain)?;
+
+            if principal.is_some_and(|principal| principal.kind == PrincipalKind::Agent) {
+                let editor_cap = validation.agent_editor_cap()?;
+                authorize_agent_grant(granted, editor_cap).map_err(share_denied_to_api_error)?;
+            } else if let ActaTargetScope::Confined(workspace) = scope {
+                require_user_member(state.db.as_ref(), workspace, UserId(principal_id.0)).await?;
+            }
+        }
+        SubjectRecord::Group(group_id) => {
+            if let ActaTargetScope::Confined(workspace) = scope {
+                require_group_in_workspace(state.db.as_ref(), workspace, *group_id).await?;
+            }
+        }
+        SubjectRecord::PrincipalSet(set) => match scope {
+            ActaTargetScope::Confined(workspace) => {
+                if set != &members_set(workspace)? {
+                    return Err(invalid(
+                        "an Acta grant may address only the target workspace's members principal set",
+                    ));
+                }
+            }
+            ActaTargetScope::Spanning => {
+                return Err(invalid(
+                    "a principal set grant has no single workspace members set on an Acta target \
+                     that spans workspaces",
+                ));
+            }
+        },
+    }
+
+    Ok(())
+}
+
+/// Whether an Acta target is confined to one concrete workspace, and which one.
+async fn acta_target_scope(
+    state: &AppState,
+    target: &TargetRecord,
+) -> Result<ActaTargetScope, ApiError> {
+    match target {
+        TargetRecord::Ref(reference) => {
+            let facts = acta_resource_facts(state, std::slice::from_ref(reference)).await?;
+            let path = facts
+                .into_iter()
+                .next()
+                .filter(|fact| fact.existence == ResourceExistence::Exists)
+                .and_then(|fact| fact.path)
+                .ok_or_else(|| invalid("the Acta target has no current workspace path"))?;
+            let workspace = workspace_of_path(&path)
+                .ok_or_else(|| invalid("the Acta target does not belong to an Acta workspace"))?;
+
+            Ok(ActaTargetScope::Confined(workspace))
+        }
+        TargetRecord::Path(path) => {
+            let root = path.root();
+
+            if path.product() == ACTA_PRODUCT && root.kind() == "workspace" {
+                let workspace = canonical_workspace(root.id())?;
+                ensure_workspace_live(state, workspace).await?;
+                return Ok(ActaTargetScope::Confined(workspace));
+            }
+
+            Ok(ActaTargetScope::Spanning)
+        }
+        TargetRecord::Selector(selector) => {
+            if let Some(SelectorSegment::Literal(segment)) = selector.segments().first()
+                && segment.kind() == "workspace"
+            {
+                let workspace = canonical_workspace(segment.id())?;
+                ensure_workspace_live(state, workspace).await?;
+                return Ok(ActaTargetScope::Confined(workspace));
+            }
+
+            Ok(ActaTargetScope::Spanning)
+        }
+    }
+}
+
+/// The workspace a path or selector names. Another spelling of the id would be
+/// stored as a target that matches nothing.
+fn canonical_workspace(id: &str) -> Result<WorkspaceId, ApiError> {
+    atlas_core::ids::canonical_uuid(id)
+        .map(WorkspaceId)
+        .ok_or_else(|| invalid("the Acta target workspace id is not a canonical UUID"))
+}
+
+async fn acta_resource_facts(
+    state: &AppState,
+    resources: &[atlas_core::ids::ResourceRef],
+) -> Result<Vec<ResourceFacts>, ApiError> {
+    let acta = ComponentId::new(ACTA_PRODUCT)
+        .ok()
+        .and_then(|id| state.registry.get(&id))
+        .ok_or_else(|| ApiError::Internal {
+            message: "the registry declares no acta component".into(),
+        })?;
+    let provider = ActaResourceProvider::new(
+        PgActaResourceStore {
+            conn: (*state.db).clone(),
+        },
+        &acta.authorization,
+    );
+
+    tokio::time::timeout(state.authorize_timeout, provider.resource_facts(resources))
+        .await
+        .map_err(|_| {
+            tracing::error!("Acta target facts timed out for the share recipient check");
+            ApiError::AuthorizationUnavailable
+        })?
+        .map_err(|error| {
+            tracing::error!(%error, "Acta target facts unavailable for the share recipient check");
+            ApiError::AuthorizationUnavailable
+        })
+}
+
+async fn ensure_workspace_live(state: &AppState, workspace: WorkspaceId) -> Result<(), ApiError> {
+    let reference = workspace_ref(workspace)?;
+    let facts = acta_resource_facts(state, std::slice::from_ref(&reference)).await?;
+    let live = facts
+        .into_iter()
+        .next()
+        .filter(|fact| fact.existence == ResourceExistence::Exists)
+        .and_then(|fact| fact.path)
+        .is_some();
+
+    if !live {
+        return Err(invalid(
+            "the Acta target workspace does not exist or is not live",
+        ));
+    }
+
+    Ok(())
+}
+
+fn workspace_of_path(path: &ResourcePath) -> Option<WorkspaceId> {
+    let root = path.root();
+
+    if path.product() != ACTA_PRODUCT || root.kind() != "workspace" {
+        return None;
+    }
+
+    root.id().parse::<uuid::Uuid>().ok().map(WorkspaceId)
+}
+
 #[cfg(test)]
 mod role_name_tests {
     use super::role_name;
@@ -306,6 +504,16 @@ impl Validation {
             .resolve_grant(spec)
             .map(|_| ())
             .map_err(Self::catalog_error)
+    }
+
+    /// The action set of Acta's built-in `editor@1` role: the agent cap.
+    fn agent_editor_cap(&self) -> Result<&ActionSet, ApiError> {
+        self.catalog
+            .builtin_role(ACTA_PRODUCT, "editor", 1)
+            .map(|role| role.actions())
+            .ok_or_else(|| ApiError::Internal {
+                message: "acta declares no editor@1 built-in role".into(),
+            })
     }
 
     /// A custom role of `product`: the product has published its catalog,
@@ -1040,16 +1248,7 @@ pub(crate) async fn list_grants_v2(
         .await
         .map_err(ApiError::Domain)?;
 
-    Ok(Json(
-        grants
-            .iter()
-            .filter(|grant| {
-                !matches!(grant.subject, SubjectRecord::PrincipalSet(_))
-                    && !is_workspace_members_grant(grant)
-            })
-            .map(grant_dto)
-            .collect(),
-    ))
+    Ok(Json(grants.iter().map(grant_dto).collect()))
 }
 
 #[utoipa::path(
@@ -1061,8 +1260,8 @@ pub(crate) async fn list_grants_v2(
     responses(
         (status = 201, description = "Grant created", body = GrantV2Dto),
         (status = 401, description = "Unauthenticated"),
-        (status = 403, description = "Caller lacks authority to delegate on this target: no effective custos::grant::create there, an action beyond the caller's own authority, a path or selector target (platform-admin only), or an API key (no key scope carries the delegation action); platform admins and root are never refused for lack of authority"),
-        (status = 422, description = "Invalid subject, target or authority for the target's product, or a grant whose authority is a reserved workspace membership role"),
+        (status = 403, description = "Caller lacks authority to delegate on this target: no effective custos::grant::create there, an action beyond the caller's own authority, a path or selector target (platform-admin only), or an API key (no key scope carries the delegation action); or an Acta grant gives an agent an action beyond its editor cap (platform admins and root included). Platform admins and root are never refused for lack of authority"),
+        (status = 422, description = "Invalid subject, target or authority for the target's product; an Acta recipient refusal (a non-member user, a group or principal set not belonging to the confined target workspace, a missing or non-live target workspace, a principal set on a target that spans workspaces, or a missing Acta target); or a grant whose authority is a reserved workspace membership role"),
         (status = 503, description = "Authorization facts unavailable (urn:atlas:error:authorization-unavailable); retry shortly"),
     )
 )]
@@ -1098,10 +1297,8 @@ pub(crate) async fn create_grant_v2(
         created_by,
         created_at: Utc::now(),
     };
-    if matches!(candidate.subject, SubjectRecord::PrincipalSet(_)) {
-        return Err(reserved_membership_grant());
-    }
-    let granted = Validation::new(&state.registry)?
+    let validation = Validation::new(&state.registry)?;
+    let granted = validation
         .validate_grant(&candidate, &role_repo(&state))
         .await?;
     if let Caller::Session {
@@ -1113,6 +1310,7 @@ pub(crate) async fn create_grant_v2(
         authorize_creation(&state, &caller, actor, &candidate, &granted).await?;
     }
     refuse_membership_authority(&state, &candidate.authority).await?;
+    check_share_recipient(&state, &validation, &candidate, &granted).await?;
 
     let txn = begin(&state).await?;
     let grant = PgGrantV2Repo::create_in(
@@ -1185,10 +1383,6 @@ pub(crate) async fn delete_grant_v2(
                 refuse_key(&state, &caller, ceiling, &request, DelegationAction::Delete).await?,
             );
         }
-    }
-    if matches!(grant.subject, SubjectRecord::PrincipalSet(_)) || is_workspace_members_grant(&grant)
-    {
-        return Err(reserved_membership_grant());
     }
     refuse_membership_authority(&state, &grant.authority).await?;
 

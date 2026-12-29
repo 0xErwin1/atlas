@@ -7,7 +7,7 @@
 //! target). The store load is one logical query for grants and deny rules,
 //! which an implementation may run as a few statements; the membership
 //! source and, for principal sets a loaded row names, the owning provider's
-//! `members_of` are consulted alongside it. The visibility filter makes no
+//! `member_of_sets` are consulted alongside it. The visibility filter makes no
 //! `resource_facts` call.
 //!
 //! Every provider call runs under the configured timeout. A provider

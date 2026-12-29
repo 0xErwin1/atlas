@@ -15088,7 +15088,7 @@
             }
           },
           "403": {
-            "description": "Caller lacks authority to delegate on this target: no effective custos::grant::create there, an action beyond the caller's own authority, a path or selector target (platform-admin only), or an API key (no key scope carries the delegation action); platform admins and root are never refused for lack of authority",
+            "description": "Caller lacks authority to delegate on this target: no effective custos::grant::create there, an action beyond the caller's own authority, a path or selector target (platform-admin only), or an API key (no key scope carries the delegation action); or an Acta grant gives an agent an action beyond its editor cap (platform admins and root included). Platform admins and root are never refused for lack of authority",
             "headers": {
               "Idempotency-Degraded": {
                 "schema": {
@@ -15128,7 +15128,7 @@
             }
           },
           "422": {
-            "description": "Invalid subject, target or authority for the target's product, or a grant whose authority is a reserved workspace membership role",
+            "description": "Invalid subject, target or authority for the target's product; an Acta recipient refusal (a non-member user, a group or principal set not belonging to the confined target workspace, a missing or non-live target workspace, a principal set on a target that spans workspaces, or a missing Acta target); or a grant whose authority is a reserved workspace membership role",
             "headers": {
               "Idempotency-Degraded": {
                 "schema": {
