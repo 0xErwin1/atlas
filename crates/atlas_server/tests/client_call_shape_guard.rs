@@ -844,6 +844,7 @@ const ATLAS_SERVER_TEST_PINS: &[(&str, usize)] = &[
     ("api_workspace_attachments.rs", 0),
     ("api_workspace_task_visibility.rs", 0),
     ("api_workspace_tasks.rs", 0),
+    ("api_workspace_tasks_paging.rs", 0),
     ("api_workspaces.rs", 0),
     ("app_state.rs", 0),
     ("atlas_client_route_contract.rs", 0),

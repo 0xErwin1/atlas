@@ -56,10 +56,10 @@ use atlas_acta::ids::ProjectId;
 use atlas_acta::ids::TaskActivityId;
 use atlas_acta::ids::TaskId;
 use atlas_acta::ids::TaskReferenceId;
-use atlas_acta::ports::boards_tasks::TaskListCursor;
 use atlas_acta::ports::boards_tasks::WorkspaceActivityFilters;
 use atlas_acta::ports::boards_tasks::WorkspaceActivityRow;
 use atlas_acta::ports::boards_tasks::WorkspaceActivityScope;
+use atlas_acta::ports::boards_tasks::{TaskListCursor, TaskListCursorKey};
 use atlas_core::error::DomainError;
 use atlas_core::position;
 use atlas_core::principal::ApiKeyId;
@@ -88,6 +88,13 @@ use atlas_postgres::db_err;
 /// The join [`task_open_permission`] reads as `p`, with `$1` the workspace.
 const OPEN_TASK_PROJECT_JOIN: &str = "LEFT JOIN acta.projects p
    ON p.id = t.project_id AND p.workspace_id = $1 AND p.deleted_at IS NULL";
+
+/// The priority ordering expression shared by ORDER BY and its keyset predicate.
+fn priority_rank_sql(expr: &str) -> String {
+    format!(
+        "CASE {expr} WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 WHEN 'low' THEN 4 ELSE 5 END"
+    )
+}
 
 pub use atlas_acta::ports::boards_tasks::BoardRepo;
 pub use atlas_acta::ports::boards_tasks::TaskActivityRepo;
@@ -1331,8 +1338,6 @@ impl TaskRepo for PgTaskRepo {
         after: Option<TaskListCursor>,
         limit: u64,
     ) -> Result<Vec<Task>, DomainError> {
-        use chrono::{TimeZone, Utc};
-
         let mut values: Vec<sea_orm::Value> = Vec::new();
 
         // $1 — workspace_id (always-on predicate)
@@ -1441,31 +1446,65 @@ impl TaskRepo for PgTaskRepo {
             clauses.push(exists_cond);
         }
 
-        // Keyset pagination: (updated_at, id) < ($ts, $id) for DESC ordering
+        let effective_sort = filters.sort.unwrap_or(TaskSort::UpdatedDesc);
+
+        // Keyset pagination: the predicate uses the same expression and direction
+        // as the ORDER BY below, including the id tiebreak.
         let cursor_cond = if let Some(ref cursor) = after {
-            let micros = match &cursor.sort_value {
-                serde_json::Value::Number(n) => {
-                    n.as_i64().ok_or_else(|| DomainError::Internal {
-                        message: "cursor sort_value is not a valid i64".to_string(),
-                    })?
+            match (effective_sort, &cursor.key) {
+                (TaskSort::UpdatedDesc, TaskListCursorKey::UpdatedDesc(ts)) => {
+                    values.push((*ts).into());
+                    let pts = values.len();
+                    values.push(cursor.id.0.into());
+                    let pid = values.len();
+                    format!("AND (t.updated_at, t.id) < (${pts}, ${pid})")
                 }
-                other => {
-                    return Err(DomainError::Internal {
-                        message: format!("unexpected cursor sort_value type: {other:?}"),
+                (TaskSort::UpdatedAsc, TaskListCursorKey::UpdatedAsc(ts)) => {
+                    values.push((*ts).into());
+                    let pts = values.len();
+                    values.push(cursor.id.0.into());
+                    let pid = values.len();
+                    format!("AND (t.updated_at, t.id) > (${pts}, ${pid})")
+                }
+                (TaskSort::CreatedDesc, TaskListCursorKey::CreatedDesc(ts)) => {
+                    values.push((*ts).into());
+                    let pts = values.len();
+                    values.push(cursor.id.0.into());
+                    let pid = values.len();
+                    format!("AND (t.created_at, t.id) < (${pts}, ${pid})")
+                }
+                (TaskSort::CreatedAsc, TaskListCursorKey::CreatedAsc(ts)) => {
+                    values.push((*ts).into());
+                    let pts = values.len();
+                    values.push(cursor.id.0.into());
+                    let pid = values.len();
+                    format!("AND (t.created_at, t.id) > (${pts}, ${pid})")
+                }
+                (TaskSort::PriorityDesc, TaskListCursorKey::PriorityDesc(priority)) => {
+                    let priority_text = (*priority).map(|p| p.as_str().to_string());
+                    values.push(sea_orm::Value::String(priority_text));
+                    let pprio = values.len();
+                    values.push(cursor.id.0.into());
+                    let pid = values.len();
+                    format!(
+                        "AND ({}, t.id) > ({}, ${pid})",
+                        priority_rank_sql("t.priority"),
+                        priority_rank_sql(&format!("${pprio}::text"))
+                    )
+                }
+                (TaskSort::TitleAsc, TaskListCursorKey::TitleAsc(title)) => {
+                    values.push(title.clone().into());
+                    let ptitle = values.len();
+                    values.push(cursor.id.0.into());
+                    let pid = values.len();
+                    format!("AND (t.title, t.id) > (${ptitle}, ${pid})")
+                }
+                _ => {
+                    return Err(DomainError::InvalidInput {
+                        message: "cursor does not match the requested sort order".to_string(),
                     });
                 }
-            };
-            let ts =
-                Utc.timestamp_micros(micros)
-                    .single()
-                    .ok_or_else(|| DomainError::Internal {
-                        message: format!("cursor timestamp {micros} is out of range"),
-                    })?;
-            values.push(ts.into());
-            let pts = values.len();
-            values.push(cursor.id.0.into());
-            let pid = values.len();
-            format!("AND (t.updated_at, t.id) < (${pts}, ${pid})")
+            }
         } else {
             String::new()
         };
@@ -1473,20 +1512,15 @@ impl TaskRepo for PgTaskRepo {
         // ORDER BY is determined exclusively by the sort enum — no user strings ever
         // reach the query. Unknown sort values are rejected at the route layer (→ 400)
         // before this method is called.
-        let order_clause = match filters.sort.as_ref().unwrap_or(&TaskSort::UpdatedDesc) {
-            TaskSort::UpdatedDesc => "ORDER BY t.updated_at DESC, t.id DESC",
-            TaskSort::UpdatedAsc => "ORDER BY t.updated_at ASC, t.id ASC",
-            TaskSort::CreatedDesc => "ORDER BY t.created_at DESC, t.id DESC",
-            TaskSort::CreatedAsc => "ORDER BY t.created_at ASC, t.id ASC",
+        let order_clause = match effective_sort {
+            TaskSort::UpdatedDesc => "ORDER BY t.updated_at DESC, t.id DESC".to_string(),
+            TaskSort::UpdatedAsc => "ORDER BY t.updated_at ASC, t.id ASC".to_string(),
+            TaskSort::CreatedDesc => "ORDER BY t.created_at DESC, t.id DESC".to_string(),
+            TaskSort::CreatedAsc => "ORDER BY t.created_at ASC, t.id ASC".to_string(),
             TaskSort::PriorityDesc => {
-                "ORDER BY CASE t.priority \
-                    WHEN 'urgent' THEN 1 \
-                    WHEN 'high' THEN 2 \
-                    WHEN 'medium' THEN 3 \
-                    WHEN 'low' THEN 4 \
-                    ELSE 5 END ASC, t.id ASC"
+                format!("ORDER BY {} ASC, t.id ASC", priority_rank_sql("t.priority"))
             }
-            TaskSort::TitleAsc => "ORDER BY t.title ASC, t.id ASC",
+            TaskSort::TitleAsc => "ORDER BY t.title ASC, t.id ASC".to_string(),
         };
 
         let extra_where = if clauses.is_empty() {
