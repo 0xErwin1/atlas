@@ -61,6 +61,7 @@ mod batch;
 mod catalog;
 mod delegation;
 mod evaluator;
+mod limit;
 mod model;
 mod records;
 mod visibility;
@@ -74,6 +75,9 @@ pub use delegation::{
 };
 pub use evaluator::{
     Decision, DenyCause, DenyEvidence, DenyMode, EvalRequest, Evaluated, EvaluationFacts, evaluate,
+};
+pub use limit::{
+    LimitingPrincipal, LimitingSide, evaluate_batch_limited, evaluate_limited, intersect_evaluated,
 };
 pub(crate) use model::CUSTOS_PRODUCT;
 pub use model::{

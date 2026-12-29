@@ -4,16 +4,17 @@
 //! A platform admin or root session keeps the administration path; any
 //! other session acts as itself with an unrestricted credential ceiling; an
 //! API key is bounded by the ceiling its scopes translate to
-//! (`authz::v2_ceiling`).
+//! (`authz::v2_ceiling`) and by its creator evaluated as a user on the
+//! current request.
 
 use atlas_core::Attribution;
 use atlas_core::attribution::{ApiKeyAttributionId, UserAttributionId};
-use atlas_core::principal::ApiKeyId;
+use atlas_core::principal::{ApiKeyId, UserId};
 use atlas_custos::authorize::ActorContext;
 use atlas_custos::entities::identity::User;
-use atlas_custos::eval::{Ceiling, EvalError};
+use atlas_custos::eval::{Ceiling, EvalError, LimitingPrincipal};
 use atlas_custos::ids::PrincipalId;
-use atlas_custos_postgres::repos::identity::{ApiKeyRepo, PgApiKeyRepo};
+use atlas_custos_postgres::repos::identity::{ApiKeyRepo, PgApiKeyRepo, PgUserRepo, UserRepo};
 
 use crate::{
     auth::middleware::Principal as AuthPrincipal,
@@ -27,7 +28,8 @@ use crate::{
 /// Who is calling, resolved once per request. A platform admin or root
 /// session keeps the S4 administration path; any other session is a
 /// delegate whose authority is computed on the exact target it acts on; an
-/// API key is bounded by the ceiling its scopes translate to (`v2_ceiling`).
+/// API key is bounded by the ceiling its scopes translate to (`v2_ceiling`)
+/// and by its creator.
 pub(crate) enum Caller {
     Session {
         user: User,
@@ -37,6 +39,7 @@ pub(crate) enum Caller {
     ApiKey {
         key_id: ApiKeyId,
         ceiling: Ceiling,
+        creator_user_id: UserId,
     },
 }
 
@@ -57,6 +60,7 @@ pub(crate) async fn caller(state: &AppState, principal: AuthPrincipal) -> Result
                 principal: PrincipalId::from(user.id),
                 is_root: user.is_root,
                 ceiling: session_ceiling(),
+                limit: None,
             };
 
             Ok(Caller::Session {
@@ -77,6 +81,7 @@ pub(crate) async fn caller(state: &AppState, principal: AuthPrincipal) -> Result
             Ok(Caller::ApiKey {
                 key_id,
                 ceiling: api_key_ceiling(&key.scopes),
+                creator_user_id: key.created_by_user_id,
             })
         }
     }
@@ -84,23 +89,51 @@ pub(crate) async fn caller(state: &AppState, principal: AuthPrincipal) -> Result
 
 /// The actor an authorization question is asked for: a session's own user
 /// with its unrestricted ceiling, or the principal an API key acts as,
-/// bounded by the key's ceiling. A key is never root.
+/// bounded by the key's ceiling and its creator (missing or disabled leaves
+/// the key with nothing). A key is never root.
 pub(crate) async fn question_actor(
     state: &AppState,
     caller: Caller,
 ) -> Result<ActorContext, ApiError> {
     match caller {
         Caller::Session { actor, .. } => Ok(actor),
-        Caller::ApiKey { key_id, ceiling } => {
+        Caller::ApiKey {
+            key_id,
+            ceiling,
+            creator_user_id,
+        } => {
             let principal = api_key_principal(&state.db, key_id)
                 .await
                 .map_err(ApiError::Domain)?
                 .ok_or(ApiError::Unauthorized)?;
+            let creator = PgUserRepo {
+                conn: (*state.db).clone(),
+            }
+            .find_by_id(creator_user_id)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "the creator of an api key could not be loaded");
+                ApiError::AuthorizationUnavailable
+            })?;
+            let limit = match creator {
+                // A personal key acts as its creator, who cannot narrow it.
+                Some(user)
+                    if user.disabled_at.is_none() && PrincipalId::from(user.id) == principal =>
+                {
+                    None
+                }
+                Some(user) if user.disabled_at.is_none() => Some(LimitingPrincipal::Active {
+                    principal: PrincipalId::from(user.id),
+                    is_root: user.is_root,
+                }),
+                Some(_) | None => Some(LimitingPrincipal::Inactive),
+            };
 
             Ok(ActorContext {
                 principal,
                 is_root: false,
                 ceiling,
+                limit,
             })
         }
     }

@@ -40,33 +40,14 @@ pub fn predicate_to_sql(
     alias: &str,
     first_bind: usize,
 ) -> SqlFragment {
-    let (grants, denies) = match visibility {
-        ListVisibility::All => return constant("TRUE"),
-        ListVisibility::Nothing => return constant("FALSE"),
-        ListVisibility::Rules { grants, denies } => (grants, denies),
-    };
-
-    let coverable: Vec<&VisibilityGrant> = grants
-        .iter()
-        .filter(|grant| grant.target.product() == ACTA_PRODUCT)
-        .collect();
-    if coverable.is_empty() {
-        return constant("FALSE");
+    match constant_of(visibility) {
+        Some(true) => return constant("TRUE"),
+        Some(false) => return constant("FALSE"),
+        None => {}
     }
 
     let mut binder = Binder::starting_at(first_bind);
-    let winner = winning_allow_sql(&coverable, &mut binder);
-    let blocked: Vec<String> = denies
-        .iter()
-        .filter(|target| target.product() == ACTA_PRODUCT)
-        .map(|target| format!("{} IS NOT NULL", level_sql(target, &mut binder)))
-        .collect();
-
-    let condition = if blocked.is_empty() {
-        winner
-    } else {
-        format!("NOT ({}) AND {winner}", blocked.join(" OR "))
-    };
+    let condition = condition_sql(visibility, &mut binder);
 
     SqlFragment {
         where_clause: format!(
@@ -75,6 +56,70 @@ pub fn predicate_to_sql(
             path = path_sql(kind, alias),
         ),
         binds: binder.binds,
+    }
+}
+
+/// The constant truth value of a predicate, when it has one.
+fn constant_of(visibility: &ListVisibility) -> Option<bool> {
+    match visibility {
+        ListVisibility::All => Some(true),
+        ListVisibility::Nothing => Some(false),
+        ListVisibility::Rules { grants, .. } => (!grants
+            .iter()
+            .any(|grant| grant.target.product() == ACTA_PRODUCT))
+        .then_some(false),
+        ListVisibility::And(left, right) => match (constant_of(left), constant_of(right)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), other) | (other, Some(true)) => other,
+            (None, None) => None,
+        },
+    }
+}
+
+/// Translates a non-constant predicate into a condition over the derived
+/// `visibility_path.path` column. `All` branches of a conjunction are
+/// skipped without touching the binder.
+fn condition_sql(visibility: &ListVisibility, binder: &mut Binder) -> String {
+    match visibility {
+        ListVisibility::All => "TRUE".to_string(),
+        ListVisibility::Nothing => "FALSE".to_string(),
+        ListVisibility::Rules { grants, denies } => {
+            let coverable: Vec<&VisibilityGrant> = grants
+                .iter()
+                .filter(|grant| grant.target.product() == ACTA_PRODUCT)
+                .collect();
+
+            rules_condition(&coverable, denies, binder)
+        }
+        ListVisibility::And(left, right) => {
+            let left = (constant_of(left) != Some(true)).then(|| condition_sql(left, binder));
+            let right = (constant_of(right) != Some(true)).then(|| condition_sql(right, binder));
+
+            match (left, right) {
+                (None, None) => "TRUE".to_string(),
+                (Some(condition), None) | (None, Some(condition)) => format!("({condition})"),
+                (Some(left), Some(right)) => format!("({left}) AND ({right})"),
+            }
+        }
+    }
+}
+
+fn rules_condition(
+    grants: &[&VisibilityGrant],
+    denies: &[VisibilityTarget],
+    binder: &mut Binder,
+) -> String {
+    let winner = winning_allow_sql(grants, binder);
+    let blocked: Vec<String> = denies
+        .iter()
+        .filter(|target| target.product() == ACTA_PRODUCT)
+        .map(|target| format!("{} IS NOT NULL", level_sql(target, binder)))
+        .collect();
+
+    if blocked.is_empty() {
+        winner
+    } else {
+        format!("NOT ({}) AND {winner}", blocked.join(" OR "))
     }
 }
 
@@ -383,6 +428,40 @@ mod tests {
         assert!(!fragment.where_clause.contains("$3"));
         assert!(fragment.where_clause.contains("d.folder_id"));
         assert!(!fragment.where_clause.contains("0190c3a4"));
+    }
+
+    #[test]
+    fn a_conjunction_translates_both_conditions_with_continuing_placeholders() {
+        let left = ListVisibility::Rules {
+            grants: vec![grant(reference(WORKSPACE), true)],
+            denies: vec![],
+        };
+        let right = ListVisibility::Rules {
+            grants: vec![grant(
+                VisibilityTarget::Path(format!("{WORKSPACE}/folder::f1").parse().unwrap()),
+                true,
+            )],
+            denies: vec![reference("acta::folder::f2")],
+        };
+        let visibility = ListVisibility::And(Box::new(left), Box::new(right));
+
+        let fragment = predicate_to_sql(&visibility, VisibleKind::Document, "d", 4);
+
+        assert_ne!(fragment.where_clause, "FALSE");
+        assert!(fragment.where_clause.contains("OFFSET 0"));
+        assert!(fragment.where_clause.contains("$4"));
+        assert!(fragment.where_clause.contains("$7"));
+        assert!(fragment.where_clause.contains("$8"));
+        assert_eq!(
+            texts(&fragment.binds),
+            [
+                "workspace::0190c3a4-5b6e-7f80-9a1b-2c3d4e5f6a7b",
+                "workspace::0190c3a4-5b6e-7f80-9a1b-2c3d4e5f6a7b",
+                "folder::f1",
+                "folder::f2",
+            ]
+        );
+        assert_eq!(fragment.binds.len(), 8);
     }
 
     #[test]

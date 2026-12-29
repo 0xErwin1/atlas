@@ -46,7 +46,7 @@ use atlas_server::auth::tokens::{generate_api_key, hash_token};
 use atlas_server::authz::v2_service::{TokioSleeper, validation_catalog};
 use atlas_server::config::DenyModeConfig;
 use atlas_server::state::AppState;
-use sea_orm::{DatabaseBackend, FromQueryResult, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, FromQueryResult, Statement};
 
 const GROUP_READ: &str = "custos::group::read";
 const GROUP_UPDATE: &str = "custos::group::update";
@@ -130,10 +130,28 @@ async fn api_key_client(
     server: &support::TestServer,
     db: &support::TestDb,
     scopes: Vec<Capability>,
-) -> (AtlasClient, PrincipalId) {
+) -> (
+    AtlasClient,
+    PrincipalId,
+    atlas_server::persistence::repos::User,
+) {
     let (ws, owner) = support::seed_workspace(db, "authorize-key-owner").await;
+    let (client, principal) =
+        api_key_client_for(server, db, &ws, &owner, scopes, "authorize-key").await;
+
+    (client, principal, owner)
+}
+
+async fn api_key_client_for(
+    server: &support::TestServer,
+    db: &support::TestDb,
+    ws: &atlas_acta_postgres::repos::identity::Workspace,
+    creator: &atlas_server::persistence::repos::User,
+    scopes: Vec<Capability>,
+    name: &str,
+) -> (AtlasClient, PrincipalId) {
     let raw_token = generate_api_key();
-    let ctx = support::ctx(&ws, &owner);
+    let ctx = support::ctx(ws, creator);
 
     let key = PgApiKeyRepo {
         conn: db.conn().clone(),
@@ -142,7 +160,7 @@ async fn api_key_client(
         WorkspaceScope(ctx.workspace_id.0),
         &ctx.actor,
         NewApiKey {
-            name: "authorize-key".to_string(),
+            name: name.to_string(),
             token_hash: hash_token(&raw_token),
             type_: ApiKeyType::Agent,
             expires_at: None,
@@ -358,7 +376,8 @@ async fn an_alias_spelling_of_an_existing_id_is_not_found() {
 async fn an_api_key_is_bounded_by_its_credential_ceiling() {
     let db = support::TestDb::create().await.expect("TestDb::create");
     let server = support::TestServer::spawn(&db).await;
-    let (key_client, key_principal) = api_key_client(&server, &db, Capability::ALL.to_vec()).await;
+    let (key_client, key_principal, creator) =
+        api_key_client(&server, &db, Capability::ALL.to_vec()).await;
     let (session_client, user) = support::login_user(&server, &db, "authorize-ceiling").await;
     let group = seed_group(&db, "authorize-ceiling").await;
     let grant_row = seed_grant(
@@ -370,7 +389,11 @@ async fn an_api_key_is_bounded_by_its_credential_ceiling() {
     .await;
     let target = format!("custos::grant::{grant_row}");
 
-    for principal in [key_principal, PrincipalId::from(user.id)] {
+    for principal in [
+        key_principal,
+        PrincipalId::from(user.id),
+        PrincipalId::from(creator.id),
+    ] {
         seed_grant(&db, principal, &target, &[GRANT_READ, GRANT_DELETE]).await;
     }
 
@@ -597,6 +620,207 @@ async fn stored_denies_never_block_in_audit_or_disabled_mode() {
             "{mode:?}"
         );
     }
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn an_agent_key_never_exceeds_its_creator_on_single_and_batch_authorize() {
+    let db = support::TestDb::create().await.expect("TestDb::create");
+    let server = support::TestServer::spawn(&db).await;
+    let (key_client, key_principal, creator) =
+        api_key_client(&server, &db, Capability::ALL.to_vec()).await;
+    let group = seed_group(&db, "creator-limit-anchor").await;
+    let first = seed_grant(&db, PrincipalId::new(), &group_ref(group), &[GROUP_READ]).await;
+    let second = seed_grant(&db, PrincipalId::new(), &group_ref(group), &[GROUP_READ]).await;
+    let granted = format!("custos::grant::{first}");
+    let other = format!("custos::grant::{second}");
+    seed_grant(&db, key_principal, &granted, &[GRANT_READ]).await;
+    seed_grant(&db, key_principal, &other, &[GRANT_READ]).await;
+
+    async fn batch_decide(
+        client: &AtlasClient,
+        action_raw: &str,
+        targets: Vec<String>,
+    ) -> Vec<AuthorizeDecision> {
+        client
+            .custos()
+            .authorize_batch(&AuthorizeBatchRequest {
+                action: action_raw.to_string(),
+                targets,
+            })
+            .await
+            .expect("batch answers")
+            .results
+            .into_iter()
+            .map(|result| result.decision)
+            .collect()
+    }
+
+    assert_eq!(
+        decide(&key_client, GRANT_READ, &granted).await,
+        AuthorizeDecision::NotFound
+    );
+    assert_eq!(
+        batch_decide(
+            &key_client,
+            GRANT_READ,
+            vec![granted.clone(), other.clone()],
+        )
+        .await,
+        [AuthorizeDecision::NotFound, AuthorizeDecision::NotFound]
+    );
+
+    seed_grant(&db, PrincipalId::from(creator.id), &granted, &[GRANT_READ]).await;
+    assert_eq!(
+        decide(&key_client, GRANT_READ, &granted).await,
+        AuthorizeDecision::Allow
+    );
+    assert_eq!(
+        decide(&key_client, GRANT_READ, &other).await,
+        AuthorizeDecision::NotFound
+    );
+    assert_eq!(
+        batch_decide(
+            &key_client,
+            GRANT_READ,
+            vec![granted.clone(), other.clone()]
+        )
+        .await,
+        [AuthorizeDecision::Allow, AuthorizeDecision::NotFound]
+    );
+
+    db.conn()
+        .execute_unprepared(&format!(
+            "UPDATE custos.users SET disabled_at = now() WHERE id = '{}'",
+            creator.id.0
+        ))
+        .await
+        .expect("disable creator");
+    let single = key_client
+        .custos()
+        .authorize(&question(GRANT_READ, &granted))
+        .await
+        .expect_err("a key with a disabled creator is unauthorized");
+    assert_eq!(problem_of(single).status, 401);
+    let batch = key_client
+        .custos()
+        .authorize_batch(&AuthorizeBatchRequest {
+            action: GRANT_READ.to_string(),
+            targets: vec![granted, other],
+        })
+        .await
+        .expect_err("a key with a disabled creator is unauthorized");
+    assert_eq!(problem_of(batch).status, 401);
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn a_system_admin_creator_gets_only_its_own_grants() {
+    let db = support::TestDb::create().await.expect("TestDb::create");
+    let server = support::TestServer::spawn(&db).await;
+    let (_admin_client, sysadmin) = support::login_system_admin(&server, &db).await;
+    let (ws, _owner) = support::seed_workspace(&db, "sysadmin-creator-ws").await;
+    let (key_client, key_principal) = api_key_client_for(
+        &server,
+        &db,
+        &ws,
+        &sysadmin,
+        Capability::ALL.to_vec(),
+        "sysadmin-key",
+    )
+    .await;
+    let group = seed_group(&db, "sysadmin-creator-target").await;
+    let anchor = seed_grant(&db, PrincipalId::new(), &group_ref(group), &[GROUP_READ]).await;
+    let target = format!("custos::grant::{anchor}");
+    seed_grant(&db, key_principal, &target, &[GRANT_READ]).await;
+
+    assert_eq!(
+        decide(&key_client, GRANT_READ, &target).await,
+        AuthorizeDecision::NotFound,
+        "a system admin creator has no implicit V2 authority"
+    );
+
+    seed_grant(&db, PrincipalId::from(sysadmin.id), &target, &[GRANT_READ]).await;
+    assert_eq!(
+        decide(&key_client, GRANT_READ, &target).await,
+        AuthorizeDecision::Allow
+    );
+
+    db.teardown().await;
+}
+
+/// A creator row that cannot be read is an unavailable evaluation, never an
+/// internal error.
+#[tokio::test]
+async fn a_failed_creator_lookup_is_unavailable_not_an_internal_error() {
+    let db = support::TestDb::create().await.expect("TestDb::create");
+    let server = support::TestServer::spawn(&db).await;
+    let (key_client, key_principal, creator) =
+        api_key_client(&server, &db, Capability::ALL.to_vec()).await;
+    let group = seed_group(&db, "creator-lookup").await;
+    let anchor = seed_grant(&db, PrincipalId::new(), &group_ref(group), &[GROUP_READ]).await;
+    let target = format!("custos::grant::{anchor}");
+    for principal in [key_principal, PrincipalId::from(creator.id)] {
+        seed_grant(&db, principal, &target, &[GRANT_READ]).await;
+    }
+    // Key authentication never reads this column; the creator lookup does.
+    db.conn()
+        .execute_unprepared("ALTER TABLE custos.users RENAME COLUMN email TO email_x")
+        .await
+        .expect("break the creator lookup");
+
+    let single = key_client
+        .custos()
+        .authorize(&question(GRANT_READ, &target))
+        .await
+        .expect_err("refused");
+    let batch = key_client
+        .custos()
+        .authorize_batch(&AuthorizeBatchRequest {
+            action: GRANT_READ.to_string(),
+            targets: vec![target],
+        })
+        .await
+        .expect_err("refused");
+    assert_eq!(problem_of(single).status, 503);
+    assert_eq!(problem_of(batch).status, 503);
+
+    db.teardown().await;
+}
+
+/// The limit is the key's creator, not the agent's owner.
+#[tokio::test]
+async fn the_limit_follows_the_creator_not_the_agent_owner() {
+    let db = support::TestDb::create().await.expect("TestDb::create");
+    let server = support::TestServer::spawn(&db).await;
+    let (key_client, key_principal, creator) =
+        api_key_client(&server, &db, Capability::ALL.to_vec()).await;
+    let (_client, owner) = support::login_user(&server, &db, "agent-owner").await;
+    db.conn()
+        .execute_unprepared(&format!(
+            "UPDATE custos.principals SET owner_user_id = '{}' WHERE id = '{}'",
+            owner.id.0, key_principal.0
+        ))
+        .await
+        .expect("reassign owner");
+    let group = seed_group(&db, "owner-vs-creator").await;
+    let anchor = seed_grant(&db, PrincipalId::new(), &group_ref(group), &[GROUP_READ]).await;
+    let target = format!("custos::grant::{anchor}");
+    for principal in [key_principal, PrincipalId::from(owner.id)] {
+        seed_grant(&db, principal, &target, &[GRANT_READ]).await;
+    }
+    assert_eq!(
+        decide(&key_client, GRANT_READ, &target).await,
+        AuthorizeDecision::NotFound
+    );
+
+    seed_grant(&db, PrincipalId::from(creator.id), &target, &[GRANT_READ]).await;
+    assert_eq!(
+        decide(&key_client, GRANT_READ, &target).await,
+        AuthorizeDecision::Allow
+    );
 
     db.teardown().await;
 }

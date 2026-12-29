@@ -472,6 +472,49 @@ async fn a_rule_predicate_selects_exactly_the_permitted_live_rows_of_every_list(
 }
 
 #[tokio::test]
+async fn a_conjunction_selects_the_intersection_of_both_predicates_in_every_list() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let tree = seed(&db).await;
+    let ws = format!("acta::workspace::{}", tree.workspace);
+    let target = |raw: String| -> GrantTarget { GrantTarget::Ref(raw.parse().unwrap()) };
+    let key = VisibilityPredicate::Rules {
+        grants: vec![VisibilityRule {
+            target: target(ws.clone()),
+            effect: RuleEffect::Allow,
+        }],
+        denies: Vec::new(),
+    };
+    let creator = VisibilityPredicate::Rules {
+        grants: vec![VisibilityRule {
+            target: target(format!("acta::folder::{}", tree.fa)),
+            effect: RuleEffect::Allow,
+        }],
+        denies: vec![target(format!("acta::document::{}", tree.d1))],
+    };
+    let predicate = key.conjoin(creator);
+    let visibility = ListVisibility::from(&predicate);
+
+    for (list, rows) in live_rows(&tree) {
+        let expected = sorted(
+            rows.iter()
+                .filter(|(_, path)| predicate.permits(&path.parse::<ResourcePath>().unwrap()))
+                .map(|(id, _)| *id)
+                .collect(),
+        );
+
+        for limit in LIMITS {
+            assert_eq!(
+                v2_all_pages(&db, &tree, list, &visibility, limit).await,
+                expected,
+                "{list} at limit {limit}"
+            );
+        }
+    }
+
+    db.teardown().await.expect("teardown");
+}
+
+#[tokio::test]
 async fn the_v2_document_list_under_all_matches_the_v1_list_of_a_workspace_owner() {
     let db = TestDb::create().await.expect("TestDb::create");
     let tree = seed(&db).await;
