@@ -403,7 +403,7 @@ async fn build_event_chain(
 
         let project_id = match event.project_id {
             Some(project_uuid) => ProjectId(project_uuid),
-            None => match load_board_project(db, workspace, board_id).await? {
+            None => match load_board_project(db, workspace, board_id, allow_deleted).await? {
                 Some(project_id) => project_id,
                 None => return Ok(None),
             },
@@ -420,24 +420,27 @@ async fn build_event_chain(
     Ok(None)
 }
 
-/// Looks up the surviving (non-deleted) board's project, used for board-scoped
-/// events whose routing omits the project id (e.g. `column.deleted`).
+/// Looks up the board's project, used for board-scoped events whose routing
+/// omits the project id (e.g. `column.deleted`). A deletion may follow the
+/// board's own, so it also reads a soft-deleted board.
 async fn load_board_project(
     db: &DatabaseConnection,
     workspace: &Workspace,
     board_id: BoardId,
+    allow_deleted: bool,
 ) -> Result<Option<ProjectId>, ApiError> {
     use atlas_acta_postgres::entities::boards_tasks::board;
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
-    let row = board::Entity::find_by_id(board_id.0)
-        .filter(board::Column::WorkspaceId.eq(workspace.id.0))
-        .filter(board::Column::DeletedAt.is_null())
-        .one(db)
-        .await
-        .map_err(|e| ApiError::Internal {
-            message: e.to_string(),
-        })?;
+    let mut query =
+        board::Entity::find_by_id(board_id.0).filter(board::Column::WorkspaceId.eq(workspace.id.0));
+    if !allow_deleted {
+        query = query.filter(board::Column::DeletedAt.is_null());
+    }
+
+    let row = query.one(db).await.map_err(|e| ApiError::Internal {
+        message: e.to_string(),
+    })?;
 
     Ok(row.map(|r| ProjectId(r.project_id)))
 }

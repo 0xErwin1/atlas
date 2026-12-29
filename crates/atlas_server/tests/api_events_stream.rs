@@ -1933,3 +1933,62 @@ async fn document_id_matching_a_project_id_does_not_poison_that_project_decision
     drop(resp);
     db.teardown().await;
 }
+
+/// A column's deletion carries no project, so it resolves through its board,
+/// which may be deleted by then: neither event may be lost.
+#[tokio::test]
+async fn column_and_board_deletions_both_arrive_after_the_board_is_gone() {
+    let db = support::TestDb::create().await.expect("TestDb");
+    let state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    let hub = state.live.clone();
+    let server = support::TestServer::spawn_with_state(state).await;
+    let (client, ws, owner) =
+        support::login_user_with_workspace(&server, &db, "column-board-owner").await;
+    let ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(owner.id.0)),
+    );
+    let (project_id, board_id) = seed_project_and_board(
+        &db,
+        &ctx,
+        "column-board",
+        "SCB",
+        Visibility::Workspace(VisibilityRole::Viewer),
+    )
+    .await;
+    PgBoardRepo::new(db.conn().clone())
+        .soft_delete_board(&ctx, board_id)
+        .await
+        .expect("delete board");
+    let mut resp = open_stream(server.base_url(), &ws.slug, client.token().expect("token")).await;
+
+    for (event_type, project) in [
+        ("column.deleted", None),
+        ("board.deleted", Some(project_id.0)),
+    ] {
+        hub.publish(LiveEvent {
+            workspace_id: ws.id.0,
+            project_id: project,
+            board_id: Some(board_id.0),
+            document_id: None,
+            event_type: event_type.to_string(),
+            payload: marked_payload(event_type, Uuid::now_v7()),
+        });
+    }
+    publish_ws_level_event(&hub, ws.id, "task.updated");
+
+    let mut buf = String::new();
+    let mut seen = Vec::new();
+    while let Some((name, _)) = next_sse_event(&mut resp, &mut buf, Duration::from_secs(5)).await {
+        if name == "task.updated" {
+            break;
+        }
+        seen.push(name);
+    }
+    assert_eq!(seen, ["column.deleted", "board.deleted"]);
+
+    drop(resp);
+    db.teardown().await;
+}
