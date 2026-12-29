@@ -9717,7 +9717,7 @@
           {
             "name": "cursor",
             "in": "query",
-            "description": "Pagination cursor (34-char base64url)",
+            "description": "Opaque pagination cursor; must be used with the sort it was issued for",
             "required": false,
             "schema": {
               "type": "string"

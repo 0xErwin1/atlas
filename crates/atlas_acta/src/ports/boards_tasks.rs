@@ -2,7 +2,7 @@ use crate::{
     DomainError, WorkspaceCtx,
     entities::boards_tasks::{
         ActivityKind, Board, BoardColumn, ColumnPatch, NewBoard, NewTask, NewTaskActivity,
-        NewTaskAssignee, NewTaskChecklistItem, NewTaskReference, PositionBetween, Task,
+        NewTaskAssignee, NewTaskChecklistItem, NewTaskReference, PositionBetween, Priority, Task,
         TaskActivity, TaskAssignee, TaskChecklistItem, TaskChecklistItemPatch, TaskPatch,
         TaskReference,
     },
@@ -55,20 +55,33 @@ pub struct WorkspaceActivityRow {
     pub task_readable_id: String,
 }
 
+/// Keyset position for one task-list sort.
+///
+/// Each variant carries the sort-column value of the last row on the previous
+/// page, matching the exact ORDER BY expression for its sort. Temporal values
+/// are UTC timestamps at the microsecond precision Postgres stores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskListCursorKey {
+    UpdatedDesc(DateTime<Utc>),
+    UpdatedAsc(DateTime<Utc>),
+    CreatedDesc(DateTime<Utc>),
+    CreatedAsc(DateTime<Utc>),
+    PriorityDesc(Option<Priority>),
+    TitleAsc(String),
+}
+
 /// Opaque domain cursor for workspace-scoped task listing.
 ///
-/// Carries the sort-column value and the task id as a tiebreak so the SQL
-/// keyset predicate `(sort_col, id) < ($val, $id)` can produce a stable,
-/// non-overlapping page sequence regardless of which column the user sorted by.
+/// Carries the sort-specific key and the task id as a tiebreak so the SQL
+/// keyset predicate can produce a stable, non-overlapping page sequence
+/// regardless of which column the user sorted by.
 ///
-/// This is a domain type: it does NOT depend on the api-layer `SearchCursor`.
+/// This is a domain type: it does NOT depend on the api-layer cursor type.
 /// The route handler encodes/decodes the wire cursor and passes the decoded
 /// domain cursor to the port method.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskListCursor {
-    /// Serialised sort-column value (epoch micros for temporal sorts, the
-    /// string representation for text/priority sorts).
-    pub sort_value: serde_json::Value,
+    pub key: TaskListCursorKey,
     /// UUID tiebreak — the id of the last item on the previous page.
     pub id: TaskId,
 }

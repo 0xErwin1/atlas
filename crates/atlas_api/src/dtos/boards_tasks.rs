@@ -848,7 +848,7 @@ pub struct WorkspaceTaskQueryParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sort: Option<String>,
 
-    /// Opaque pagination cursor (34-char `SearchCursor` wire format).
+    /// Opaque base64url cursor; must match the sort of the issuing request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
 

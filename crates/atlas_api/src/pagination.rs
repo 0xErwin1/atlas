@@ -14,6 +14,17 @@ const SEARCH_CURSOR_CHARS: usize = 34;
 const TAG_RELEVANCE: u8 = 0;
 const TAG_UPDATED: u8 = 1;
 
+const TAG_TASK_UPDATED_DESC: u8 = TAG_UPDATED;
+const TAG_TASK_UPDATED_ASC: u8 = 2;
+const TAG_TASK_CREATED_DESC: u8 = 3;
+const TAG_TASK_CREATED_ASC: u8 = 4;
+const TAG_TASK_PRIORITY_DESC: u8 = 5;
+const TAG_TASK_TITLE_ASC: u8 = 6;
+
+/// The earliest instant a Postgres timestamp holds (4713 BC), in epoch
+/// microseconds. A cursor below it was not issued by this API.
+const MIN_TIMESTAMP_MICROS: i64 = -210_866_803_200_000_000;
+
 /// Sort discriminant carried inside `SearchCursor`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SortKey {
@@ -133,6 +144,166 @@ impl SearchCursor {
         let id = Uuid::from_bytes(id_bytes);
 
         Some(SearchCursor { key, id })
+    }
+}
+
+/// Sort-aware key carried inside `TaskListPageCursor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskListPageCursorKey {
+    UpdatedDesc(i64),
+    UpdatedAsc(i64),
+    CreatedDesc(i64),
+    CreatedAsc(i64),
+    PriorityDesc(Option<String>),
+    TitleAsc(String),
+}
+
+impl TaskListPageCursorKey {
+    /// The wire `sort` parameter value this key belongs to.
+    pub fn sort_param(&self) -> &'static str {
+        match self {
+            TaskListPageCursorKey::UpdatedDesc(_) => "updated_at_desc",
+            TaskListPageCursorKey::UpdatedAsc(_) => "updated_at_asc",
+            TaskListPageCursorKey::CreatedDesc(_) => "created_at_desc",
+            TaskListPageCursorKey::CreatedAsc(_) => "created_at_asc",
+            TaskListPageCursorKey::PriorityDesc(_) => "priority_desc",
+            TaskListPageCursorKey::TitleAsc(_) => "title_asc",
+        }
+    }
+}
+
+/// Sort-aware opaque cursor for workspace task-list pagination.
+///
+/// Wire format: base64url-nopad over a tag byte, the sort key, and the
+/// 16-byte UUID tiebreak. Timestamp sorts use the same 25-byte layout as
+/// `SearchCursor`'s updated tag, so a default-sort cursor minted before sort
+/// awareness was added still decodes; title and priority keys are variable
+/// length because the key is the row's own text value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskListPageCursor {
+    pub key: TaskListPageCursorKey,
+    pub id: Uuid,
+}
+
+impl TaskListPageCursor {
+    pub fn encode(&self) -> String {
+        let mut buf = Vec::new();
+        match &self.key {
+            TaskListPageCursorKey::UpdatedDesc(micros) => {
+                buf.push(TAG_TASK_UPDATED_DESC);
+                buf.extend_from_slice(&micros.to_be_bytes());
+            }
+            TaskListPageCursorKey::UpdatedAsc(micros) => {
+                buf.push(TAG_TASK_UPDATED_ASC);
+                buf.extend_from_slice(&micros.to_be_bytes());
+            }
+            TaskListPageCursorKey::CreatedDesc(micros) => {
+                buf.push(TAG_TASK_CREATED_DESC);
+                buf.extend_from_slice(&micros.to_be_bytes());
+            }
+            TaskListPageCursorKey::CreatedAsc(micros) => {
+                buf.push(TAG_TASK_CREATED_ASC);
+                buf.extend_from_slice(&micros.to_be_bytes());
+            }
+            TaskListPageCursorKey::PriorityDesc(priority) => {
+                buf.push(TAG_TASK_PRIORITY_DESC);
+                match priority {
+                    None => buf.push(0),
+                    Some(value) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&(value.len() as u64).to_be_bytes());
+                        buf.extend_from_slice(value.as_bytes());
+                    }
+                }
+            }
+            TaskListPageCursorKey::TitleAsc(title) => {
+                buf.push(TAG_TASK_TITLE_ASC);
+                buf.extend_from_slice(&(title.len() as u64).to_be_bytes());
+                buf.extend_from_slice(title.as_bytes());
+            }
+        }
+        buf.extend_from_slice(self.id.as_bytes());
+        URL_SAFE_NO_PAD.encode(buf)
+    }
+
+    /// Decodes a wire-format task-list cursor.
+    ///
+    /// Returns `None` when the input is not valid base64url, has an unknown
+    /// sort tag, carries an invalid payload, or has the wrong length.
+    pub fn decode(s: &str) -> Option<Self> {
+        let bytes = URL_SAFE_NO_PAD.decode(s).ok()?;
+        let tag = *bytes.first()?;
+        match tag {
+            TAG_TASK_UPDATED_DESC
+            | TAG_TASK_UPDATED_ASC
+            | TAG_TASK_CREATED_DESC
+            | TAG_TASK_CREATED_ASC => {
+                if bytes.len() != SEARCH_CURSOR_BYTES {
+                    return None;
+                }
+                let micros = i64::from_be_bytes(bytes.get(1..9)?.try_into().ok()?);
+                if micros < MIN_TIMESTAMP_MICROS {
+                    return None;
+                }
+                let id = Uuid::from_bytes(bytes.get(9..25)?.try_into().ok()?);
+                let key = match tag {
+                    TAG_TASK_UPDATED_DESC => TaskListPageCursorKey::UpdatedDesc(micros),
+                    TAG_TASK_UPDATED_ASC => TaskListPageCursorKey::UpdatedAsc(micros),
+                    TAG_TASK_CREATED_DESC => TaskListPageCursorKey::CreatedDesc(micros),
+                    TAG_TASK_CREATED_ASC => TaskListPageCursorKey::CreatedAsc(micros),
+                    _ => return None,
+                };
+                Some(Self { key, id })
+            }
+            TAG_TASK_PRIORITY_DESC => {
+                let present = *bytes.get(1)?;
+                let (priority, id_offset) = match present {
+                    0 => (None, 2),
+                    1 => {
+                        let len = u64::from_be_bytes(bytes.get(2..10)?.try_into().ok()?);
+                        let len = usize::try_from(len).ok()?;
+                        let end = 10usize.checked_add(len)?;
+                        let text = std::str::from_utf8(bytes.get(10..end)?).ok()?;
+                        if !matches!(text, "low" | "medium" | "high" | "urgent") {
+                            return None;
+                        }
+                        (Some(text.to_string()), end)
+                    }
+                    _ => return None,
+                };
+                let id_end = id_offset.checked_add(16)?;
+                if bytes.len() != id_end {
+                    return None;
+                }
+                let id = Uuid::from_bytes(bytes.get(id_offset..id_end)?.try_into().ok()?);
+                Some(Self {
+                    key: TaskListPageCursorKey::PriorityDesc(priority),
+                    id,
+                })
+            }
+            TAG_TASK_TITLE_ASC => {
+                let len = u64::from_be_bytes(bytes.get(1..9)?.try_into().ok()?);
+                let len = usize::try_from(len).ok()?;
+                let title_end = 9usize.checked_add(len)?;
+                let title = std::str::from_utf8(bytes.get(9..title_end)?)
+                    .ok()?
+                    .to_string();
+                // Postgres text cannot hold NUL, so no stored title has one.
+                if title.contains('\0') {
+                    return None;
+                }
+                let id_end = title_end.checked_add(16)?;
+                if bytes.len() != id_end {
+                    return None;
+                }
+                let id = Uuid::from_bytes(bytes.get(title_end..id_end)?.try_into().ok()?);
+                Some(Self {
+                    key: TaskListPageCursorKey::TitleAsc(title),
+                    id,
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -387,5 +558,98 @@ mod tests {
 
         // bytes 9..25: UUID
         assert_eq!(&raw[9..25], id.as_bytes().as_slice());
+    }
+
+    #[test]
+    fn task_list_timestamp_cursors_round_trip_with_distinct_sorts() {
+        let micros = 1_700_000_000_123_456_i64;
+        let id = fixed_uuid();
+        let keys = [
+            TaskListPageCursorKey::UpdatedDesc(micros),
+            TaskListPageCursorKey::UpdatedAsc(micros),
+            TaskListPageCursorKey::CreatedDesc(micros),
+            TaskListPageCursorKey::CreatedAsc(micros),
+        ];
+
+        for key in keys {
+            let sort = key.sort_param();
+            let cursor = TaskListPageCursor {
+                key: key.clone(),
+                id,
+            };
+            let decoded = TaskListPageCursor::decode(&cursor.encode()).expect("must decode");
+            assert_eq!(decoded, cursor);
+            assert_eq!(decoded.key.sort_param(), sort);
+        }
+    }
+
+    #[test]
+    fn legacy_updated_search_cursor_decodes_as_default_task_sort() {
+        let micros = 1_718_000_000_123_456_i64;
+        let id = fixed_uuid();
+        let legacy = SearchCursor {
+            key: SortKey::Updated(micros),
+            id,
+        };
+        let encoded = legacy.encode();
+        let decoded = TaskListPageCursor::decode(&encoded).expect("legacy cursor must decode");
+        assert_eq!(decoded.key, TaskListPageCursorKey::UpdatedDesc(micros));
+        assert_eq!(decoded.id, id);
+
+        let current = TaskListPageCursor {
+            key: TaskListPageCursorKey::UpdatedDesc(micros),
+            id,
+        };
+        assert_eq!(current.encode(), encoded);
+    }
+
+    #[test]
+    fn task_list_priority_and_title_cursors_round_trip() {
+        let id = fixed_uuid();
+        for priority in [None, Some("urgent".to_string()), Some("low".to_string())] {
+            let cursor = TaskListPageCursor {
+                key: TaskListPageCursorKey::PriorityDesc(priority),
+                id,
+            };
+            assert_eq!(TaskListPageCursor::decode(&cursor.encode()), Some(cursor));
+        }
+
+        for title in ["", "Alpha", "Über task with spaces & symbols"] {
+            let cursor = TaskListPageCursor {
+                key: TaskListPageCursorKey::TitleAsc(title.to_string()),
+                id,
+            };
+            assert_eq!(TaskListPageCursor::decode(&cursor.encode()), Some(cursor));
+        }
+    }
+
+    #[test]
+    fn task_list_cursor_rejects_malformed_payloads() {
+        let id = fixed_uuid();
+
+        let mut relevance = [0u8; SEARCH_CURSOR_BYTES];
+        relevance[0] = TAG_RELEVANCE;
+        relevance[9..25].copy_from_slice(id.as_bytes());
+        assert!(TaskListPageCursor::decode(&URL_SAFE_NO_PAD.encode(relevance)).is_none());
+
+        let mut unknown_tag = [0u8; SEARCH_CURSOR_BYTES];
+        unknown_tag[0] = 99;
+        unknown_tag[9..25].copy_from_slice(id.as_bytes());
+        assert!(TaskListPageCursor::decode(&URL_SAFE_NO_PAD.encode(unknown_tag)).is_none());
+
+        let ordinary = Cursor(id).encode();
+        assert!(TaskListPageCursor::decode(&ordinary).is_none());
+
+        let mut bad_priority = vec![TAG_TASK_PRIORITY_DESC, 1];
+        bad_priority.extend_from_slice(&(7u64).to_be_bytes());
+        bad_priority.extend_from_slice(b"unknown");
+        bad_priority.extend_from_slice(id.as_bytes());
+        assert!(TaskListPageCursor::decode(&URL_SAFE_NO_PAD.encode(bad_priority)).is_none());
+
+        let mut bad_title = vec![TAG_TASK_TITLE_ASC];
+        bad_title.extend_from_slice(&(2u64).to_be_bytes());
+        bad_title.extend_from_slice(&[0xff, 0xfe]);
+        bad_title.extend_from_slice(id.as_bytes());
+        assert!(TaskListPageCursor::decode(&URL_SAFE_NO_PAD.encode(bad_title)).is_none());
     }
 }

@@ -57,6 +57,8 @@ use atlas_acta::ids::TaskActivityId;
 use atlas_acta::ids::TaskId;
 use atlas_acta::ids::TaskReferenceId;
 use atlas_acta::permissions::ResourceRef;
+use atlas_acta::ports::boards_tasks::TaskListCursor;
+use atlas_acta::ports::boards_tasks::TaskListCursorKey;
 use atlas_acta::ports::boards_tasks::WorkspaceActivityFilters;
 use atlas_acta::ports::boards_tasks::WorkspaceActivityScope;
 use atlas_acta::ports::comments::CommentAttachmentDraftRepo;
@@ -79,7 +81,7 @@ use atlas_api::{
         ActorDto, CommentAttachmentDto, CommentBacklinkParentDto, CommentBacklinkSourceDto,
         CommentDraftDto,
     },
-    pagination::{Cursor, Page, SearchCursor, SortKey},
+    pagination::{Cursor, Page, SearchCursor, SortKey, TaskListPageCursor, TaskListPageCursorKey},
 };
 use atlas_core::error::DomainError;
 use atlas_core::principal::ApiKeyId;
@@ -4938,7 +4940,7 @@ async fn enrich_workspace_activity_entries(
         ("label" = Option<String>, Query, description = "Filter by label (repeat for multiple)"),
         ("board_id" = Option<String>, Query, description = "Filter by board id"),
         ("sort" = Option<String>, Query, description = "Sort order: updated_at_desc (default), updated_at_asc, created_at_desc, created_at_asc, priority_desc, title_asc"),
-        ("cursor" = Option<String>, Query, description = "Pagination cursor (34-char base64url)"),
+        ("cursor" = Option<String>, Query, description = "Opaque pagination cursor; must be used with the sort it was issued for"),
         ("limit" = Option<u32>, Query, description = "Page size (max 200, default 50)"),
     ),
     responses(
@@ -4994,6 +4996,7 @@ pub(crate) async fn list_workspace_tasks(
             })
         })
         .transpose()?;
+    let effective_sort = sort.unwrap_or(TaskSort::UpdatedDesc);
 
     let priorities = q
         .priorities
@@ -5051,23 +5054,54 @@ pub(crate) async fn list_workspace_tasks(
         .cursor
         .as_deref()
         .map(|s| {
-            SearchCursor::decode(s).ok_or_else(|| ApiError::InvalidInput {
+            TaskListPageCursor::decode(s).ok_or_else(|| ApiError::InvalidInput {
                 message: "invalid cursor".to_string(),
             })
         })
         .transpose()?
-        .map(|sc| {
-            let micros = match sc.key {
-                SortKey::Updated(m) => m,
-                SortKey::Relevance(_) => {
-                    return Err(ApiError::InvalidInput {
-                        message: "cursor sort key is not compatible with task listing".to_string(),
-                    });
+        .map(|cursor| -> Result<TaskListCursor, ApiError> {
+            if cursor.key.sort_param() != effective_sort.as_param_str() {
+                return Err(ApiError::InvalidInput {
+                    message: "cursor does not match the requested sort order".to_string(),
+                });
+            }
+            let micros_to_timestamp =
+                |micros: i64| -> Result<chrono::DateTime<chrono::Utc>, ApiError> {
+                    chrono::DateTime::from_timestamp_micros(micros).ok_or_else(|| {
+                        ApiError::InvalidInput {
+                            message: "invalid cursor timestamp".to_string(),
+                        }
+                    })
+                };
+            let key = match cursor.key {
+                TaskListPageCursorKey::UpdatedDesc(micros) => {
+                    TaskListCursorKey::UpdatedDesc(micros_to_timestamp(micros)?)
                 }
+                TaskListPageCursorKey::UpdatedAsc(micros) => {
+                    TaskListCursorKey::UpdatedAsc(micros_to_timestamp(micros)?)
+                }
+                TaskListPageCursorKey::CreatedDesc(micros) => {
+                    TaskListCursorKey::CreatedDesc(micros_to_timestamp(micros)?)
+                }
+                TaskListPageCursorKey::CreatedAsc(micros) => {
+                    TaskListCursorKey::CreatedAsc(micros_to_timestamp(micros)?)
+                }
+                TaskListPageCursorKey::PriorityDesc(value) => {
+                    let priority = value
+                        .as_deref()
+                        .map(|raw| {
+                            raw.parse::<Priority>().map_err(|_| ApiError::InvalidInput {
+                                message: "invalid cursor".to_string(),
+                            })
+                        })
+                        .transpose()?;
+                    TaskListCursorKey::PriorityDesc(priority)
+                }
+                TaskListPageCursorKey::TitleAsc(title) => TaskListCursorKey::TitleAsc(title),
             };
-            Ok(atlas_acta::ports::boards_tasks::TaskListCursor {
-                sort_value: serde_json::Value::Number(micros.into()),
-                id: atlas_acta::ids::TaskId(sc.id),
+            Ok(TaskListCursor {
+                key,
+                id: TaskId(cursor.id),
             })
         })
         .transpose()?;
@@ -5096,9 +5130,26 @@ pub(crate) async fn list_workspace_tasks(
     }
 
     let next_cursor = if has_more {
-        tasks.last().map(|t| SearchCursor {
-            key: SortKey::Updated(t.updated_at.timestamp_micros()),
-            id: t.id.0,
+        tasks.last().map(|t| {
+            let key = match effective_sort {
+                TaskSort::UpdatedDesc => {
+                    TaskListPageCursorKey::UpdatedDesc(t.updated_at.timestamp_micros())
+                }
+                TaskSort::UpdatedAsc => {
+                    TaskListPageCursorKey::UpdatedAsc(t.updated_at.timestamp_micros())
+                }
+                TaskSort::CreatedDesc => {
+                    TaskListPageCursorKey::CreatedDesc(t.created_at.timestamp_micros())
+                }
+                TaskSort::CreatedAsc => {
+                    TaskListPageCursorKey::CreatedAsc(t.created_at.timestamp_micros())
+                }
+                TaskSort::PriorityDesc => {
+                    TaskListPageCursorKey::PriorityDesc(t.priority.map(|p| p.as_str().to_string()))
+                }
+                TaskSort::TitleAsc => TaskListPageCursorKey::TitleAsc(t.title.clone()),
+            };
+            TaskListPageCursor { key, id: t.id.0 }
         })
     } else {
         None
@@ -5134,7 +5185,11 @@ pub(crate) async fn list_workspace_tasks(
         })
         .collect();
 
-    Ok(Json(Page::new_search(dtos, next_cursor, has_more)))
+    Ok(Json(Page {
+        items: dtos,
+        next_cursor: next_cursor.map(|cursor| cursor.encode()),
+        has_more,
+    }))
 }
 
 /// Parses the raw query string for `GET /api/workspaces/{ws}/tasks`.
