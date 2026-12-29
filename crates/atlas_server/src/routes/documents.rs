@@ -70,7 +70,7 @@ use crate::{
             resolve_effective_role,
         },
         batch_authorization::{
-            BatchAuthorizationService, PgBatchAuthorizationSource, ProjectionSubject,
+            PROJECTION_AUTH_CHUNK_SIZE, ProjectionSubject, authorize_projection_subjects,
         },
         resolve_folder_ancestry,
     },
@@ -1200,62 +1200,106 @@ pub(crate) async fn list_backlinks(
         conn: (*state.db).clone(),
     };
 
-    let mut links = link_repo
+    let links = link_repo
         .backlinks(&ctx, auth.resource.0.id)
         .await
         .map_err(ApiError::Domain)?;
 
-    if let Some(cursor_uuid) = after_id
-        && let Some(pos) = links.iter().position(|l| l.id.0 == cursor_uuid)
-    {
-        links = links.into_iter().skip(pos + 1).collect();
+    let start = after_id
+        .and_then(|cursor| {
+            links
+                .iter()
+                .position(|link| link.id.0 == cursor)
+                .map(|position| position + 1)
+        })
+        .unwrap_or(0);
+    let mut remaining = links.into_iter().skip(start);
+    let mut page_entries: Vec<(uuid::Uuid, BacklinkDto)> = Vec::new();
+
+    while page_entries.len() <= limit as usize {
+        let chunk: Vec<_> = remaining
+            .by_ref()
+            .take(PROJECTION_AUTH_CHUNK_SIZE)
+            .collect();
+        if chunk.is_empty() {
+            break;
+        }
+
+        let source_ids = chunk
+            .iter()
+            .filter_map(|link| link.source_document_id.map(|id| id.0))
+            .collect::<Vec<_>>();
+        let subjects = source_ids
+            .iter()
+            .map(|id| ProjectionSubject::Document(*id))
+            .collect::<Vec<_>>();
+        let decisions =
+            authorize_projection_subjects(&state.db, auth.projection_context(), &subjects)
+                .await
+                .map_err(ApiError::Domain)?;
+        let allowed_source_ids: std::collections::HashSet<uuid::Uuid> = source_ids
+            .iter()
+            .copied()
+            .zip(decisions)
+            .filter_map(|(id, allowed)| allowed.then_some(id))
+            .collect();
+        let sources = if allowed_source_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            document::Entity::find()
+                .filter(document::Column::WorkspaceId.eq(ctx.workspace_id.0))
+                .filter(document::Column::DeletedAt.is_null())
+                .filter(
+                    document::Column::Id
+                        .is_in(allowed_source_ids.iter().copied().collect::<Vec<_>>()),
+                )
+                .all(&*state.db)
+                .await
+                .map_err(|error| ApiError::Internal {
+                    message: error.to_string(),
+                })?
+                .into_iter()
+                .map(|source| (source.id, source))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+
+        for link in chunk {
+            let Some(src_doc_id) = link.source_document_id else {
+                continue;
+            };
+            if !allowed_source_ids.contains(&src_doc_id.0) {
+                continue;
+            }
+            let Some(source_doc) = sources.get(&src_doc_id.0) else {
+                continue;
+            };
+
+            page_entries.push((
+                link.id.0,
+                BacklinkDto {
+                    source_document_id: src_doc_id.0,
+                    source_slug: source_doc.slug.clone(),
+                    source_title: source_doc.title.clone(),
+                    display_title: link.target_title,
+                    comment_source: None,
+                },
+            ));
+            if page_entries.len() > limit as usize {
+                break;
+            }
+        }
     }
 
-    let has_more = links.len() > limit as usize;
+    let has_more = page_entries.len() > limit as usize;
     if has_more {
-        links.truncate(limit as usize);
+        page_entries.truncate(limit as usize);
     }
-
     let next_cursor = if has_more {
-        links.last().map(|l| Cursor(l.id.0))
+        page_entries.last().map(|(id, _)| Cursor(*id))
     } else {
         None
     };
-
-    let source_ids = links
-        .iter()
-        .filter_map(|link| link.source_document_id.map(|id| id.0))
-        .collect::<Vec<_>>();
-    let sources = document::Entity::find()
-        .filter(document::Column::WorkspaceId.eq(ctx.workspace_id.0))
-        .filter(document::Column::DeletedAt.is_null())
-        .filter(document::Column::Id.is_in(source_ids))
-        .all(&*state.db)
-        .await
-        .map_err(|error| ApiError::Internal {
-            message: error.to_string(),
-        })?
-        .into_iter()
-        .map(|source| (source.id, source))
-        .collect::<std::collections::HashMap<_, _>>();
-
-    let mut dtos: Vec<BacklinkDto> = Vec::with_capacity(links.len());
-    for link in links {
-        let Some(src_doc_id) = link.source_document_id else {
-            continue;
-        };
-        let Some(source_doc) = sources.get(&src_doc_id.0) else {
-            continue;
-        };
-
-        dtos.push(BacklinkDto {
-            source_document_id: src_doc_id.0,
-            source_slug: source_doc.slug.clone(),
-            source_title: source_doc.title.clone(),
-            display_title: link.target_title,
-            comment_source: None,
-        });
-    }
+    let mut dtos: Vec<BacklinkDto> = page_entries.into_iter().map(|(_, dto)| dto).collect();
 
     let comment_links = PgCommentLinkRepo::new((*state.db).clone())
         .backlinks_for_target(&ctx, CommentLinkTarget::Document(auth.resource.0.id))
@@ -1265,14 +1309,9 @@ pub(crate) async fn list_backlinks(
         .iter()
         .map(|link| ProjectionSubject::SourceComment(link.comment_id.0))
         .collect::<Vec<_>>();
-    let decisions = if subjects.is_empty() {
-        Vec::new()
-    } else {
-        BatchAuthorizationService::new(PgBatchAuthorizationSource::new((*state.db).clone()))
-            .authorize(auth.projection_context(), &subjects)
-            .await
-            .map_err(ApiError::Domain)?
-    };
+    let decisions = authorize_projection_subjects(&state.db, auth.projection_context(), &subjects)
+        .await
+        .map_err(ApiError::Domain)?;
     for (link, allowed) in comment_links.into_iter().zip(decisions) {
         if !allowed {
             continue;

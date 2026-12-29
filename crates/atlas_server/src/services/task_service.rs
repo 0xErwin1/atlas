@@ -506,6 +506,8 @@ impl TaskService {
         )
         .await?;
 
+        enqueue_task_and_its_parent_in(&txn, ctx, id).await?;
+
         txn.commit().await.map_err(db_err)?;
         Ok(moved)
     }
@@ -785,7 +787,7 @@ impl TaskService {
         )
         .await?;
 
-        PgSearchIndexQueueRepo::enqueue_task_in(&txn, ctx.workspace_id, task_id).await?;
+        enqueue_task_and_its_parent_in(&txn, ctx, task_id).await?;
 
         txn.commit().await.map_err(db_err)?;
         Ok(item)
@@ -815,7 +817,7 @@ impl TaskService {
         )
         .await?;
 
-        PgSearchIndexQueueRepo::enqueue_task_in(&txn, ctx.workspace_id, task_id).await?;
+        enqueue_task_and_its_parent_in(&txn, ctx, task_id).await?;
 
         txn.commit().await.map_err(db_err)?;
         Ok(item)
@@ -844,7 +846,7 @@ impl TaskService {
         )
         .await?;
 
-        PgSearchIndexQueueRepo::enqueue_task_in(&txn, ctx.workspace_id, task_id).await?;
+        enqueue_task_and_its_parent_in(&txn, ctx, task_id).await?;
 
         txn.commit().await.map_err(db_err)?;
         Ok(())
@@ -1125,6 +1127,30 @@ async fn live_task_in(
             entity: "task",
             id: id.0,
         })
+}
+
+/// Enqueues the task and, when it is a sub-task, its parent: a sub-task's text
+/// and checklist are part of the parent's indexed aggregate.
+async fn enqueue_task_and_its_parent_in(
+    conn: &impl ConnectionTrait,
+    ctx: &WorkspaceCtx,
+    task_id: TaskId,
+) -> Result<(), DomainError> {
+    PgSearchIndexQueueRepo::enqueue_task_in(conn, ctx.workspace_id, task_id).await?;
+
+    let parent_id = task::Entity::find_by_id(task_id.0)
+        .filter(task::Column::WorkspaceId.eq(ctx.workspace_id.0))
+        .one(conn)
+        .await
+        .map_err(db_err)?
+        .and_then(|row| row.parent_task_id)
+        .map(TaskId);
+
+    if let Some(parent_id) = parent_id {
+        PgSearchIndexQueueRepo::enqueue_task_in(conn, ctx.workspace_id, parent_id).await?;
+    }
+
+    Ok(())
 }
 
 /// Maximum parent links walked when checking for a cycle. Deep enough for any

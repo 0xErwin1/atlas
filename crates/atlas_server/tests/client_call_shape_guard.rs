@@ -765,6 +765,7 @@ const ATLAS_SERVER_TEST_PINS: &[(&str, usize)] = &[
     ("api_audit_read.rs", 0),
     ("api_audit_writes.rs", 0),
     ("api_auth.rs", 0),
+    ("api_backlink_visibility.rs", 0),
     ("api_automation_rules.rs", 0),
     ("api_boards_tasks.rs", 0),
     ("api_capability_sweep.rs", 0),
@@ -841,6 +842,7 @@ const ATLAS_SERVER_TEST_PINS: &[(&str, usize)] = &[
     ("api_webhooks.rs", 0),
     ("api_workspace_activity.rs", 0),
     ("api_workspace_attachments.rs", 0),
+    ("api_workspace_task_visibility.rs", 0),
     ("api_workspace_tasks.rs", 0),
     ("api_workspaces.rs", 0),
     ("app_state.rs", 0),
@@ -903,6 +905,7 @@ const ATLAS_SERVER_TEST_PINS: &[(&str, usize)] = &[
     ("purge_audit_string_guard.rs", 0),
     ("rate_limit_field_pin.rs", 0),
     ("recoverable_deletion_migration.rs", 0),
+    ("related_title_leaks_migration.rs", 0),
     ("reg5_idempotent_rule_conformance.rs", 0),
     ("reg5_registry_build.rs", 0),
     ("registry_provider_catalog.rs", 0),
@@ -915,6 +918,7 @@ const ATLAS_SERVER_TEST_PINS: &[(&str, usize)] = &[
     ("semantic_index_pipeline.rs", 0),
     ("semantic_search_migration.rs", 0),
     ("semantic_search_repo.rs", 0),
+    ("semantic_subtask_visibility.rs", 0),
     ("shutdown_drain.rs", 0),
     ("span_fields.rs", 0),
     ("startup_gate.rs", 0),
@@ -1812,9 +1816,9 @@ fn api_events_stream_namespaced_sites_match_their_declared_home() {
 
     assert_eq!(
         sites.len(),
-        6,
-        "expected 6 namespaced sites in crates/atlas_server/tests/api_events_stream.rs (PR11c; \
-         one of the file's 7 flat-call-shaped sites is PgBoardRepo::create_board, never migrated), \
+        17,
+        "expected 17 namespaced sites in crates/atlas_server/tests/api_events_stream.rs (PR11c; \
+         one of the file's 18 flat-call-shaped sites is PgBoardRepo::create_board, never migrated), \
          found: {sites:?}"
     );
 

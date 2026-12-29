@@ -297,7 +297,7 @@ async fn batch_authorization_denies_revoked_fresh_api_key_facts() {
 }
 
 #[tokio::test]
-async fn batch_authorization_rejects_conflicting_fresh_grants() {
+async fn batch_authorization_combines_repeated_fresh_grants_like_single_resource_resolution() {
     let document = DocumentId(Uuid::now_v7());
     let source = TestSource::with_facts(vec![workspace_fact(0, SubjectFamily::Documents)]);
     source.set_principal_facts(PrincipalFacts::active_user(
@@ -308,12 +308,12 @@ async fn batch_authorization_rejects_conflicting_fresh_grants() {
         ],
     ));
 
-    let error = BatchAuthorizationService::new(source)
+    let decisions = BatchAuthorizationService::new(source)
         .authorize(&user_context(), &[ProjectionSubject::Document(document.0)])
         .await
-        .unwrap_err();
+        .expect("repeated grants on one resource combine instead of failing");
 
-    assert!(matches!(error, DomainError::Internal { .. }));
+    assert_eq!(decisions, vec![true]);
 }
 
 #[derive(Clone)]

@@ -37,6 +37,7 @@ use axum::{
 };
 use futures::Stream;
 use sea_orm::DatabaseConnection;
+use serde::Deserialize;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -57,6 +58,7 @@ use crate::{
     authz::{
         authorized::{
             ReadScopeSet, build_board_chain, build_document_chain, resolve_effective_role,
+            resolve_folder_ancestry,
         },
         extractors::WorkspaceAccess,
         policy::{ChainSegment, ResourceChain},
@@ -130,9 +132,24 @@ struct ConnectionState {
     /// connection's lifetime, so it is deliberately not part of the TTL-refreshed
     /// `decisions` cache below.
     read_scopes: Option<ReadScopeSet>,
-    /// Cache of per-resource authorization decisions, keyed by the resolved
-    /// resource id (board or project) with the instant the decision was made.
-    decisions: HashMap<Uuid, (bool, Instant)>,
+    /// Cache of per-resource authorization decisions, keyed by resource kind,
+    /// resource id, and deletion state with the instant the decision was made.
+    decisions: HashMap<EventDecisionKey, (bool, Instant)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum EventResourceKind {
+    Document,
+    Folder,
+    Board,
+    Project,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EventDecisionKey {
+    kind: EventResourceKind,
+    id: Uuid,
+    is_deletion: bool,
 }
 
 /// Builds the SSE event stream from the connection's broadcast receiver.
@@ -167,11 +184,49 @@ fn event_stream(state: ConnectionState) -> impl Stream<Item = Result<Event, Infa
     })
 }
 
+/// The document and folder ids an event names.
+///
+/// Presence events already carry `document_id` on the `LiveEvent`. Outbox-sourced
+/// events carry it inside the envelope's `data` object, so the id is read from
+/// the payload here rather than by widening the stored schema.
+fn event_resource_ids(event: &LiveEvent) -> (Option<Uuid>, Option<Uuid>) {
+    #[derive(Deserialize)]
+    struct PayloadIds {
+        #[serde(default)]
+        data: Option<DataIds>,
+    }
+
+    #[derive(Deserialize)]
+    struct DataIds {
+        #[serde(default)]
+        document_id: Option<Uuid>,
+        #[serde(default)]
+        folder_id: Option<Uuid>,
+    }
+
+    let data = serde_json::from_str::<PayloadIds>(&event.payload)
+        .ok()
+        .and_then(|payload| payload.data);
+
+    let document_id = event
+        .document_id
+        .or_else(|| data.as_ref().and_then(|ids| ids.document_id));
+    let folder_id = data.and_then(|ids| ids.folder_id);
+
+    (document_id, folder_id)
+}
+
+fn event_is_deletion(event: &LiveEvent) -> bool {
+    event.event_type.ends_with(".deleted")
+}
+
 /// Decides whether `event` may be forwarded to this connection's principal,
 /// consulting and refreshing the per-resource decision cache.
 ///
-/// A workspace-level event (no board or project scope) is always forwarded: the
-/// connect gate already proved the principal has workspace access.
+/// A workspace-level event that names no resource is always forwarded: the
+/// connect gate already proved the principal has workspace access. An event
+/// naming a document, folder, board or project is resolved through that
+/// resource's own permission chain and fails closed when it cannot be resolved.
 async fn authorize_event(state: &mut ConnectionState, event: &LiveEvent) -> bool {
     // Capability pre-filter: an agent only receives events for families it holds
     // `{family}:read` on. Applied before the role check and only for a scoped
@@ -182,23 +237,52 @@ async fn authorize_event(state: &mut ConnectionState, event: &LiveEvent) -> bool
         return false;
     }
 
-    // Most-specific resource first: a document-scoped event (presence on a document)
-    // is gated by its own per-document chain, never by the coarser board/project.
-    let Some(resource_id) = event.document_id.or(event.board_id).or(event.project_id) else {
+    // Most-specific resource first: a document- or folder-scoped event is gated
+    // by its own chain, never by the coarser board/project routing.
+    let Some(key) = event_decision_key(event) else {
         return true;
     };
 
-    if let Some((allowed, decided_at)) = state.decisions.get(&resource_id)
+    if let Some((allowed, decided_at)) = state.decisions.get(&key)
         && decided_at.elapsed() < DECISION_TTL
     {
         return *allowed;
     }
 
     let allowed = resolve_event_access(state, event).await;
-    state
-        .decisions
-        .insert(resource_id, (allowed, Instant::now()));
+    state.decisions.insert(key, (allowed, Instant::now()));
     allowed
+}
+
+fn event_decision_key(event: &LiveEvent) -> Option<EventDecisionKey> {
+    let (document_id, folder_id) = event_resource_ids(event);
+    let is_deletion = event_is_deletion(event);
+    if let Some(id) = document_id {
+        return Some(EventDecisionKey {
+            kind: EventResourceKind::Document,
+            id,
+            is_deletion,
+        });
+    }
+    if let Some(id) = folder_id {
+        return Some(EventDecisionKey {
+            kind: EventResourceKind::Folder,
+            id,
+            is_deletion,
+        });
+    }
+    if let Some(id) = event.board_id {
+        return Some(EventDecisionKey {
+            kind: EventResourceKind::Board,
+            id,
+            is_deletion,
+        });
+    }
+    event.project_id.map(|id| EventDecisionKey {
+        kind: EventResourceKind::Project,
+        id,
+        is_deletion,
+    })
 }
 
 /// The capability family that gates an event's `event_type` for API-key
@@ -292,19 +376,26 @@ async fn resolve_event_access(state: &ConnectionState, event: &LiveEvent) -> boo
 /// Builds the permission chain for the event's most-specific resource, reusing
 /// the same chain builders the request extractors use.
 ///
+/// Document and folder events resolve through the document or folder they name,
+/// including outbox-sourced project-less events whose id lives in the payload.
 /// Board-scoped events resolve against the `board → project → workspace` chain.
-/// Because the chain is built from the event's routing ids (not a fresh existence
-/// check), a `*.deleted` event whose resource row is already soft-deleted still
-/// resolves against the surviving parent scope — so a principal learns of a
-/// deletion they could previously see, without leaking one they could not.
-/// Returns `Ok(None)` when the scope cannot be resolved (the event is skipped).
+/// A `*.deleted` event still resolves through its soft-deleted resource so a
+/// principal who could see it learns of the deletion, without leaking one they
+/// could not. Returns `Ok(None)` when the scope cannot be resolved (fail closed).
 async fn build_event_chain(
     db: &DatabaseConnection,
     workspace: &Workspace,
     event: &LiveEvent,
 ) -> Result<Option<ResourceChain>, ApiError> {
-    if let Some(document_uuid) = event.document_id {
-        return build_document_event_chain(db, workspace, document_uuid).await;
+    let allow_deleted = event_is_deletion(event);
+    let (document_id, folder_id) = event_resource_ids(event);
+
+    if let Some(document_uuid) = document_id {
+        return build_document_event_chain(db, workspace, document_uuid, allow_deleted).await;
+    }
+
+    if let Some(folder_uuid) = folder_id {
+        return build_folder_event_chain(db, workspace, folder_uuid, allow_deleted).await;
     }
 
     if let Some(board_uuid) = event.board_id {
@@ -312,7 +403,7 @@ async fn build_event_chain(
 
         let project_id = match event.project_id {
             Some(project_uuid) => ProjectId(project_uuid),
-            None => match load_board_project(db, workspace, board_id).await? {
+            None => match load_board_project(db, workspace, board_id, allow_deleted).await? {
                 Some(project_id) => project_id,
                 None => return Ok(None),
             },
@@ -329,52 +420,59 @@ async fn build_event_chain(
     Ok(None)
 }
 
-/// Looks up the surviving (non-deleted) board's project, used for board-scoped
-/// events whose routing omits the project id (e.g. `column.deleted`).
+/// Looks up the board's project, used for board-scoped events whose routing
+/// omits the project id (e.g. `column.deleted`). A deletion may follow the
+/// board's own, so it also reads a soft-deleted board.
 async fn load_board_project(
     db: &DatabaseConnection,
     workspace: &Workspace,
     board_id: BoardId,
+    allow_deleted: bool,
 ) -> Result<Option<ProjectId>, ApiError> {
     use atlas_acta_postgres::entities::boards_tasks::board;
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
-    let row = board::Entity::find_by_id(board_id.0)
-        .filter(board::Column::WorkspaceId.eq(workspace.id.0))
-        .filter(board::Column::DeletedAt.is_null())
-        .one(db)
-        .await
-        .map_err(|e| ApiError::Internal {
-            message: e.to_string(),
-        })?;
+    let mut query =
+        board::Entity::find_by_id(board_id.0).filter(board::Column::WorkspaceId.eq(workspace.id.0));
+    if !allow_deleted {
+        query = query.filter(board::Column::DeletedAt.is_null());
+    }
+
+    let row = query.one(db).await.map_err(|e| ApiError::Internal {
+        message: e.to_string(),
+    })?;
 
     Ok(row.map(|r| ProjectId(r.project_id)))
 }
 
 /// Builds the full `document → folder ancestry → project → workspace` chain for a
 /// document-scoped event, reusing the same builder the document request extractors
-/// use so presence visibility exactly equals document view access.
+/// use so event visibility exactly equals document view access.
 ///
 /// The document is re-loaded from its id (the event carries no folder/project
 /// routing) so its folder ancestry and effective project are resolved fresh.
-/// Returns `Ok(None)` when the document is absent (deleted or cross-tenant), which
-/// fails the event closed.
+/// A `*.deleted` event may load the soft-deleted row so whoever could open the
+/// document still receives its deletion; other events require the live row.
+/// Returns `Ok(None)` when the document is absent (cross-tenant or unresolvable),
+/// which fails the event closed.
 async fn build_document_event_chain(
     db: &DatabaseConnection,
     workspace: &Workspace,
     document_uuid: Uuid,
+    allow_deleted: bool,
 ) -> Result<Option<ResourceChain>, ApiError> {
     use atlas_acta_postgres::entities::documents::{document, document_from};
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
-    let row = document::Entity::find_by_id(document_uuid)
-        .filter(document::Column::WorkspaceId.eq(workspace.id.0))
-        .filter(document::Column::DeletedAt.is_null())
-        .one(db)
-        .await
-        .map_err(|e| ApiError::Internal {
-            message: e.to_string(),
-        })?;
+    let mut query = document::Entity::find_by_id(document_uuid)
+        .filter(document::Column::WorkspaceId.eq(workspace.id.0));
+    if !allow_deleted {
+        query = query.filter(document::Column::DeletedAt.is_null());
+    }
+
+    let row = query.one(db).await.map_err(|e| ApiError::Internal {
+        message: e.to_string(),
+    })?;
 
     let Some(row) = row else {
         return Ok(None);
@@ -384,6 +482,86 @@ async fn build_document_event_chain(
     let chain = build_document_chain(db, workspace, &doc).await?;
 
     Ok(Some(chain))
+}
+
+/// Folders the permission resolver reads above a leaf folder.
+const MAX_FOLDER_ANCESTORS: usize = 31;
+
+/// Builds the `folder ancestry → project → workspace` chain for a folder-scoped
+/// event. The folder itself is always the first segment so a grant on it (or a
+/// project visibility) admits a deletion event after the row is soft-deleted;
+/// non-deleted events require the leaf row to be live.
+async fn build_folder_event_chain(
+    db: &DatabaseConnection,
+    workspace: &Workspace,
+    folder_uuid: Uuid,
+    allow_deleted: bool,
+) -> Result<Option<ResourceChain>, ApiError> {
+    use atlas_acta_postgres::entities::workspace_core::{folder, folder_from};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let mut query = folder::Entity::find_by_id(folder_uuid)
+        .filter(folder::Column::WorkspaceId.eq(workspace.id.0));
+    if !allow_deleted {
+        query = query.filter(folder::Column::DeletedAt.is_null());
+    }
+
+    let row = query.one(db).await.map_err(|e| ApiError::Internal {
+        message: e.to_string(),
+    })?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let leaf = folder_from(row);
+    let mut segments = vec![ChainSegment {
+        resource: ResourceRef::Folder(leaf.id),
+        visibility: None,
+    }];
+
+    // The resolver's chain counts the leaf in its depth bound; loading the leaf
+    // apart admits a deleted one, so its ancestry is cut one level shorter.
+    let mut ancestors = match leaf.parent_folder_id {
+        Some(parent_id) => resolve_folder_ancestry(db, workspace.id, parent_id).await?,
+        None => Vec::new(),
+    };
+    ancestors.truncate(MAX_FOLDER_ANCESTORS);
+    let effective_project_id = ancestors
+        .last()
+        .map_or(leaf.project_id, |root| root.project_id);
+    segments.extend(ancestors.into_iter().map(|folder| ChainSegment {
+        resource: ResourceRef::Folder(folder.id),
+        visibility: None,
+    }));
+
+    if let Some(project_id) = effective_project_id {
+        let repo = PgProjectRepo { conn: db.clone() };
+        let ctx = WorkspaceCtx::new(
+            workspace.id,
+            Actor::User(atlas_acta::actor::UserAttributionId(UserId::new().0)),
+        );
+        let project = repo
+            .find(&ctx, project_id)
+            .await
+            .map_err(|e| ApiError::Internal {
+                message: e.to_string(),
+            })?;
+
+        if let Some(p) = project {
+            segments.push(ChainSegment {
+                resource: ResourceRef::Project(project_id),
+                visibility: Some(p.visibility.clone()),
+            });
+        }
+    }
+
+    segments.push(ChainSegment {
+        resource: ResourceRef::Workspace,
+        visibility: None,
+    });
+
+    Ok(Some(ResourceChain { segments }))
 }
 
 /// Builds the `project → workspace` chain for a project-scoped event, carrying

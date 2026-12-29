@@ -315,7 +315,14 @@ async fn direct_list_visibility() {
     );
     assert!(
         db.task_repo()
-            .list_by_workspace_filtered(&ctx, &TaskViewFilters::default(), None, 50)
+            .list_by_workspace_filtered(
+                &ctx,
+                &Principal::User(user.id),
+                false,
+                &TaskViewFilters::default(),
+                None,
+                50,
+            )
             .await
             .expect("list workspace tasks")
             .is_empty()
@@ -403,7 +410,14 @@ async fn direct_list_visibility() {
     );
     assert!(
         db.task_repo()
-            .list_by_workspace_filtered(&ctx, &TaskViewFilters::default(), None, 50)
+            .list_by_workspace_filtered(
+                &ctx,
+                &Principal::User(user.id),
+                false,
+                &TaskViewFilters::default(),
+                None,
+                50,
+            )
             .await
             .expect("list workspace tasks")
             .is_empty()

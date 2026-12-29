@@ -63,6 +63,7 @@ use atlas_acta::ports::boards_tasks::WorkspaceActivityScope;
 use atlas_core::error::DomainError;
 use atlas_core::position;
 use atlas_core::principal::ApiKeyId;
+use atlas_core::principal::Principal;
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
@@ -81,7 +82,12 @@ use crate::live_ancestors::{
     live_project, live_task_ancestor_chain, live_task_chain,
 };
 use crate::repos::outbox::PgOutboxRepo;
+use crate::repos::search::{principal_bind_id, task_open_permission};
 use atlas_postgres::db_err;
+
+/// The join [`task_open_permission`] reads as `p`, with `$1` the workspace.
+const OPEN_TASK_PROJECT_JOIN: &str = "LEFT JOIN acta.projects p
+   ON p.id = t.project_id AND p.workspace_id = $1 AND p.deleted_at IS NULL";
 
 pub use atlas_acta::ports::boards_tasks::BoardRepo;
 pub use atlas_acta::ports::boards_tasks::TaskActivityRepo;
@@ -1166,23 +1172,44 @@ impl TaskRepo for PgTaskRepo {
     async fn list_children(
         &self,
         ctx: &WorkspaceCtx,
+        principal: &Principal,
+        bypass: bool,
         parent_task_id: TaskId,
     ) -> Result<Vec<Task>, DomainError> {
-        task::Entity::find()
-            .filter(task::Column::WorkspaceId.eq(ctx.workspace_id.0))
-            .filter(task::Column::ParentTaskId.eq(parent_task_id.0))
-            .filter(task::Column::DeletedAt.is_null())
-            .filter(live_board_chain("tasks.board_id"))
-            .order_by_asc(task::Column::PositionKey)
-            .all(&self.conn)
-            .await
-            .map(|rows| rows.into_iter().map(task_from).collect())
-            .map_err(db_err)
+        let sql = format!(
+            "SELECT t.*
+             FROM acta.tasks t
+             {OPEN_TASK_PROJECT_JOIN}
+             WHERE t.workspace_id = $1
+               AND t.parent_task_id = $3
+               AND t.deleted_at IS NULL
+               AND {task_board_live}
+               AND ({permission})
+             ORDER BY t.position_key ASC",
+            task_board_live = board_chain_is_live_sql("t.board_id"),
+            permission = task_open_permission(principal, bypass),
+        );
+
+        task::Model::find_by_statement(Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            sql,
+            [
+                ctx.workspace_id.0.into(),
+                principal_bind_id(principal).into(),
+                parent_task_id.0.into(),
+            ],
+        ))
+        .all(&self.conn)
+        .await
+        .map(|rows| rows.into_iter().map(task_from).collect())
+        .map_err(db_err)
     }
 
     async fn count_children_for_parents(
         &self,
         ctx: &WorkspaceCtx,
+        principal: &Principal,
+        bypass: bool,
         parent_task_ids: &[TaskId],
     ) -> Result<Vec<(TaskId, i64)>, DomainError> {
         if parent_task_ids.is_empty() {
@@ -1195,12 +1222,13 @@ impl TaskRepo for PgTaskRepo {
             child_count: i64,
         }
 
-        let mut values: Vec<sea_orm::Value> = Vec::new();
+        // $1 — workspace_id, $2 — principal id, read by the permission predicate
+        let mut values: Vec<sea_orm::Value> = vec![
+            ctx.workspace_id.0.into(),
+            principal_bind_id(principal).into(),
+        ];
 
-        // $1 — workspace_id
-        values.push(ctx.workspace_id.0.into());
-
-        // $2..$N — parent_task_id IN list
+        // $3..$N — parent_task_id IN list
         let placeholders: String = parent_task_ids
             .iter()
             .map(|id| {
@@ -1213,12 +1241,15 @@ impl TaskRepo for PgTaskRepo {
         let sql = format!(
             "SELECT t.parent_task_id AS parent_task_id, count(*) AS child_count
              FROM acta.tasks t
+             {OPEN_TASK_PROJECT_JOIN}
              WHERE t.workspace_id = $1
                 AND t.parent_task_id IN ({placeholders})
                 AND t.deleted_at IS NULL
                 AND {task_board_live}
+                AND ({permission})
               GROUP BY t.parent_task_id",
             task_board_live = board_chain_is_live_sql("t.board_id"),
+            permission = task_open_permission(principal, bypass),
         );
 
         let rows = ChildCountRow::find_by_statement(Statement::from_sql_and_values(
@@ -1294,6 +1325,8 @@ impl TaskRepo for PgTaskRepo {
     async fn list_by_workspace_filtered(
         &self,
         ctx: &WorkspaceCtx,
+        principal: &Principal,
+        bypass: bool,
         filters: &TaskViewFilters,
         after: Option<TaskListCursor>,
         limit: u64,
@@ -1304,6 +1337,9 @@ impl TaskRepo for PgTaskRepo {
 
         // $1 — workspace_id (always-on predicate)
         values.push(ctx.workspace_id.0.into());
+
+        // $2 — principal id, read by the permission predicate
+        values.push(principal_bind_id(principal).into());
 
         let mut clauses: Vec<String> = Vec::new();
 
@@ -1466,16 +1502,19 @@ impl TaskRepo for PgTaskRepo {
             r#"
             SELECT t.*
             FROM acta.tasks t
+            {OPEN_TASK_PROJECT_JOIN}
             WHERE t.workspace_id = $1
               AND t.parent_task_id IS NULL
               AND t.deleted_at IS NULL
               AND {task_board_live}
+              AND ({permission})
               {extra_where}
               {cursor_cond}
             {order_clause}
             LIMIT ${limit_param}
             "#,
             task_board_live = board_chain_is_live_sql("t.board_id"),
+            permission = task_open_permission(principal, bypass),
         );
 
         task::Model::find_by_statement(Statement::from_sql_and_values(

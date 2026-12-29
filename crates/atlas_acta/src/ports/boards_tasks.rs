@@ -13,6 +13,7 @@ use crate::{
     },
 };
 use async_trait::async_trait;
+use atlas_core::principal::Principal;
 use chrono::{DateTime, Utc};
 
 /// Resolved access scope for workspace activity queries.
@@ -225,21 +226,28 @@ pub trait TaskRepo: Send + Sync {
     ) -> Result<Vec<Task>, DomainError>;
 
     /// Lists the sub-tasks (children) of `parent_task_id`, ordered by position.
-    /// Sub-tasks are full tasks excluded from the board listings.
+    /// Sub-tasks are full tasks excluded from the board listings. Only those
+    /// `principal` can open are returned; `bypass` marks a root or system admin
+    /// user.
     async fn list_children(
         &self,
         ctx: &WorkspaceCtx,
+        principal: &Principal,
+        bypass: bool,
         parent_task_id: TaskId,
     ) -> Result<Vec<Task>, DomainError>;
 
     /// Counts the direct sub-tasks of each given parent in a single query.
     ///
     /// Mirrors `list_children`'s predicates (workspace-scoped, `deleted_at IS
-    /// NULL`) so the count matches what a sub-task listing would return. Parents
-    /// with no children are omitted from the result; callers default those to 0.
+    /// NULL`, openable by `principal`) so the count matches what a sub-task
+    /// listing would return. Parents with no such children are omitted from the
+    /// result; callers default those to 0.
     async fn count_children_for_parents(
         &self,
         ctx: &WorkspaceCtx,
+        principal: &Principal,
+        bypass: bool,
         parent_task_ids: &[TaskId],
     ) -> Result<Vec<(TaskId, i64)>, DomainError>;
 
@@ -278,9 +286,13 @@ pub trait TaskRepo: Send + Sync {
     /// - `workspace_id = ctx.workspace_id`
     /// - `parent_task_id IS NULL` (top-level only)
     /// - `deleted_at IS NULL`
+    /// - `principal` can open the task; `bypass` marks a root or system admin
+    ///   user
     async fn list_by_workspace_filtered(
         &self,
         ctx: &WorkspaceCtx,
+        principal: &Principal,
+        bypass: bool,
         filters: &TaskViewFilters,
         after: Option<TaskListCursor>,
         limit: u64,
