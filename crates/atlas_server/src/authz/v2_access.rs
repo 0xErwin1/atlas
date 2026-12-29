@@ -210,8 +210,8 @@ async fn upgrade_role_if_legacy<C: ConnectionTrait>(
     Ok(())
 }
 
-/// Brings one membership role row up to date at startup, in one transaction.
-/// The two rows are locked `FOR UPDATE`, so concurrent server starts settle on
+/// Brings both membership role rows up to date at startup, in one transaction.
+/// They are locked `FOR UPDATE`, so concurrent server starts settle on
 /// the same result, and a row whose actions are exactly the pre-exception set
 /// is upgraded once; any other reserved-name row is left as it is and logged.
 pub async fn upgrade_membership_roles(

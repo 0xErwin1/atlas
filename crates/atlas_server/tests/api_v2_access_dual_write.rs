@@ -2005,10 +2005,11 @@ async fn owners_and_admins_share_through_v2_grants_within_their_authority() {
             },
         })
         .await
-        .expect_err("a membership role grant is refused on the grants route");
-    assert_membership_grant_reserved(
-        reserved_grant,
-        "an admin cannot grant the owner membership role",
+        .expect_err("an admin cannot grant the owner membership role");
+    assert_eq!(
+        forbidden_status(reserved_grant),
+        403,
+        "the owner role is beyond an admin's own authority"
     );
 
     let personal = owner
@@ -2685,6 +2686,73 @@ async fn a_failed_twin_revoke_keeps_the_v1_grant() {
         .expect("list");
     assert_eq!(listed.len(), 1);
     assert_eq!(grants_on(&db, &workspace_target(ws.id.0)).await, before);
+
+    db.teardown().await;
+}
+
+/// A caller without authority who tries to grant a membership role gets the
+/// ordinary audited 403, not the 422 reserved for callers who may delegate.
+#[tokio::test]
+async fn an_unauthorized_membership_role_grant_is_an_audited_403() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, _) = login_user(&server, &db, "audit-owner").await;
+    let ws = owner
+        .acta()
+        .create_workspace("Audited Refusal")
+        .await
+        .expect("create workspace");
+    let (member, member_user) = login_user(&server, &db, "audit-member").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, member_user.id.0, "member")
+        .await
+        .expect("add member");
+    let (foreign, _) = login_user(&server, &db, "audit-foreign").await;
+    let secret = owner
+        .custos()
+        .create_personal_api_key(CreatePersonalApiKeyRequest {
+            name: "audit-personal".to_string(),
+            r#type: None,
+            expires_at: None,
+            initial_grant: None,
+            scopes: None,
+        })
+        .await
+        .expect("create personal key")
+        .secret;
+    let keyed = server.client().with_token(secret);
+    let role_id = owner_role(&db).await.expect("owner role").id;
+    let target = workspace_target(ws.id);
+    let before = grants_on(&db, &target).await;
+
+    for (client, context) in [
+        (&member, "a plain member"),
+        (&foreign, "a non-member"),
+        (&keyed, "a personal key"),
+    ] {
+        let audited = grant_audit_count(&db).await;
+        let refused = client
+            .custos()
+            .create_grant_v2(CreateGrantV2Request {
+                subject: SubjectDto::Principal {
+                    id: uuid::Uuid::now_v7(),
+                },
+                target: TargetDto::Ref {
+                    value: target.clone(),
+                },
+                authority: AuthorityDto::Custom { role_id },
+            })
+            .await
+            .expect_err(context);
+        assert_eq!(forbidden_status(refused), 403, "{context}");
+        assert_eq!(
+            grant_audit_count(&db).await,
+            audited + 1,
+            "{context}: the refusal writes one grant.denied row"
+        );
+    }
+    assert_eq!(grants_on(&db, &target).await, before);
 
     db.teardown().await;
 }
