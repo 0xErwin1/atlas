@@ -17,7 +17,7 @@ use sea_orm::{DatabaseConnection, FromQueryResult};
 use crate::live_ancestors::{
     board_chain_is_live_sql, folder_chain_is_live_sql, project_is_live_sql,
 };
-use crate::visibility_sql::{VisibleKind, predicate_to_sql};
+use crate::visibility_sql::{VisibleKind, liveness_sql, predicate_to_sql};
 use atlas_postgres::db_err;
 
 pub struct PgSearchRepo {
@@ -466,8 +466,13 @@ fn build_doc_arm(
     let project_filter_subquery = ctx.project_filter_subquery;
     let updated_after_cond = ctx.updated_after_cond;
     let updated_before_cond = ctx.updated_before_cond;
-    let live_project = project_is_live_sql("d.project_id");
-    let live_folder = folder_chain_is_live_sql("d.folder_id");
+    let (live_project, live_folder) = match ctx.permission {
+        ArmPermission::V1 { .. } => (
+            project_is_live_sql("d.project_id"),
+            folder_chain_is_live_sql("d.folder_id"),
+        ),
+        ArmPermission::V2 { .. } => (liveness_sql(VisibleKind::Document, "d"), "TRUE".to_string()),
+    };
 
     format!(
         r#"SELECT
@@ -861,7 +866,10 @@ fn build_task_arm(
     let project_filter_subquery = ctx.project_filter_subquery;
     let updated_after_cond = ctx.updated_after_cond;
     let updated_before_cond = ctx.updated_before_cond;
-    let live_board = board_chain_is_live_sql("t.board_id");
+    let live_board = match ctx.permission {
+        ArmPermission::V1 { .. } => board_chain_is_live_sql("t.board_id"),
+        ArmPermission::V2 { .. } => liveness_sql(VisibleKind::Task, "t"),
+    };
 
     format!(
         r#"SELECT

@@ -14,7 +14,7 @@ use crate::ports::authorize::{
     AuthorizationFactsStore, DeclaredSet, GroupMembershipSource, ProductScope,
 };
 use atlas_core::capabilities::{CapabilityError, ResourceExistence};
-use atlas_core::ids::{PrincipalSetId, ResourcePath, ResourceRef};
+use atlas_core::ids::{PrincipalId as CorePrincipalId, PrincipalSetId, ResourcePath, ResourceRef};
 
 /// What the provider reported for one target.
 pub(super) struct TargetFacts {
@@ -195,13 +195,12 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
     ///
     /// Group memberships come from the membership source; groups the rows
     /// name that the actor is not in are confirmed nonmembers. Principal
-    /// sets are resolved through the owning provider's `members_of` only for
-    /// sets the rows name; an unresolvable set stays nonmember (GRANT-7).
-    /// Those calls run one after another, each under the provider timeout,
-    /// so a request naming `n` sets can wait up to `n` timeouts; a failing
-    /// or timed-out set never stops the remaining ones from resolving.
-    /// A membership source or store failure fails closed, and a stored row
-    /// that no longer resolves against the catalog is inconsistent.
+    /// sets are resolved only for sets the rows name, in one batch call per
+    /// product under the provider timeout; an unknown set stays nonmember
+    /// (GRANT-7), while a provider failure or timeout fails closed with
+    /// `FactsUnavailable`. A membership source or store failure fails
+    /// closed, and a stored row that no longer resolves against the catalog
+    /// is inconsistent.
     pub(super) async fn load_facts(
         &self,
         actor: PrincipalId,
@@ -251,8 +250,8 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
             membership.set_group(group, state);
         }
 
-        for set in referenced_sets(&subjects) {
-            let state = self.set_membership(actor, &set).await;
+        let sets = referenced_sets(&subjects);
+        for (set, state) in self.resolve_set_memberships(actor, sets).await? {
             membership.set_principal_set(set, state);
         }
 
@@ -279,28 +278,67 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
             .collect()
     }
 
-    /// The actor's membership in `set`, from the provider owning the set's
-    /// scope. Provider identities are compared with the actor's id as
-    /// canonical lowercase hyphenated UUID text; any other spelling leaves
-    /// the actor a nonmember, so a deny addressed to the set would not
-    /// reach it.
-    async fn set_membership(&self, actor: PrincipalId, set: &PrincipalSetId) -> Membership {
-        let Some(provider) = self.providers.get(set.scope().product()) else {
-            return Membership::Indeterminate;
+    /// The actor's membership in every set of each product, resolving all
+    /// of a product's sets in one provider call. Provider identities are
+    /// compared with the actor's id as canonical lowercase hyphenated UUID
+    /// text; any other spelling leaves the actor a nonmember, so a deny
+    /// addressed to the set would not reach it. An unknown set answers
+    /// nonmember, while a provider failure or timeout fails the evaluation
+    /// as unavailable.
+    async fn resolve_set_memberships(
+        &self,
+        actor: PrincipalId,
+        sets: Vec<PrincipalSetId>,
+    ) -> Result<Vec<(PrincipalSetId, Membership)>, EvalError> {
+        if sets.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let Ok(core_actor) = CorePrincipalId::new(&actor.0.to_string()) else {
+            return Ok(sets
+                .into_iter()
+                .map(|set| (set, Membership::NotMember))
+                .collect());
         };
+        let mut by_product: BTreeMap<String, Vec<PrincipalSetId>> = BTreeMap::new();
+        for set in sets {
+            by_product
+                .entry(set.scope().product().to_string())
+                .or_default()
+                .push(set);
+        }
 
-        match self.provider_call(provider.members_of(set)).await {
-            Ok(members) => {
-                let actor_id = actor.0.to_string();
+        let mut answers = Vec::new();
+        for (product, product_sets) in by_product {
+            let Some(provider) = self.providers.get(&product) else {
+                for set in product_sets {
+                    answers.push((set, Membership::Indeterminate));
+                }
+                continue;
+            };
 
-                if members.iter().any(|member| member.as_str() == actor_id) {
+            let reported = self
+                .provider_call(provider.member_of_sets(&core_actor, &product_sets))
+                .await
+                .map_err(|cause| EvalError::FactsUnavailable { cause })?;
+
+            if reported.len() != product_sets.len() {
+                return Err(EvalError::FactsUnavailable {
+                    cause: FactFailure::Provider,
+                });
+            }
+
+            for (set, is_member) in product_sets.into_iter().zip(reported) {
+                let state = if is_member {
                     Membership::Member
                 } else {
                     Membership::NotMember
-                }
+                };
+                answers.push((set, state));
             }
-            Err(_) => Membership::Indeterminate,
         }
+
+        Ok(answers)
     }
 }
 

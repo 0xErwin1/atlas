@@ -138,6 +138,28 @@ pub trait ActaResourceStore: Send + Sync {
     /// The users holding a membership (any role) in `workspace`, or `None`
     /// when the workspace does not exist or is not live.
     async fn workspace_members(&self, workspace: Uuid) -> Result<Option<Vec<Uuid>>, DomainError>;
+
+    /// The live workspaces among `workspaces` where `user` holds a
+    /// membership, any role included. The default asks
+    /// [`Self::workspace_members`] per workspace; stores that can answer in
+    /// one query override it.
+    async fn workspaces_with_member(
+        &self,
+        workspaces: &[Uuid],
+        user: Uuid,
+    ) -> Result<HashSet<Uuid>, DomainError> {
+        let mut matched = HashSet::new();
+
+        for workspace in workspaces {
+            if let Some(members) = self.workspace_members(*workspace).await?
+                && members.contains(&user)
+            {
+                matched.insert(*workspace);
+            }
+        }
+
+        Ok(matched)
+    }
 }
 
 /// Acta's [`ResourceProvider`] over an [`ActaResourceStore`].
@@ -352,6 +374,52 @@ impl<S: ActaResourceStore> ResourceProvider for ActaResourceProvider<S> {
             .map(|user| PrincipalId::new(&user.hyphenated().to_string()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| CapabilityError::invalid(error.to_string()))
+    }
+
+    /// Answers whether `actor` belongs to each declared workspace
+    /// `members` set in one store call. Sets that are not Acta workspace
+    /// `members` sets, or whose workspace is missing or not live, are
+    /// nonmembers.
+    async fn member_of_sets(
+        &self,
+        actor: &PrincipalId,
+        sets: &[PrincipalSetId],
+    ) -> Result<Vec<bool>, CapabilityError> {
+        let mut workspaces: BTreeSet<Uuid> = BTreeSet::new();
+        let mut requested: Vec<Option<Uuid>> = Vec::with_capacity(sets.len());
+
+        for set in sets {
+            let scope = set.scope();
+            let workspace = (scope.product() == ACTA_PRODUCT
+                && scope.kind() == ActaKind::Workspace.as_str()
+                && set.set() == MEMBERS_SET)
+                .then(|| canonical_uuid(scope.id()))
+                .flatten();
+
+            if let Some(workspace) = workspace {
+                workspaces.insert(workspace);
+            }
+            requested.push(workspace);
+        }
+
+        let Some(user) = canonical_uuid(actor.as_str()) else {
+            return Ok(vec![false; sets.len()]);
+        };
+        if workspaces.is_empty() {
+            return Ok(vec![false; sets.len()]);
+        }
+
+        let workspace_ids: Vec<Uuid> = workspaces.into_iter().collect();
+        let matched = self
+            .store
+            .workspaces_with_member(&workspace_ids, user)
+            .await
+            .map_err(|error| CapabilityError::unavailable(error.to_string()))?;
+
+        Ok(requested
+            .into_iter()
+            .map(|workspace| workspace.is_some_and(|id| matched.contains(&id)))
+            .collect())
     }
 
     async fn catalog(&self) -> Result<ProviderCatalog, CapabilityError> {

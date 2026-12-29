@@ -570,9 +570,23 @@ async fn a_row_path_walks_the_folder_chain_in_a_single_plan_node() {
         denies: vec![target],
     });
 
-    for (kind, table) in KINDS {
+    let kinds = [
+        (VisibleKind::Workspace, "workspaces", 0),
+        (VisibleKind::Project, "projects", 0),
+        (VisibleKind::Folder, "folders", 1),
+        (VisibleKind::Document, "documents", 1),
+        (VisibleKind::Board, "boards", 1),
+        (VisibleKind::Task, "tasks", 1),
+        (VisibleKind::Attachment, "attachments", 4),
+        (VisibleKind::SavedSearch, "saved_searches", 0),
+        (VisibleKind::TaskView, "task_views", 0),
+        (VisibleKind::Webhook, "webhook_subscriptions", 0),
+        (VisibleKind::AutomationRule, "automation_rules", 0),
+        (VisibleKind::IntegrationConfig, "integration_configs", 0),
+    ];
+
+    for (kind, table, walks) in kinds {
         let fragment = predicate_to_sql(&visibility, kind, "listed", 1);
-        let walks = usize::from(kind != VisibleKind::Project);
 
         for (column, binds) in [
             (path_sql(kind, "listed"), Vec::new()),

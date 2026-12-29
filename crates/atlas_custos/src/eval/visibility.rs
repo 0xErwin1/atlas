@@ -256,6 +256,20 @@ fn merge_rule(rules: &mut Vec<VisibilityRule>, target: &GrantTarget, allows: boo
     }
 }
 
+/// The enforced deny targets applicable to `action` on `kind` for `actor`,
+/// independent of whether any grant allows the action. Used by reachability
+/// to block membership-derived workspaces.
+pub(crate) fn enforced_deny_targets(
+    actor: PrincipalId,
+    kind: &str,
+    action: &ActionId,
+    deny_mode: DenyMode,
+    facts: &EvaluationFacts<'_>,
+) -> Result<Vec<GrantTarget>, EvalError> {
+    validate_membership_binding(actor, facts.membership)?;
+    deny_targets(actor, kind, action, deny_mode, facts)
+}
+
 /// The enforced deny targets for `action`, after checking that no unknown
 /// group deny could change a decision. Disabled mode ignores denies and
 /// audit mode never blocks.

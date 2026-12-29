@@ -85,6 +85,7 @@ pub use model::{
     MembershipFacts, Subject, is_delegation_action,
 };
 pub use records::grant_spec;
+pub(crate) use visibility::enforced_deny_targets;
 pub use visibility::{RuleEffect, VisibilityPredicate, VisibilityRule, visibility_filter};
 
 use crate::ids::GroupId;

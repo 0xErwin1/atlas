@@ -257,11 +257,56 @@ fn prefix_matches(
 /// The Acta resource kinds whose lists the V2 visibility predicate filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisibleKind {
+    Workspace,
     Project,
     Folder,
     Document,
     Board,
     Task,
+    Attachment,
+    SavedSearch,
+    TaskView,
+    Webhook,
+    AutomationRule,
+    IntegrationConfig,
+}
+
+impl VisibleKind {
+    /// The singular Acta kind name, as it appears in actions and paths.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Project => "project",
+            Self::Folder => "folder",
+            Self::Document => "document",
+            Self::Board => "board",
+            Self::Task => "task",
+            Self::Attachment => "attachment",
+            Self::SavedSearch => "saved_search",
+            Self::TaskView => "task_view",
+            Self::Webhook => "webhook",
+            Self::AutomationRule => "automation_rule",
+            Self::IntegrationConfig => "integration_config",
+        }
+    }
+
+    /// Every row-backed Acta kind that declares a `read` action. Share links
+    /// declare `share_link::read` but have no rows this release, so Acta's
+    /// provider reports them missing; none can make a workspace reachable.
+    pub const READABLE_KINDS: [Self; 12] = [
+        Self::Workspace,
+        Self::Project,
+        Self::Folder,
+        Self::Document,
+        Self::Board,
+        Self::Task,
+        Self::Attachment,
+        Self::SavedSearch,
+        Self::TaskView,
+        Self::Webhook,
+        Self::AutomationRule,
+        Self::IntegrationConfig,
+    ];
 }
 
 /// SQL for the path of the `kind` row aliased `alias`, NULL when the row
@@ -277,19 +322,12 @@ pub fn path_sql(kind: VisibleKind, alias: &str) -> String {
 
 fn unbounded_path_sql(kind: VisibleKind, alias: &str) -> String {
     match kind {
+        VisibleKind::Workspace => format!("ARRAY['workspace::' || {alias}.id::text]"),
         VisibleKind::Project => format!(
             "ARRAY['workspace::' || {alias}.workspace_id::text, 'project::' || {alias}.id::text]"
         ),
         VisibleKind::Folder => folder_prefix_sql(&format!("{alias}.id")),
-        VisibleKind::Document => extended_sql(
-            &format!(
-                "CASE WHEN {alias}.folder_id IS NOT NULL THEN {folder} \
-                      ELSE {workspace_or_project} END",
-                folder = folder_prefix_sql(&format!("{alias}.folder_id")),
-                workspace_or_project = workspace_and_project_sql(alias),
-            ),
-            &format!("'document::' || {alias}.id::text"),
-        ),
+        VisibleKind::Document => document_path_sql(alias),
         VisibleKind::Board => board_path_sql(alias),
         VisibleKind::Task => extended_sql(
             &format!(
@@ -298,7 +336,91 @@ fn unbounded_path_sql(kind: VisibleKind, alias: &str) -> String {
             ),
             &format!("'task::' || {alias}.id::text"),
         ),
+        VisibleKind::Attachment => extended_sql(
+            &format!(
+                "CASE WHEN {alias}.comment_id IS NOT NULL THEN {comment} \
+                      WHEN {alias}.document_id IS NOT NULL THEN {document} \
+                      WHEN {alias}.task_id IS NOT NULL THEN {task} END",
+                comment = comment_path_by_id_sql(&format!("{alias}.comment_id")),
+                document = document_path_by_id_sql(&format!("{alias}.document_id")),
+                task = task_path_by_id_sql(&format!("{alias}.task_id")),
+            ),
+            &format!("'attachment::' || {alias}.id::text"),
+        ),
+        VisibleKind::SavedSearch => workspace_child_path_sql(alias, "saved_search"),
+        VisibleKind::TaskView => workspace_child_path_sql(alias, "task_view"),
+        VisibleKind::Webhook => workspace_child_path_sql(alias, "webhook"),
+        VisibleKind::AutomationRule => workspace_child_path_sql(alias, "automation_rule"),
+        VisibleKind::IntegrationConfig => workspace_child_path_sql(alias, "integration_config"),
     }
+}
+
+fn document_path_sql(alias: &str) -> String {
+    extended_sql(
+        &format!(
+            "CASE WHEN {alias}.folder_id IS NOT NULL THEN {folder} \
+                  ELSE {workspace_or_project} END",
+            folder = folder_prefix_sql(&format!("{alias}.folder_id")),
+            workspace_or_project = workspace_and_project_sql(alias),
+        ),
+        &format!("'document::' || {alias}.id::text"),
+    )
+}
+
+fn workspace_child_path_sql(alias: &str, kind: &str) -> String {
+    format!("ARRAY['workspace::' || {alias}.workspace_id::text, '{kind}::' || {alias}.id::text]")
+}
+
+/// The path of an attachment's parent document, through its current parent
+/// and folder chain; NULL when the parent is missing or has no path.
+fn document_path_by_id_sql(document_id: &str) -> String {
+    let base = format!(
+        "CASE WHEN path_document.folder_id IS NOT NULL THEN {folder} \
+              ELSE {workspace_or_project} END",
+        folder = folder_prefix_sql("path_document.folder_id"),
+        workspace_or_project = workspace_and_project_sql("path_document"),
+    );
+
+    format!(
+        "(SELECT {extended} \
+          FROM acta.documents path_document \
+          WHERE path_document.id = {document_id})",
+        extended = extended_sql(&base, "'document::' || path_document.id::text"),
+    )
+}
+
+/// The path of a task by id, through its own board; NULL when missing.
+fn task_path_by_id_sql(task_id: &str) -> String {
+    format!(
+        "(SELECT {extended} \
+          FROM acta.tasks path_task \
+          JOIN acta.boards path_task_board ON path_task_board.id = path_task.board_id \
+          WHERE path_task.id = {task_id})",
+        extended = extended_sql(
+            &board_path_sql("path_task_board"),
+            "'task::' || path_task.id::text",
+        ),
+    )
+}
+
+/// The path of a comment by id, through its task or document; NULL when
+/// missing.
+fn comment_path_by_id_sql(comment_id: &str) -> String {
+    let base = format!(
+        "CASE \
+             WHEN path_comment.task_id IS NOT NULL THEN {task} \
+             WHEN path_comment.document_id IS NOT NULL THEN {document} \
+         END",
+        task = task_path_by_id_sql("path_comment.task_id"),
+        document = document_path_by_id_sql("path_comment.document_id"),
+    );
+
+    format!(
+        "(SELECT {extended} \
+          FROM acta.comments path_comment \
+          WHERE path_comment.id = {comment_id})",
+        extended = extended_sql(&base, "'comment::' || path_comment.id::text"),
+    )
 }
 
 /// `workspace` then, when the row has one, `project`.
@@ -327,9 +449,9 @@ fn board_path_sql(alias: &str) -> String {
 /// `||` would turn a parent without a path into a one-element path.
 fn extended_sql(parent: &str, element: &str) -> String {
     format!(
-        "(SELECT CASE WHEN parent.path IS NULL THEN NULL \
-                      ELSE parent.path || ARRAY[{element}] END \
-          FROM (SELECT ({parent}) AS path OFFSET 0) parent)"
+        "(SELECT CASE WHEN extension.path IS NULL THEN NULL \
+                      ELSE extension.path || ARRAY[{element}] END \
+          FROM (SELECT ({parent}) AS path OFFSET 0) extension)"
     )
 }
 
@@ -357,6 +479,152 @@ fn folder_prefix_sql(folder_id: &str) -> String {
                 || (SELECT array_agg('folder::' || path_chain.id::text ORDER BY path_chain.depth DESC) \
                     FROM path_up path_chain) \
          FROM path_up path_root WHERE path_root.parent_folder_id IS NULL)"
+    )
+}
+
+/// The V2 liveness condition of a `kind` row aliased `alias`: every live
+/// node of the row's current path must be live, matching Acta's provider.
+/// Unlike the V1 chain helpers, folder-backed rows take their project from
+/// the root-most folder's path rather than their own `project_id`, and the
+/// check is shared by every V2 consumer without altering V1 queries.
+pub fn liveness_sql(kind: VisibleKind, alias: &str) -> String {
+    match kind {
+        VisibleKind::Workspace => workspace_row_live_sql(&format!("{alias}.id")),
+        VisibleKind::Project => project_row_live_sql(&format!("{alias}.id")),
+        VisibleKind::Folder => folder_path_live_sql(&format!("{alias}.id")),
+        VisibleKind::Document => document_path_live_sql(&format!("{alias}.id")),
+        VisibleKind::Board => board_path_live_sql(&format!("{alias}.id")),
+        VisibleKind::Task => task_path_live_sql(&format!("{alias}.id")),
+        VisibleKind::Attachment => attachment_path_live_sql(&format!("{alias}.id")),
+        VisibleKind::SavedSearch => workspace_child_live_sql("saved_searches", alias),
+        VisibleKind::TaskView => workspace_child_live_sql("task_views", alias),
+        VisibleKind::Webhook => workspace_child_live_sql("webhook_subscriptions", alias),
+        VisibleKind::AutomationRule => workspace_child_live_sql("automation_rules", alias),
+        VisibleKind::IntegrationConfig => workspace_child_live_sql("integration_configs", alias),
+    }
+}
+
+fn workspace_row_live_sql(workspace_id: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM acta.workspaces live_workspace \
+         WHERE live_workspace.id = {workspace_id} AND live_workspace.deleted_at IS NULL)"
+    )
+}
+
+fn project_row_live_sql(project_id: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM acta.projects live_project \
+         JOIN acta.workspaces live_workspace ON live_workspace.id = live_project.workspace_id \
+         WHERE live_project.id = {project_id} AND live_project.deleted_at IS NULL \
+           AND live_workspace.deleted_at IS NULL)"
+    )
+}
+
+fn workspace_child_live_sql(table: &str, alias: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM acta.{table} live_row \
+          WHERE live_row.id = {alias}.id AND live_row.deleted_at IS NULL) \
+         AND {workspace})",
+        workspace = workspace_row_live_sql(&format!("{alias}.workspace_id")),
+    )
+}
+
+fn folder_path_live_sql(folder_id: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM acta.folders live_leaf WHERE live_leaf.id = {folder_id}) \
+          AND NOT EXISTS (\
+             WITH RECURSIVE folder_up AS (\
+                 SELECT live_folder.id, live_folder.parent_folder_id, live_folder.project_id, \
+                        live_folder.workspace_id, live_folder.deleted_at, \
+                        ARRAY[live_folder.id] AS seen \
+                 FROM acta.folders live_folder WHERE live_folder.id = {folder_id} \
+                 UNION ALL \
+                 SELECT parent.id, parent.parent_folder_id, parent.project_id, \
+                        parent.workspace_id, parent.deleted_at, path.seen || parent.id \
+                 FROM acta.folders parent \
+                 JOIN folder_up path ON parent.id = path.parent_folder_id \
+                 WHERE NOT parent.id = ANY(path.seen)\
+             ) \
+             SELECT 1 FROM folder_up \
+             WHERE folder_up.deleted_at IS NOT NULL \
+                OR NOT EXISTS (SELECT 1 FROM acta.workspaces live_workspace \
+                               WHERE live_workspace.id = folder_up.workspace_id \
+                                 AND live_workspace.deleted_at IS NULL) \
+                OR (folder_up.parent_folder_id IS NULL \
+                    AND folder_up.project_id IS NOT NULL \
+                    AND NOT EXISTS (SELECT 1 FROM acta.projects live_project \
+                                    WHERE live_project.id = folder_up.project_id \
+                                      AND live_project.deleted_at IS NULL))\
+          ))"
+    )
+}
+
+fn document_path_live_sql(document_id: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM acta.documents live_document \
+          WHERE live_document.id = {document_id} AND live_document.deleted_at IS NULL \
+            AND CASE \
+                  WHEN live_document.folder_id IS NOT NULL THEN {folder} \
+                  ELSE ({workspace} \
+                        AND (live_document.project_id IS NULL \
+                             OR {project})) \
+                END))",
+        folder = folder_path_live_sql("live_document.folder_id"),
+        workspace = workspace_row_live_sql("live_document.workspace_id"),
+        project = project_row_live_sql("live_document.project_id"),
+    )
+}
+
+fn board_path_live_sql(board_id: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM acta.boards live_board \
+          WHERE live_board.id = {board_id} AND live_board.deleted_at IS NULL \
+            AND CASE \
+                  WHEN live_board.folder_id IS NOT NULL THEN {folder} \
+                  ELSE ({project} AND {workspace}) \
+                END))",
+        folder = folder_path_live_sql("live_board.folder_id"),
+        project = project_row_live_sql("live_board.project_id"),
+        workspace = workspace_row_live_sql("live_board.workspace_id"),
+    )
+}
+
+fn task_path_live_sql(task_id: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM acta.tasks live_task \
+          WHERE live_task.id = {task_id} AND live_task.deleted_at IS NULL \
+            AND {board}))",
+        board = board_path_live_sql("live_task.board_id"),
+    )
+}
+
+fn comment_path_live_sql(comment_id: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM acta.comments live_comment \
+          WHERE live_comment.id = {comment_id} AND live_comment.deleted_at IS NULL \
+            AND CASE \
+                  WHEN live_comment.task_id IS NOT NULL THEN {task} \
+                  WHEN live_comment.document_id IS NOT NULL THEN {document} \
+                  ELSE FALSE \
+                END))",
+        task = task_path_live_sql("live_comment.task_id"),
+        document = document_path_live_sql("live_comment.document_id"),
+    )
+}
+
+fn attachment_path_live_sql(attachment_id: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM acta.attachments live_attachment \
+          WHERE live_attachment.id = {attachment_id} AND live_attachment.deleted_at IS NULL \
+            AND CASE \
+                  WHEN live_attachment.comment_id IS NOT NULL THEN {comment} \
+                  WHEN live_attachment.document_id IS NOT NULL THEN {document} \
+                  WHEN live_attachment.task_id IS NOT NULL THEN {task} \
+                  ELSE FALSE \
+                END))",
+        comment = comment_path_live_sql("live_attachment.comment_id"),
+        document = document_path_live_sql("live_attachment.document_id"),
+        task = task_path_live_sql("live_attachment.task_id"),
     )
 }
 
