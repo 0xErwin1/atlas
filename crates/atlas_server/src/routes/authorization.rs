@@ -67,7 +67,7 @@ use atlas_custos::entities::identity::User;
 use atlas_custos::entities::security_audit::{NewSecurityAuditEvent, SecurityAction};
 use atlas_custos::eval::{
     ActionSet, Catalog, CatalogError, Ceiling, DelegationRefused, GrantSpec, GrantTarget, Subject,
-    can_delegate,
+    can_delegate, is_sharing_role,
 };
 use atlas_custos::ids::{GroupId, PrincipalId};
 use atlas_custos_postgres::repos::authorization::{PgDenyRuleRepo, PgGrantV2Repo, PgRoleRepo};
@@ -75,7 +75,7 @@ use atlas_custos_postgres::repos::security_audit::PgSecurityAuditRepo;
 
 use crate::{
     auth::middleware::Principal as AuthPrincipal,
-    authz::v2_access::{MEMBERSHIP_ROLE_PREFIX, upgrade_membership_roles},
+    authz::v2_access::MEMBERSHIP_ROLE_PREFIX,
     authz::v2_caller::{Caller, actor_of, caller, unavailable},
     authz::v2_service::{product_specs, resolve_grant_actions, validation_catalog},
     config::DenyModeConfig,
@@ -174,6 +174,34 @@ fn reserved_role_name() -> ApiError {
         "role names starting with `{MEMBERSHIP_ROLE_PREFIX}` are reserved for workspace \
          membership roles"
     ))
+}
+
+fn reserved_membership_grant() -> ApiError {
+    ApiError::MembershipGrantReserved
+}
+
+/// Refuses a grant whose authority is a custom role stored as one of the two
+/// reserved workspace membership roles: those rows belong to the workspace
+/// members and invite routes, for every caller including platform admins.
+async fn refuse_membership_authority(
+    state: &AppState,
+    authority: &GrantAuthority,
+) -> Result<(), ApiError> {
+    let GrantAuthority::CustomRole(role_id) = authority else {
+        return Ok(());
+    };
+    let Some(role) = PgRoleRepo::get_in(&*state.db, *role_id)
+        .await
+        .map_err(ApiError::Domain)?
+    else {
+        return Ok(());
+    };
+
+    if is_sharing_role(&role.product, &role.name) {
+        return Err(reserved_membership_grant());
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -707,7 +735,6 @@ async fn authorize_creation(
         .await?);
     };
 
-    upgrade_membership_roles(&*state.db, &state.registry).await?;
     let effective = state
         .authorization
         .effective_actions(actor, target)
@@ -760,7 +787,6 @@ async fn authorize_revocation(
         .await?);
     };
 
-    upgrade_membership_roles(&*state.db, &state.registry).await?;
     let effective = state
         .authorization
         .effective_actions(actor, target)
@@ -812,7 +838,6 @@ pub(crate) async fn list_roles(
     Query(query): Query<ProductQuery>,
 ) -> Result<Json<Vec<RoleDto>>, ApiError> {
     platform_admin(&state, principal).await?;
-    upgrade_membership_roles(&*state.db, &state.registry).await?;
 
     let roles = PgRoleRepo::list_by_product_in(&*state.db, &query.product)
         .await
@@ -947,6 +972,7 @@ pub(crate) async fn update_role(
         (status = 403, description = "Caller is not a platform admin"),
         (status = 404, description = "No such role"),
         (status = 409, description = "The role is still referenced by a grant"),
+        (status = 422, description = "The role is a reserved workspace membership role"),
     )
 )]
 pub(crate) async fn delete_role(
@@ -1025,7 +1051,7 @@ pub(crate) async fn list_grants_v2(
         (status = 201, description = "Grant created", body = GrantV2Dto),
         (status = 401, description = "Unauthenticated"),
         (status = 403, description = "Caller lacks authority to delegate on this target: no effective custos::grant::create there, an action beyond the caller's own authority, a path or selector target (platform-admin only), or an API key (no key scope carries the delegation action); platform admins and root are never refused"),
-        (status = 422, description = "Invalid subject, target or authority for the target's product"),
+        (status = 422, description = "Invalid subject, target or authority for the target's product, or a grant whose authority is a reserved workspace membership role"),
         (status = 503, description = "Authorization facts unavailable (urn:atlas:error:authorization-unavailable); retry shortly"),
     )
 )]
@@ -1038,6 +1064,7 @@ pub(crate) async fn create_grant_v2(
     let subject = parse_subject(&body.subject)?;
     let target = parse_target(&body.target)?;
     let authority = parse_authority(&body.authority)?;
+    refuse_membership_authority(&state, &authority).await?;
 
     let created_by = match &caller {
         Caller::Session { user, .. } => PrincipalId::from(user.id),
@@ -1111,6 +1138,7 @@ pub(crate) async fn create_grant_v2(
         (status = 401, description = "Unauthenticated"),
         (status = 403, description = "Caller lacks authority to delegate on this target: no effective custos::grant::delete on the grant's target, or an API key; platform admins and root are never refused"),
         (status = 404, description = "No such grant (resolved before any authority check)"),
+        (status = 422, description = "The grant's authority is a reserved workspace membership role; manage membership grants through the workspace members route"),
         (status = 503, description = "Authorization facts unavailable (urn:atlas:error:authorization-unavailable); retry shortly"),
     )
 )]
@@ -1144,6 +1172,7 @@ pub(crate) async fn delete_grant_v2(
             );
         }
     }
+    refuse_membership_authority(&state, &grant.authority).await?;
 
     let txn = begin(&state).await?;
     if !PgGrantV2Repo::delete_in(&txn, grant_id)

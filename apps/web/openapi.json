@@ -15128,7 +15128,7 @@
             }
           },
           "422": {
-            "description": "Invalid subject, target or authority for the target's product",
+            "description": "Invalid subject, target or authority for the target's product, or a grant whose authority is a reserved workspace membership role",
             "headers": {
               "Idempotency-Degraded": {
                 "schema": {
@@ -15201,6 +15201,9 @@
           },
           "404": {
             "description": "No such grant (resolved before any authority check)"
+          },
+          "422": {
+            "description": "The grant's authority is a reserved workspace membership role; manage membership grants through the workspace members route"
           },
           "503": {
             "description": "Authorization facts unavailable (urn:atlas:error:authorization-unavailable); retry shortly"
@@ -15895,6 +15898,9 @@
           },
           "409": {
             "description": "The role is still referenced by a grant"
+          },
+          "422": {
+            "description": "The role is a reserved workspace membership role"
           }
         },
         "security": [

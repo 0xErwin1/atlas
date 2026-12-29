@@ -131,6 +131,23 @@ pub mod desktop_gate_support {
         })
     }
 
+    /// Runs the startup membership-role upgrade for the embedded gate server.
+    pub async fn upgrade_membership_roles(db: &DatabaseConnection) {
+        match atlas_core::registry::build(crate::reg5::reg5_component_entries(
+            crate::reg5::StorageBackend::Filesystem,
+        )) {
+            Ok(registry) => {
+                crate::authz::v2_access::upgrade_membership_roles_at_startup(db, &registry).await;
+            }
+            Err(errors) => {
+                tracing::error!(
+                    ?errors,
+                    "membership role upgrade skipped: registry build failed"
+                );
+            }
+        }
+    }
+
     /// Revokes only the generated gate user's active sessions through the test-only server seam.
     pub async fn revoke_ephemeral_sessions(
         db: &DatabaseConnection,

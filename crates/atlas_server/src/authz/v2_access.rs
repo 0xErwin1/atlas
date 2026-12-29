@@ -32,7 +32,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use metrics::counter;
-use sea_orm::ConnectionTrait;
+use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
 use uuid::Uuid;
 
 use atlas_acta::entities::identity::MemberRole;
@@ -187,7 +187,7 @@ async fn upgrade_role_if_legacy<C: ConnectionTrait>(
     legacy: &[ActionId],
     upgraded: Vec<ActionId>,
 ) -> Result<(), ApiError> {
-    let Some(role) = PgRoleRepo::find_by_name_in(conn, PRODUCT, name)
+    let Some(role) = PgRoleRepo::find_by_name_for_update_in(conn, PRODUCT, name)
         .await
         .map_err(ApiError::Domain)?
     else {
@@ -198,19 +198,30 @@ async fn upgrade_role_if_legacy<C: ConnectionTrait>(
         PgRoleRepo::update_in(conn, role.id, None, Some(upgraded))
             .await
             .map_err(ApiError::Domain)?;
+    } else if role.actions != upgraded {
+        tracing::warn!(
+            role_id = %role.id.0,
+            role_name = %role.name,
+            product = %role.product,
+            "reserved membership role row matches neither the legacy nor the current action set; leaving it unchanged"
+        );
     }
 
     Ok(())
 }
 
-/// Brings role rows written before the seven-action sharing exception up to
-/// date on first use. Only a row whose actions are exactly the ones that were
-/// written then is upgraded; any other row with a similar or reserved name is
-/// left as it is.
-pub async fn upgrade_membership_roles<C: ConnectionTrait>(
-    conn: &C,
+/// Brings one membership role row up to date at startup, in one transaction.
+/// The two rows are locked `FOR UPDATE`, so concurrent server starts settle on
+/// the same result, and a row whose actions are exactly the pre-exception set
+/// is upgraded once; any other reserved-name row is left as it is and logged.
+pub async fn upgrade_membership_roles(
+    conn: &DatabaseConnection,
     registry: &Registry,
 ) -> Result<(), ApiError> {
+    let txn = conn
+        .begin()
+        .await
+        .map_err(|e| ApiError::Domain(db_err(e)))?;
     for (name, legacy, upgraded) in [
         (
             ADMIN_ROLE_NAME,
@@ -223,10 +234,20 @@ pub async fn upgrade_membership_roles<C: ConnectionTrait>(
             owner_role_actions(registry)?,
         ),
     ] {
-        upgrade_role_if_legacy(conn, name, &legacy, upgraded).await?;
+        upgrade_role_if_legacy(&txn, name, &legacy, upgraded).await?;
     }
+    txn.commit().await.map_err(|e| ApiError::Domain(db_err(e)))
+}
 
-    Ok(())
+/// Runs the membership-role upgrade at server startup. A failure is logged
+/// and never prevents startup while V1 still decides access.
+pub async fn upgrade_membership_roles_at_startup(conn: &DatabaseConnection, registry: &Registry) {
+    if let Err(error) = upgrade_membership_roles(conn, registry).await {
+        tracing::error!(
+            error = ?error,
+            "membership role upgrade failed; continuing with stored rows"
+        );
+    }
 }
 
 fn admin_acta_actions(registry: &Registry) -> Result<BTreeSet<ActionId>, ApiError> {
@@ -350,16 +371,12 @@ async fn membership_authority<C: ConnectionTrait>(
 ) -> Result<Option<GrantAuthority>, ApiError> {
     let role = match role {
         MemberRole::Owner => {
-            let legacy = legacy_owner_role_actions(registry)?;
-            let upgraded = owner_role_actions(registry)?;
-            upgrade_role_if_legacy(conn, OWNER_ROLE_NAME, &legacy, upgraded.clone()).await?;
-            membership_role(conn, OWNER_ROLE_NAME, upgraded, created_by).await?
+            let actions = owner_role_actions(registry)?;
+            membership_role(conn, OWNER_ROLE_NAME, actions, created_by).await?
         }
         MemberRole::Admin => {
-            let legacy = legacy_admin_role_actions(registry)?;
-            let upgraded = admin_role_actions(registry)?;
-            upgrade_role_if_legacy(conn, ADMIN_ROLE_NAME, &legacy, upgraded.clone()).await?;
-            membership_role(conn, ADMIN_ROLE_NAME, upgraded, created_by).await?
+            let actions = admin_role_actions(registry)?;
+            membership_role(conn, ADMIN_ROLE_NAME, actions, created_by).await?
         }
         MemberRole::Member => return Ok(None),
     };
@@ -691,7 +708,6 @@ async fn would_refuse(
     })
     .await?;
 
-    upgrade_membership_roles(&*state.db, &state.registry).await?;
     let effective = state
         .authorization
         .effective_actions(&actor, target)

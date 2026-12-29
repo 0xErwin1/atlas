@@ -11,7 +11,7 @@ use sea_orm::error::SqlxError;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait,
-    DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, RuntimeErr,
+    DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect, RuntimeErr,
 };
 use uuid::Uuid;
 
@@ -209,6 +209,24 @@ impl PgRoleRepo {
         role::Entity::find()
             .filter(role::Column::Product.eq(product))
             .filter(role::Column::Name.eq(name))
+            .one(conn)
+            .await
+            .map_err(db_err)?
+            .map(role_from)
+            .transpose()
+    }
+
+    /// The custom role named `name` in `product`, if any, locked `FOR UPDATE`
+    /// until the enclosing transaction ends.
+    pub async fn find_by_name_for_update_in<C: ConnectionTrait>(
+        conn: &C,
+        product: &str,
+        name: &str,
+    ) -> Result<Option<CustomRole>, DomainError> {
+        role::Entity::find()
+            .filter(role::Column::Product.eq(product))
+            .filter(role::Column::Name.eq(name))
+            .lock_exclusive()
             .one(conn)
             .await
             .map_err(db_err)?

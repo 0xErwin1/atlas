@@ -168,6 +168,7 @@ impl TlsGateServer {
         let database = atlas_test_db::TestDb::create()
             .await
             .map_err(|_| GateServerError::Setup)?;
+        atlas_server::desktop_gate_support::upgrade_membership_roles(database.conn()).await;
         let identity = atlas_server::desktop_gate_support::seed_ephemeral_identity(database.conn())
             .await
             .map_err(|_| GateServerError::Setup)?;
