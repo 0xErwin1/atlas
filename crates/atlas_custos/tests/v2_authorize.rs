@@ -11,7 +11,7 @@
 
 mod support;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,7 +30,7 @@ use atlas_custos::entities::authorization::{
     SubjectRecord, TargetRecord,
 };
 use atlas_custos::eval::{
-    Ceiling, Decision, DenyMode, EvalError, FactFailure, VisibilityPredicate,
+    Ceiling, Decision, DenyMode, EvalError, FactFailure, LimitingPrincipal, VisibilityPredicate,
 };
 use atlas_custos::ids::{GroupId, PrincipalId};
 use atlas_custos::ports::authorize::{
@@ -42,6 +42,7 @@ use support::{READ, UPDATE, action, catalog, ceiling};
 
 const DOC: &str = "acta::document::d1";
 const DOC_PATH: &str = "acta::workspace::w1/folder::f1/document::d1";
+const DOC_OUTSIDE_FOLDER: &str = "acta::workspace::w1/document::d2";
 const GRANT_CREATE: &str = "custos::grant::create";
 
 /// How the fake provider answers `resource_facts`.
@@ -169,7 +170,9 @@ impl ResourceProvider for FakeProvider {
 #[derive(Default)]
 struct FakeStore {
     facts: StoredAuthorizationFacts,
+    per_principal: HashMap<PrincipalId, StoredAuthorizationFacts>,
     fail: bool,
+    fail_for: HashSet<PrincipalId>,
     scopes: Mutex<Vec<ProductScope>>,
     declared: Mutex<Vec<Vec<DeclaredSet>>>,
 }
@@ -188,20 +191,25 @@ impl AuthorizationFactsStore for SharedStore {
     async fn load(
         &self,
         scope: &ProductScope,
-        _principal: PrincipalId,
+        principal: PrincipalId,
         _groups: &[GroupId],
         declared_sets: &[DeclaredSet],
     ) -> Result<StoredAuthorizationFacts, DomainError> {
         self.0.scopes.lock().unwrap().push(scope.clone());
         self.0.declared.lock().unwrap().push(declared_sets.to_vec());
 
-        if self.0.fail {
+        if self.0.fail || self.0.fail_for.contains(&principal) {
             return Err(DomainError::Internal {
                 message: "store down".to_string(),
             });
         }
 
-        Ok(self.0.facts.clone())
+        Ok(self
+            .0
+            .per_principal
+            .get(&principal)
+            .unwrap_or(&self.0.facts)
+            .clone())
     }
 }
 
@@ -305,6 +313,7 @@ fn actor(principal: PrincipalId) -> ActorContext {
         principal,
         is_root: false,
         ceiling: Ceiling::Unrestricted,
+        limit: None,
     }
 }
 
@@ -1203,4 +1212,391 @@ async fn a_failing_or_hanging_set_does_not_stop_the_next_set_from_resolving() {
         assert_eq!(outcome.decision, Decision::Allowed);
         assert_eq!(harness.provider.members_calls(), 2);
     }
+}
+
+fn actor_with_limit(principal: PrincipalId, limit: LimitingPrincipal) -> ActorContext {
+    ActorContext {
+        principal,
+        is_root: false,
+        ceiling: Ceiling::Unrestricted,
+        limit: Some(limit),
+    }
+}
+
+fn facts_at(principal: PrincipalId, target: &str, granted: &[&str]) -> StoredAuthorizationFacts {
+    let grants = if granted.is_empty() {
+        Vec::new()
+    } else {
+        vec![grant_record(
+            SubjectRecord::Principal(principal),
+            target,
+            explicit(granted),
+        )]
+    };
+
+    StoredAuthorizationFacts {
+        grants,
+        denies: Vec::new(),
+        custom_roles: Vec::new(),
+    }
+}
+
+fn limited_store(
+    key: PrincipalId,
+    key_target: &str,
+    key_grants: &[&str],
+    creator: PrincipalId,
+    creator_target: &str,
+    creator_grants: &[&str],
+) -> FakeStore {
+    let mut per_principal = HashMap::new();
+    per_principal.insert(key, facts_at(key, key_target, key_grants));
+    per_principal.insert(creator, facts_at(creator, creator_target, creator_grants));
+
+    FakeStore {
+        per_principal,
+        ..FakeStore::default()
+    }
+}
+
+#[tokio::test]
+async fn authorize_intersects_the_creator_and_an_inactive_creator_gives_nothing() {
+    let key = PrincipalId::new();
+    let creator = PrincipalId::new();
+    let active = actor_with_limit(
+        key,
+        LimitingPrincipal::Active {
+            principal: creator,
+            is_root: false,
+        },
+    );
+
+    let both = Harness::new(
+        FakeProvider::new(Answer::Facts).with_resource(DOC_PATH),
+        limited_store(
+            key,
+            "acta::workspace::w1",
+            &[READ],
+            creator,
+            "acta::workspace::w1",
+            &[READ],
+        ),
+    );
+    assert_eq!(
+        both.service
+            .authorize(&active, &action(READ), &target(DOC))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Allowed
+    );
+    assert_eq!(both.store.loads().len(), 2);
+    assert_eq!(both.membership_calls(), 2);
+
+    let creator_without = Harness::new(
+        FakeProvider::new(Answer::Facts).with_resource(DOC_PATH),
+        limited_store(
+            key,
+            "acta::workspace::w1",
+            &[READ],
+            creator,
+            "acta::workspace::w1",
+            &[],
+        ),
+    );
+    assert_eq!(
+        creator_without
+            .service
+            .authorize(&active, &action(READ), &target(DOC))
+            .await
+            .unwrap()
+            .decision,
+        Decision::NotFound
+    );
+
+    let inactive = Harness::new(
+        FakeProvider::new(Answer::Facts).with_resource(DOC_PATH),
+        limited_store(
+            key,
+            "acta::workspace::w1",
+            &[READ],
+            creator,
+            "acta::workspace::w1",
+            &[READ],
+        ),
+    );
+    assert_eq!(
+        inactive
+            .service
+            .authorize(
+                &actor_with_limit(key, LimitingPrincipal::Inactive),
+                &action(READ),
+                &target(DOC),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::NotFound
+    );
+    assert_eq!(inactive.store.loads().len(), 1);
+    assert_eq!(inactive.membership_calls(), 1);
+}
+
+#[tokio::test]
+async fn a_root_creator_does_not_limit_and_needs_no_creator_load() {
+    let key = PrincipalId::new();
+    let creator = PrincipalId::new();
+    let mut store = limited_store(
+        key,
+        "acta::workspace::w1",
+        &[READ],
+        creator,
+        "acta::workspace::w1",
+        &[],
+    );
+    store.fail_for.insert(creator);
+    let harness = Harness::new(
+        FakeProvider::new(Answer::Facts).with_resource(DOC_PATH),
+        store,
+    );
+    let actor = actor_with_limit(
+        key,
+        LimitingPrincipal::Active {
+            principal: creator,
+            is_root: true,
+        },
+    );
+
+    assert_eq!(
+        harness
+            .service
+            .authorize(&actor, &action(READ), &target(DOC))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Allowed
+    );
+    assert_eq!(harness.store.loads().len(), 1);
+    assert_eq!(harness.membership_calls(), 1);
+}
+
+#[tokio::test]
+async fn only_the_creator_evaluation_failure_is_a_technical_error() {
+    let key = PrincipalId::new();
+    let creator = PrincipalId::new();
+    let mut store = limited_store(
+        key,
+        "acta::workspace::w1",
+        &[READ],
+        creator,
+        "acta::workspace::w1",
+        &[READ],
+    );
+    store.fail_for.insert(creator);
+    let harness = Harness::new(
+        FakeProvider::new(Answer::Facts).with_resource(DOC_PATH),
+        store,
+    );
+    let actor = actor_with_limit(
+        key,
+        LimitingPrincipal::Active {
+            principal: creator,
+            is_root: false,
+        },
+    );
+    fn unavailable_internal<T>() -> Result<T, EvalError> {
+        Err(EvalError::FactsUnavailable {
+            cause: FactFailure::Internal,
+        })
+    }
+
+    assert_eq!(
+        harness
+            .service
+            .authorize(&actor, &action(READ), &target(DOC))
+            .await,
+        unavailable_internal()
+    );
+    assert_eq!(
+        harness
+            .service
+            .visibility_filter(&actor, "document", &action(READ))
+            .await,
+        unavailable_internal()
+    );
+    assert_eq!(
+        harness
+            .service
+            .authorize_batch(&actor, &action(READ), &[target(DOC)])
+            .await,
+        unavailable_internal()
+    );
+}
+
+#[tokio::test]
+async fn a_batch_with_a_creator_loads_once_per_principal_and_never_per_target() {
+    let key = PrincipalId::new();
+    let creator = PrincipalId::new();
+    let mut provider = FakeProvider::new(Answer::Facts);
+    let mut targets = Vec::new();
+
+    for index in 0..50 {
+        let path = format!("acta::workspace::w1/folder::f1/document::d{index}");
+        provider = provider.with_resource(&path);
+        targets.push(target(&format!("acta::document::d{index}")));
+    }
+    let outside = "acta::workspace::w1/document::outside";
+    provider = provider.with_resource(outside);
+    targets.push(target("acta::document::outside"));
+
+    let store = limited_store(
+        key,
+        "acta::workspace::w1",
+        &[READ],
+        creator,
+        "acta::folder::f1",
+        &[READ],
+    );
+    let harness = Harness::new(provider, store);
+    let actor = actor_with_limit(
+        key,
+        LimitingPrincipal::Active {
+            principal: creator,
+            is_root: false,
+        },
+    );
+
+    let decisions: Vec<Decision> = harness
+        .service
+        .authorize_batch(&actor, &action(READ), &targets)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|result| result.unwrap().decision)
+        .collect();
+
+    assert_eq!(decisions.len(), 51);
+    assert!(
+        decisions[..50]
+            .iter()
+            .all(|decision| *decision == Decision::Allowed)
+    );
+    assert_eq!(decisions[50], Decision::NotFound);
+    assert_eq!(harness.provider.facts_calls(), 1);
+    assert_eq!(harness.store.loads().len(), 2);
+    assert_eq!(harness.membership_calls(), 2);
+}
+
+#[tokio::test]
+async fn visibility_conjoins_the_creator_without_resource_facts_or_per_row_loads() {
+    let key = PrincipalId::new();
+    let creator = PrincipalId::new();
+    let active = actor_with_limit(
+        key,
+        LimitingPrincipal::Active {
+            principal: creator,
+            is_root: false,
+        },
+    );
+    let harness = Harness::new(
+        FakeProvider::new(Answer::Facts),
+        limited_store(
+            key,
+            "acta::workspace::w1",
+            &[READ],
+            creator,
+            "acta::folder::f1",
+            &[READ],
+        ),
+    );
+
+    let predicate = harness
+        .service
+        .visibility_filter(&active, "document", &action(READ))
+        .await
+        .unwrap();
+
+    assert!(matches!(predicate, VisibilityPredicate::And(_, _)));
+    assert!(predicate.permits(&DOC_PATH.parse().unwrap()));
+    assert!(!predicate.permits(&DOC_OUTSIDE_FOLDER.parse().unwrap()));
+    assert_eq!(harness.provider.facts_calls(), 0);
+    assert_eq!(harness.store.loads().len(), 2);
+    assert_eq!(harness.membership_calls(), 2);
+
+    let personal = Harness::new(
+        FakeProvider::new(Answer::Facts),
+        FakeStore {
+            per_principal: HashMap::from([(key, facts_at(key, "acta::workspace::w1", &[READ]))]),
+            ..FakeStore::default()
+        },
+    );
+    let same = actor_with_limit(
+        key,
+        LimitingPrincipal::Active {
+            principal: key,
+            is_root: false,
+        },
+    );
+    let limited_predicate = personal
+        .service
+        .visibility_filter(&same, "document", &action(READ))
+        .await
+        .unwrap();
+    assert_eq!(personal.store.loads().len(), 1);
+    let plain_predicate = personal
+        .service
+        .visibility_filter(&actor(key), "document", &action(READ))
+        .await
+        .unwrap();
+    assert_eq!(limited_predicate, plain_predicate);
+
+    let mut root_store = limited_store(
+        key,
+        "acta::workspace::w1",
+        &[READ],
+        creator,
+        "acta::workspace::w1",
+        &[],
+    );
+    root_store.fail_for.insert(creator);
+    let root_creator = Harness::new(FakeProvider::new(Answer::Facts), root_store);
+    let root_actor = actor_with_limit(
+        key,
+        LimitingPrincipal::Active {
+            principal: creator,
+            is_root: true,
+        },
+    );
+    let root_predicate = root_creator
+        .service
+        .visibility_filter(&root_actor, "document", &action(READ))
+        .await
+        .unwrap();
+    assert_eq!(root_creator.store.loads().len(), 1);
+    assert_eq!(root_predicate, plain_predicate);
+
+    let inactive = Harness::new(
+        FakeProvider::new(Answer::Facts),
+        limited_store(
+            key,
+            "acta::workspace::w1",
+            &[READ],
+            creator,
+            "acta::workspace::w1",
+            &[READ],
+        ),
+    );
+    assert_eq!(
+        inactive
+            .service
+            .visibility_filter(
+                &actor_with_limit(key, LimitingPrincipal::Inactive),
+                "document",
+                &action(READ),
+            )
+            .await
+            .unwrap(),
+        VisibilityPredicate::Nothing
+    );
+    assert_eq!(inactive.store.loads().len(), 1);
 }

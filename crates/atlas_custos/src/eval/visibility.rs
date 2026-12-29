@@ -43,6 +43,9 @@ pub enum VisibilityPredicate {
         /// their descendants regardless of grant precedence.
         denies: Vec<GrantTarget>,
     },
+    /// A conjunction: a path is visible only when both predicates permit
+    /// it. A storage translation renders both conditions joined by `AND`.
+    And(Box<VisibilityPredicate>, Box<VisibilityPredicate>),
 }
 
 /// One grant target of the actor and whether it confers the action.
@@ -63,12 +66,25 @@ pub enum RuleEffect {
 }
 
 impl VisibilityPredicate {
+    /// Conjunction of two predicates: `All` is the identity, `Nothing`
+    /// absorbs, and equal predicates stay one.
+    pub fn conjoin(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Nothing, _) | (_, Self::Nothing) => Self::Nothing,
+            (Self::All, other) => other,
+            (this, Self::All) => this,
+            (this, other) if this == other => this,
+            (this, other) => Self::And(Box::new(this), Box::new(other)),
+        }
+    }
+
     /// Reference matcher for a resource path of the predicate's product and
     /// kind: the semantics a storage translation must reproduce.
     pub fn permits(&self, path: &ResourcePath) -> bool {
         let (grants, denies) = match self {
             Self::All => return true,
             Self::Nothing => return false,
+            Self::And(left, right) => return left.permits(path) && right.permits(path),
             Self::Rules { grants, denies } => (grants, denies),
         };
 
@@ -109,6 +125,10 @@ impl From<&VisibilityPredicate> for ListVisibility {
                     .collect(),
                 denies: denies.iter().map(neutral_target).collect(),
             },
+            VisibilityPredicate::And(left, right) => Self::And(
+                Box::new(ListVisibility::from(left.as_ref())),
+                Box::new(ListVisibility::from(right.as_ref())),
+            ),
         }
     }
 }

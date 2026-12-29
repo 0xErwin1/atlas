@@ -428,7 +428,11 @@ fn random_target(rng: &mut Rng, paths: &[&Vec<String>]) -> GrantTarget {
     }
 }
 
-fn random_predicate(rng: &mut Rng, paths: &[&Vec<String>], enforced: bool) -> VisibilityPredicate {
+fn random_leaf_predicate(
+    rng: &mut Rng,
+    paths: &[&Vec<String>],
+    enforced: bool,
+) -> VisibilityPredicate {
     match rng.below(40) {
         0 => return VisibilityPredicate::All,
         1 => return VisibilityPredicate::Nothing,
@@ -454,6 +458,17 @@ fn random_predicate(rng: &mut Rng, paths: &[&Vec<String>], enforced: bool) -> Vi
     };
 
     VisibilityPredicate::Rules { grants, denies }
+}
+
+fn random_predicate(rng: &mut Rng, paths: &[&Vec<String>], enforced: bool) -> VisibilityPredicate {
+    if rng.chance(30) {
+        return VisibilityPredicate::And(
+            Box::new(random_leaf_predicate(rng, paths, enforced)),
+            Box::new(random_leaf_predicate(rng, paths, enforced)),
+        );
+    }
+
+    random_leaf_predicate(rng, paths, enforced)
 }
 
 #[derive(Debug, FromQueryResult)]

@@ -90,7 +90,7 @@ use atlas_custos::entities::authorization::{
 };
 use atlas_custos::entities::groups::NewGroup;
 use atlas_custos::entities::identity::{ApiKeyType, NewApiKey};
-use atlas_custos::eval::{Catalog, Ceiling, DenyMode};
+use atlas_custos::eval::{Catalog, Ceiling, DenyMode, LimitingPrincipal};
 use atlas_custos::ids::PrincipalId;
 use atlas_custos::ports::authorization::{DenyRuleRepo, GrantV2Repo};
 use atlas_custos::ports::group_repo::GroupRepo;
@@ -196,6 +196,7 @@ fn user_actor(user: &atlas_server::persistence::repos::User) -> ActorContext {
         principal: PrincipalId::from(user.id),
         is_root: false,
         ceiling: Ceiling::Unrestricted,
+        limit: None,
     }
 }
 
@@ -676,6 +677,7 @@ async fn seed_world() -> World {
                 principal: PrincipalId::new(),
                 is_root: true,
                 ceiling: Ceiling::Unrestricted,
+                limit: None,
             },
         },
         Actor2 {
@@ -685,6 +687,10 @@ async fn seed_world() -> World {
                 principal: key_principal,
                 is_root: false,
                 ceiling: Ceiling::Unrestricted,
+                limit: Some(LimitingPrincipal::Active {
+                    principal: PrincipalId::from(owner.id),
+                    is_root: false,
+                }),
             },
         },
     ];

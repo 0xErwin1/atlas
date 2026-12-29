@@ -32,6 +32,9 @@ pub enum ListVisibility {
         /// their descendants regardless of grant precedence.
         denies: Vec<VisibilityTarget>,
     },
+    /// Both predicates must select the resource. A translation renders the
+    /// two conditions joined by `AND`.
+    And(Box<ListVisibility>, Box<ListVisibility>),
 }
 
 /// One grant target of the actor and whether it confers the action when it

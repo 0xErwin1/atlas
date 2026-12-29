@@ -2,11 +2,13 @@
 //! and runs the pure evaluator over them.
 //!
 //! Per request the service makes at most one `resource_facts` call per
-//! target product and one store load. The store load is one logical query
-//! for grants and deny rules, which an implementation may run as a few
-//! statements; the membership source and, for principal sets a loaded row
-//! names, the owning provider's `members_of` are consulted alongside it.
-//! The visibility filter makes no `resource_facts` call.
+//! target product and one store load per evaluated principal: the actor
+//! and, when it carries a creator limit, its creator (never one load per
+//! target). The store load is one logical query for grants and deny rules,
+//! which an implementation may run as a few statements; the membership
+//! source and, for principal sets a loaded row names, the owning provider's
+//! `members_of` are consulted alongside it. The visibility filter makes no
+//! `resource_facts` call.
 //!
 //! Every provider call runs under the configured timeout. A provider
 //! failure or timeout makes the affected targets unavailable: a single
@@ -26,15 +28,15 @@ use std::time::Duration;
 
 use crate::eval::{
     BatchRequest, BatchTarget, Catalog, Ceiling, DenyMode, EffectiveActions, EffectiveRequest,
-    EvalError, EvalRequest, Evaluated, Existence, FactFailure, VisibilityPredicate, evaluate,
-    evaluate_batch, is_delegation_action,
+    EvalError, EvalRequest, Evaluated, Existence, FactFailure, VisibilityPredicate,
+    evaluate_batch_limited, evaluate_limited, is_delegation_action,
 };
 use crate::ids::PrincipalId;
 use crate::ports::authorize::{AuthorizationFactsStore, GroupMembershipSource, ProductScope};
 use async_trait::async_trait;
 use atlas_core::capabilities::ResourceProvider;
 use atlas_core::ids::{ActionId, ResourceRef};
-use loader::LoadedFacts;
+use loader::{LimitFacts, LoadedFacts};
 
 /// The provider timeout used unless the settings say otherwise.
 pub const DEFAULT_PROVIDER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -97,6 +99,9 @@ pub struct ActorContext {
     pub principal: PrincipalId,
     pub is_root: bool,
     pub ceiling: Ceiling,
+    /// The principal whose authority additionally bounds this actor, if any
+    /// (the creator of an API key in V2).
+    pub limit: Option<crate::eval::LimitingPrincipal>,
 }
 
 /// Loads facts through the providers, the store and the membership source,
@@ -154,15 +159,27 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
             deny_mode: self.settings.deny_mode,
         };
 
-        if actor.is_root || facts.existence != Existence::Exists {
-            return evaluate(&request, &LoadedFacts::empty(actor.principal).facts());
-        }
-
-        let loaded = self
-            .load_facts(actor.principal, products_of([target]))
+        let exists = facts.existence == Existence::Exists;
+        let scope = products_of([target]);
+        let actor_loaded = if actor.is_root || !exists {
+            None
+        } else {
+            Some(self.load_facts(actor.principal, scope.clone()).await?)
+        };
+        let limit = self
+            .load_limit_facts(actor, scope, actor_loaded.as_ref(), exists)
             .await?;
+        let empty;
+        let loaded = match &actor_loaded {
+            Some(loaded) => loaded,
+            None => {
+                empty = LoadedFacts::empty(actor.principal);
+                &empty
+            }
+        };
+        let limit_side = limit.as_ref().map(LimitFacts::side);
 
-        evaluate(&request, &loaded.facts())
+        evaluate_limited(&request, &loaded.facts(), limit_side.as_ref())
     }
 
     /// Authorizes `action` on every target, returning one result per target
@@ -198,40 +215,50 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
             .filter(|entry| entry.existence == Existence::Exists)
             .map(|entry| &entry.target)
             .collect();
-
-        if actor.is_root || existing.is_empty() {
-            return evaluate_batch(&request, &LoadedFacts::empty(actor.principal).facts());
-        }
-
-        let loaded = self
-            .load_facts(actor.principal, products_of(existing))
+        let has_existing = !existing.is_empty();
+        let scope = products_of(existing);
+        let actor_loaded = if actor.is_root || !has_existing {
+            None
+        } else {
+            Some(self.load_facts(actor.principal, scope.clone()).await?)
+        };
+        let limit = self
+            .load_limit_facts(actor, scope, actor_loaded.as_ref(), has_existing)
             .await?;
+        let empty;
+        let loaded = match &actor_loaded {
+            Some(loaded) => loaded,
+            None => {
+                empty = LoadedFacts::empty(actor.principal);
+                &empty
+            }
+        };
+        let limit_side = limit.as_ref().map(LimitFacts::side);
 
-        evaluate_batch(&request, &loaded.facts())
+        evaluate_batch_limited(&request, &loaded.facts(), limit_side.as_ref())
     }
 
     /// Compiles the list predicate for `action` on resources of `kind`
-    /// without any `resource_facts` call. A delegation action loads facts
-    /// of every product.
+    /// without any `resource_facts` call, conjoined with the limiting
+    /// principal's predicate when the actor carries one. A delegation action
+    /// loads facts of every product.
     pub async fn visibility_filter(
         &self,
         actor: &ActorContext,
         kind: &str,
         action: &ActionId,
     ) -> Result<VisibilityPredicate, EvalError> {
+        let scope = if is_delegation_action(action) {
+            ProductScope::All
+        } else {
+            ProductScope::Products(vec![action.product().to_string()])
+        };
         let loaded = if actor.is_root {
             LoadedFacts::empty(actor.principal)
         } else {
-            let scope = if is_delegation_action(action) {
-                ProductScope::All
-            } else {
-                ProductScope::Products(vec![action.product().to_string()])
-            };
-
-            self.load_facts(actor.principal, scope).await?
+            self.load_facts(actor.principal, scope.clone()).await?
         };
-
-        crate::eval::visibility_filter(
+        let primary = crate::eval::visibility_filter(
             actor.principal,
             actor.is_root,
             kind,
@@ -239,12 +266,39 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
             &actor.ceiling,
             self.settings.deny_mode,
             &loaded.facts(),
-        )
+        )?;
+        let Some(limit) = self
+            .load_limit_facts(actor, scope, Some(&loaded), true)
+            .await?
+        else {
+            return Ok(primary);
+        };
+        let limit_side = limit.side();
+        let limiting = match &limit_side {
+            crate::eval::LimitingSide::Inactive => VisibilityPredicate::Nothing,
+            crate::eval::LimitingSide::Active {
+                principal,
+                is_root,
+                facts,
+            } => crate::eval::visibility_filter(
+                *principal,
+                *is_root,
+                kind,
+                action,
+                &Ceiling::Unrestricted,
+                self.settings.deny_mode,
+                facts,
+            )?,
+        };
+
+        Ok(primary.conjoin(limiting))
     }
 
     /// The actor's effective actions on `target`, the only sanctioned input
     /// of [`crate::eval::can_delegate`]. An unavailable target is a
-    /// `FactsUnavailable` error.
+    /// `FactsUnavailable` error. The creator limit does not apply here: only
+    /// API keys carry it, and a key's ceiling never includes a delegation
+    /// action, so keys cannot delegate.
     pub async fn effective_actions(
         &self,
         actor: &ActorContext,

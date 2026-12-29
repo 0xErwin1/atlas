@@ -3,11 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::AuthorizationService;
 use super::timeout::{BoxFuture, within};
+use super::{ActorContext, AuthorizationService};
 use crate::eval::{
-    DenyRule, EvalError, EvaluationFacts, Existence, FactFailure, Grant, Membership,
-    MembershipFacts, Subject, grant_spec,
+    DenyRule, EvalError, EvaluationFacts, Existence, FactFailure, Grant, LimitingPrincipal,
+    LimitingSide, Membership, MembershipFacts, Subject, grant_spec,
 };
 use crate::ids::{GroupId, PrincipalId};
 use crate::ports::authorize::{
@@ -32,10 +32,38 @@ impl TargetFacts {
 }
 
 /// The evaluation facts resolved from one store load, bound to the actor.
+#[derive(Clone)]
 pub(super) struct LoadedFacts {
     grants: Vec<Grant>,
     denies: Vec<DenyRule>,
     membership: MembershipFacts,
+}
+
+/// The limiting principal's facts for one request.
+pub(super) enum LimitFacts {
+    Inactive,
+    Active {
+        principal: PrincipalId,
+        is_root: bool,
+        facts: LoadedFacts,
+    },
+}
+
+impl LimitFacts {
+    pub(super) fn side(&self) -> LimitingSide<'_> {
+        match self {
+            Self::Inactive => LimitingSide::Inactive,
+            Self::Active {
+                principal,
+                is_root,
+                facts,
+            } => LimitingSide::Active {
+                principal: *principal,
+                is_root: *is_root,
+                facts: facts.facts(),
+            },
+        }
+    }
 }
 
 impl LoadedFacts {
@@ -59,6 +87,43 @@ impl LoadedFacts {
 }
 
 impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<S, M> {
+    /// Loads the limiting principal's facts once: no load for an inactive
+    /// or root creator, the actor's own facts when the limiting principal is
+    /// the actor, and no load when no target exists to evaluate.
+    pub(super) async fn load_limit_facts(
+        &self,
+        actor: &ActorContext,
+        scope: ProductScope,
+        actor_facts: Option<&LoadedFacts>,
+        targets_exist: bool,
+    ) -> Result<Option<LimitFacts>, EvalError> {
+        let Some(limit) = &actor.limit else {
+            return Ok(None);
+        };
+
+        match limit {
+            LimitingPrincipal::Inactive => Ok(Some(LimitFacts::Inactive)),
+            LimitingPrincipal::Active { principal, is_root } => {
+                let facts = if !targets_exist || *is_root {
+                    LoadedFacts::empty(*principal)
+                } else if *principal == actor.principal {
+                    match actor_facts {
+                        Some(facts) => facts.clone(),
+                        None => self.load_facts(*principal, scope).await?,
+                    }
+                } else {
+                    self.load_facts(*principal, scope).await?
+                };
+
+                Ok(Some(LimitFacts::Active {
+                    principal: *principal,
+                    is_root: *is_root,
+                    facts,
+                }))
+            }
+        }
+    }
+
     /// Runs one provider call under the configured timeout, mapping a
     /// provider error and a timeout to their typed causes.
     async fn provider_call<'a, T>(
