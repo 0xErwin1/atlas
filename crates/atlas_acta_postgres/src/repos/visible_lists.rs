@@ -5,13 +5,16 @@
 //! and their gates are unchanged. Documents have their V2 variant beside the
 //! V1 list on `PgDocumentRepo`.
 
+use std::collections::BTreeMap;
+
 use atlas_acta::actor::WorkspaceCtx;
 use atlas_acta::entities::boards_tasks::{Board, Task};
 use atlas_acta::entities::identity::Workspace;
 use atlas_acta::entities::workspace_core::{Folder, Project};
 use atlas_acta::ids::{BoardId, ProjectId};
 use atlas_core::error::DomainError;
-use atlas_core::visibility::ListVisibility;
+use atlas_core::ids::SelectorSegment;
+use atlas_core::visibility::{ListVisibility, VisibilityTarget};
 use atlas_postgres::db_err;
 use sea_orm::sea_query::ArrayType;
 use sea_orm::{
@@ -22,7 +25,7 @@ use uuid::Uuid;
 use crate::entities::boards_tasks::{board, board_from, task, task_from};
 use crate::entities::identity::{workspace, workspace_from};
 use crate::entities::workspace_core::{folder, folder_from, project, project_from};
-use crate::visibility_sql::{VisibleKind, liveness_sql, predicate_to_sql};
+use crate::visibility_sql::{ACTA_PRODUCT, VisibleKind, liveness_sql, predicate_to_sql};
 
 pub struct PgVisibleListRepo {
     pub conn: DatabaseConnection,
@@ -141,8 +144,10 @@ impl PgVisibleListRepo {
     /// predicate that must also hold for the membership branch (enforced
     /// denies of `workspace::read` on the workspace). `None` suppresses the
     /// membership branch, as for an API key with an inactive creator. Every
-    /// kind runs its own fixed-shape query once, then the reachable workspaces
-    /// are loaded once.
+    /// kind runs its own fixed-shape query once, restricted to candidate
+    /// workspaces derived from the winning grant targets before the full
+    /// predicate decides (a wildcard-leading selector keeps all workspaces),
+    /// then the reachable workspaces are loaded once.
     pub async fn reachable_workspaces_v2(
         &self,
         member_principal: Option<Uuid>,
@@ -177,56 +182,10 @@ impl PgVisibleListRepo {
             if matches!(visibility, ListVisibility::Nothing) {
                 continue;
             }
-            let alias = if *kind == VisibleKind::Workspace {
-                "w"
-            } else {
-                LISTED
-            };
-            let mut values: Vec<Value> = Vec::new();
-            let fragment = predicate_to_sql(visibility, *kind, alias, 1);
-            values.extend(fragment.binds);
-            let excluded_param = excluded.as_ref().map(|excluded| {
-                values.push(excluded.clone());
-                values.len()
-            });
-            let sql = if *kind == VisibleKind::Workspace {
-                let from = excluded_param.map_or_else(
-                    || "acta.workspaces w".to_string(),
-                    |param| {
-                        format!(
-                            "(SELECT w.* FROM acta.workspaces w \
-                              WHERE w.id NOT IN (SELECT unnest(${param}::uuid[])) OFFSET 0) w"
-                        )
-                    },
-                );
-                format!(
-                    "SELECT DISTINCT w.id AS workspace_id FROM {from} \
-                     WHERE w.deleted_at IS NULL AND ({})",
-                    fragment.where_clause
-                )
-            } else {
-                let Some((table, liveness)) = kind_source(*kind) else {
-                    continue;
-                };
-                let from = excluded_param.map_or_else(
-                    || format!("{table} {LISTED}"),
-                    |param| {
-                        format!(
-                            "(SELECT {LISTED}.* FROM {table} {LISTED} \
-                              WHERE {LISTED}.workspace_id NOT IN (SELECT unnest(${param}::uuid[])) \
-                              OFFSET 0) {LISTED}"
-                        )
-                    },
-                );
-                format!(
-                    "SELECT DISTINCT {LISTED}.workspace_id AS workspace_id FROM {from} \
-                     WHERE {liveness} AND ({})",
-                    fragment.where_clause
-                )
-            };
+            let source = kind_source(*kind);
+            let (sql, values) = kind_reach_query(*kind, &source, visibility, excluded.as_ref());
             ids.extend(self.workspace_ids(sql, values).await?);
         }
-
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -328,25 +287,237 @@ impl PgVisibleListRepo {
     }
 }
 
-/// The table and liveness condition of a kind's live rows, `None` for the
-/// workspace itself (the outer query owns its table).
-fn kind_source(kind: VisibleKind) -> Option<(&'static str, String)> {
-    let table = match kind {
-        VisibleKind::Workspace => return None,
-        VisibleKind::Project => "acta.projects",
-        VisibleKind::Folder => "acta.folders",
-        VisibleKind::Document => "acta.documents",
-        VisibleKind::Board => "acta.boards",
-        VisibleKind::Task => "acta.tasks",
-        VisibleKind::Attachment => "acta.attachments",
-        VisibleKind::SavedSearch => "acta.saved_searches",
-        VisibleKind::TaskView => "acta.task_views",
-        VisibleKind::Webhook => "acta.webhook_subscriptions",
-        VisibleKind::AutomationRule => "acta.automation_rules",
-        VisibleKind::IntegrationConfig => "acta.integration_configs",
+/// The workspaces a predicate's winning grants can cover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkspaceCandidates {
+    /// Every workspace, when a grant selector can match any path root.
+    Any,
+    /// Workspaces named by literal roots and by referenced rows' current
+    /// workspaces. An empty set means no row can be covered.
+    Targeted(CandidateTargets),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CandidateTargets {
+    workspaces: Vec<Uuid>,
+    refs: BTreeMap<&'static str, Vec<Uuid>>,
+}
+
+impl CandidateTargets {
+    fn push_workspace(&mut self, workspace: Uuid) {
+        self.workspaces.push(workspace);
+    }
+
+    fn push_ref(&mut self, table: &'static str, id: Uuid) {
+        self.refs.entry(table).or_default().push(id);
+    }
+
+    fn normalize(mut self) -> Self {
+        self.workspaces.sort_unstable();
+        self.workspaces.dedup();
+        for ids in self.refs.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        self
+    }
+
+    fn union(self, other: Self) -> Self {
+        let mut merged = self;
+        merged.workspaces.extend(other.workspaces);
+        for (table, ids) in other.refs {
+            merged.refs.entry(table).or_default().extend(ids);
+        }
+        merged.normalize()
+    }
+}
+
+fn workspace_candidates(visibility: &ListVisibility) -> WorkspaceCandidates {
+    match visibility {
+        ListVisibility::All => WorkspaceCandidates::Any,
+        ListVisibility::Nothing => WorkspaceCandidates::Targeted(CandidateTargets::default()),
+        ListVisibility::Rules { grants, .. } => {
+            let mut targets = CandidateTargets::default();
+            for grant in grants
+                .iter()
+                .filter(|grant| grant.allow && grant.target.product() == ACTA_PRODUCT)
+            {
+                match &grant.target {
+                    VisibilityTarget::Ref(reference) => {
+                        if reference.kind() == "workspace"
+                            && let Ok(id) = Uuid::parse_str(reference.id())
+                        {
+                            targets.push_workspace(id);
+                        } else if let Some(table) = reference_table(reference.kind())
+                            && let Ok(id) = Uuid::parse_str(reference.id())
+                        {
+                            targets.push_ref(table, id);
+                        }
+                    }
+                    VisibilityTarget::Path(path) => {
+                        if let Some(root) = path.segments().next()
+                            && root.kind() == "workspace"
+                            && let Ok(id) = Uuid::parse_str(root.id())
+                        {
+                            targets.push_workspace(id);
+                        }
+                    }
+                    VisibilityTarget::Selector(selector) => match selector.segments().first() {
+                        Some(SelectorSegment::Literal(segment))
+                            if segment.kind() == "workspace" =>
+                        {
+                            if let Ok(id) = Uuid::parse_str(segment.id()) {
+                                targets.push_workspace(id);
+                            }
+                        }
+                        Some(SelectorSegment::Literal(_)) => {}
+                        Some(SelectorSegment::Any) | None => return WorkspaceCandidates::Any,
+                    },
+                }
+            }
+            WorkspaceCandidates::Targeted(targets.normalize())
+        }
+        // A conjunction permits only rows both sides permit, so every row it
+        // permits lies in each side's candidates. The union still contains
+        // all of them and the full predicate decides the rest.
+        ListVisibility::And(left, right) => {
+            match (workspace_candidates(left), workspace_candidates(right)) {
+                (WorkspaceCandidates::Any, other) | (other, WorkspaceCandidates::Any) => other,
+                (WorkspaceCandidates::Targeted(left), WorkspaceCandidates::Targeted(right)) => {
+                    WorkspaceCandidates::Targeted(left.union(right))
+                }
+            }
+        }
+    }
+}
+
+fn reference_table(kind: &str) -> Option<&'static str> {
+    match kind {
+        "project" => Some("acta.projects"),
+        "folder" => Some("acta.folders"),
+        "document" => Some("acta.documents"),
+        "board" => Some("acta.boards"),
+        "task" => Some("acta.tasks"),
+        "comment" => Some("acta.comments"),
+        "attachment" => Some("acta.attachments"),
+        "saved_search" => Some("acta.saved_searches"),
+        "task_view" => Some("acta.task_views"),
+        "webhook" => Some("acta.webhook_subscriptions"),
+        "automation_rule" => Some("acta.automation_rules"),
+        "integration_config" => Some("acta.integration_configs"),
+        _ => None,
+    }
+}
+
+fn candidate_condition(
+    targets: &CandidateTargets,
+    id_column: &str,
+    values: &mut Vec<Value>,
+) -> String {
+    if targets.workspaces.is_empty() && targets.refs.is_empty() {
+        return "FALSE".to_string();
+    }
+
+    let mut sources: Vec<String> = Vec::new();
+    if !targets.workspaces.is_empty() {
+        values.push(workspace_array(&targets.workspaces));
+        sources.push(format!("SELECT unnest(${}::uuid[])", values.len()));
+    }
+    for (table, ids) in &targets.refs {
+        values.push(workspace_array(ids));
+        sources.push(format!(
+            "SELECT workspace_id FROM {table} WHERE id = ANY(${}::uuid[])",
+            values.len()
+        ));
+    }
+
+    format!("{id_column} IN ({})", sources.join(" UNION "))
+}
+
+/// The table, alias, workspace column and liveness of one listed kind's rows.
+struct KindSource {
+    table: &'static str,
+    alias: &'static str,
+    workspace_column: &'static str,
+    liveness: String,
+}
+
+impl KindSource {
+    fn workspace_column(&self) -> String {
+        format!("{}.{}", self.alias, self.workspace_column)
+    }
+}
+
+fn kind_source(kind: VisibleKind) -> KindSource {
+    let (table, alias, workspace_column) = match kind {
+        VisibleKind::Workspace => ("acta.workspaces", "w", "id"),
+        VisibleKind::Project => ("acta.projects", LISTED, "workspace_id"),
+        VisibleKind::Folder => ("acta.folders", LISTED, "workspace_id"),
+        VisibleKind::Document => ("acta.documents", LISTED, "workspace_id"),
+        VisibleKind::Board => ("acta.boards", LISTED, "workspace_id"),
+        VisibleKind::Task => ("acta.tasks", LISTED, "workspace_id"),
+        VisibleKind::Attachment => ("acta.attachments", LISTED, "workspace_id"),
+        VisibleKind::SavedSearch => ("acta.saved_searches", LISTED, "workspace_id"),
+        VisibleKind::TaskView => ("acta.task_views", LISTED, "workspace_id"),
+        VisibleKind::Webhook => ("acta.webhook_subscriptions", LISTED, "workspace_id"),
+        VisibleKind::AutomationRule => ("acta.automation_rules", LISTED, "workspace_id"),
+        VisibleKind::IntegrationConfig => ("acta.integration_configs", LISTED, "workspace_id"),
     };
 
-    Some((table, liveness_sql(kind, LISTED)))
+    KindSource {
+        table,
+        alias,
+        workspace_column,
+        liveness: liveness_sql(kind, alias),
+    }
+}
+
+fn kind_reach_query(
+    kind: VisibleKind,
+    source: &KindSource,
+    visibility: &ListVisibility,
+    excluded: Option<&Value>,
+) -> (String, Vec<Value>) {
+    let mut values: Vec<Value> = Vec::new();
+    let fragment = predicate_to_sql(visibility, kind, source.alias, 1);
+    values.extend(fragment.binds);
+    let excluded_param = excluded.map(|excluded| {
+        values.push(excluded.clone());
+        values.len()
+    });
+    let workspace_column = source.workspace_column();
+    let mut inner_conditions: Vec<String> = Vec::new();
+    if let Some(param) = excluded_param {
+        inner_conditions.push(format!(
+            "{workspace_column} NOT IN (SELECT unnest(${param}::uuid[]))"
+        ));
+    }
+    if let WorkspaceCandidates::Targeted(targets) = workspace_candidates(visibility) {
+        inner_conditions.push(candidate_condition(
+            &targets,
+            &workspace_column,
+            &mut values,
+        ));
+    }
+    let from = if inner_conditions.is_empty() {
+        format!("{} {}", source.table, source.alias)
+    } else {
+        format!(
+            "(SELECT {}.* FROM {} {} WHERE {} OFFSET 0) {}",
+            source.alias,
+            source.table,
+            source.alias,
+            inner_conditions.join(" AND "),
+            source.alias
+        )
+    };
+    let sql = format!(
+        "SELECT DISTINCT {workspace_column} AS workspace_id FROM {from} \
+         WHERE {} AND ({})",
+        source.liveness, fragment.where_clause
+    );
+
+    (sql, values)
 }
 
 fn workspace_array(ids: &[Uuid]) -> Value {
