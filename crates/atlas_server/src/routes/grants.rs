@@ -682,6 +682,64 @@ fn grantee_fields(
     }
 }
 
+/// Rejects a user who is not a member of `workspace_id`, the recipient rule
+/// shared by V1 shares and the V2 grant route.
+pub(crate) async fn require_user_member(
+    db: &sea_orm::DatabaseConnection,
+    workspace_id: atlas_acta::ids::WorkspaceId,
+    user_id: UserId,
+) -> Result<(), ApiError> {
+    let membership_repo =
+        atlas_acta_postgres::repos::identity::PgMembershipRepo { conn: db.clone() };
+    let ctx = atlas_acta::actor::WorkspaceCtx::new(
+        workspace_id,
+        atlas_acta::actor::Actor::User(atlas_acta::actor::UserAttributionId(user_id.0)),
+    );
+    let membership = membership_repo
+        .find(&ctx, user_id)
+        .await
+        .map_err(|e| ApiError::Internal {
+            message: e.to_string(),
+        })?;
+
+    if membership.is_none() {
+        return Err(ApiError::InvalidInput {
+            message: "user is not a member of this workspace".into(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Rejects a group that does not belong to `workspace_id` or has been
+/// deleted, the recipient rule shared by V1 shares and the V2 grant route.
+pub(crate) async fn require_group_in_workspace(
+    db: &sea_orm::DatabaseConnection,
+    workspace_id: atlas_acta::ids::WorkspaceId,
+    group_id: GroupId,
+) -> Result<(), ApiError> {
+    let group_repo = PgGroupRepo { conn: db.clone() };
+
+    use atlas_custos::ports::group_repo::GroupRepo as GroupRepoTrait;
+    let group = group_repo
+        .get(group_id, atlas_custos::WorkspaceScope(workspace_id.0))
+        .await
+        .map_err(|e| ApiError::Internal {
+            message: e.to_string(),
+        })?
+        .ok_or_else(|| ApiError::InvalidInput {
+            message: "group not found in this workspace or has been deleted".into(),
+        })?;
+
+    if group.deleted_at.is_some() {
+        return Err(ApiError::InvalidInput {
+            message: "group not found in this workspace or has been deleted".into(),
+        });
+    }
+
+    Ok(())
+}
+
 fn parse_role(role: &str) -> Result<ResourceRole, ApiError> {
     match role {
         "viewer" => Ok(ResourceRole::Viewer),
@@ -711,24 +769,7 @@ async fn parse_principal(
     match principal.r#type.as_str() {
         "user" => {
             let uid = UserId(principal.id);
-            let membership_repo = atlas_acta_postgres::repos::identity::PgMembershipRepo {
-                conn: (*state.db).clone(),
-            };
-            let ctx = atlas_acta::actor::WorkspaceCtx::new(
-                *workspace_id,
-                atlas_acta::actor::Actor::User(atlas_acta::actor::UserAttributionId(uid.0)),
-            );
-            let m = membership_repo
-                .find(&ctx, uid)
-                .await
-                .map_err(|e| ApiError::Internal {
-                    message: e.to_string(),
-                })?;
-            if m.is_none() {
-                return Err(ApiError::InvalidInput {
-                    message: "user is not a member of this workspace".into(),
-                });
-            }
+            require_user_member(&state.db, *workspace_id, uid).await?;
             Ok((Some(uid), None, None))
         }
         "api_key" => {
@@ -772,27 +813,7 @@ async fn parse_principal(
         }
         "group" => {
             let gid = GroupId(principal.id);
-            let group_repo = PgGroupRepo {
-                conn: (*state.db).clone(),
-            };
-
-            use atlas_custos::ports::group_repo::GroupRepo as GroupRepoTrait;
-            let group = group_repo
-                .get(gid, atlas_custos::WorkspaceScope(workspace_id.0))
-                .await
-                .map_err(|e| ApiError::Internal {
-                    message: e.to_string(),
-                })?
-                .ok_or_else(|| ApiError::InvalidInput {
-                    message: "group not found in this workspace or has been deleted".into(),
-                })?;
-
-            if group.deleted_at.is_some() {
-                return Err(ApiError::InvalidInput {
-                    message: "group not found in this workspace or has been deleted".into(),
-                });
-            }
-
+            require_group_in_workspace(&state.db, *workspace_id, gid).await?;
             Ok((None, None, Some(gid)))
         }
         other => Err(ApiError::InvalidInput {
@@ -836,7 +857,7 @@ fn grant_to_dto(grant: &PermissionGrant, principal: &GrantPrincipal) -> GrantDto
     }
 }
 
-fn share_denied_to_api_error(denied: ShareDenied) -> ApiError {
+pub(crate) fn share_denied_to_api_error(denied: ShareDenied) -> ApiError {
     let message = match denied {
         ShareDenied::AgentCannotBeAdmin => {
             "Agents and scripts cannot be granted the Admin role.".to_string()
