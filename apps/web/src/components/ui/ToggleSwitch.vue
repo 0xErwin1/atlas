@@ -36,7 +36,7 @@ function onClick(current: boolean, disabled: boolean): void {
       v-bind="$attrs"
       type="button"
       role="switch"
-      class="atl-switch atl-cut-keycap"
+      class="atl-switch atl-cut-keycap atl-edge"
       :class="{ 'atl-switch--on': modelValue }"
       :aria-checked="modelValue"
       :disabled="disabled"
@@ -67,15 +67,14 @@ function onClick(current: boolean, disabled: boolean): void {
   margin-top: 1px;
   padding: 0;
   border: none;
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
-  background: var(--c-input);
+  background-color: var(--c-input);
   cursor: pointer;
-  transition: background 0.15s;
+  transition: background-color 0.15s;
 }
 
 .atl-switch--on {
-  background: var(--c-primary-fill);
-  box-shadow: none;
+  --atl-edge-color: transparent;
+  background-color: var(--c-primary-fill);
 }
 
 .atl-switch:disabled {

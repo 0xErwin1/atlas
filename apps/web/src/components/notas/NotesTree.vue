@@ -366,7 +366,7 @@ defineExpose({
             v-model="editValue"
             type="text"
             placeholder="Page name…"
-            class="notes-inline-input"
+            class="notes-inline-input atl-cut-control atl-edge"
             @keydown="onEditKeydown"
             @blur="commitEdit"
           />
@@ -410,7 +410,7 @@ defineExpose({
             v-model="editValue"
             type="text"
             placeholder="Board name…"
-            class="notes-inline-input"
+            class="notes-inline-input atl-cut-control atl-edge"
             @keydown="onEditKeydown"
             @blur="commitEdit"
           />
@@ -458,7 +458,7 @@ defineExpose({
         v-model="editValue"
         type="text"
         :placeholder="editActive.kind === 'new-doc' ? 'Page name…' : editActive.kind === 'new-board' ? 'Board name…' : 'Folder name…'"
-        class="notes-inline-input"
+        class="notes-inline-input atl-cut-control atl-edge"
         @keydown="onEditKeydown"
         @blur="commitEdit"
       />
@@ -532,24 +532,11 @@ defineExpose({
   flex: 1;
   height: 28px;
   padding: 0 6px;
-  background: var(--c-input);
+  background-color: var(--c-input);
   border: none;
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
-  clip-path: polygon(
-    var(--cut-control) 0,
-    100% 0,
-    100% calc(100% - var(--cut-control)),
-    calc(100% - var(--cut-control)) 100%,
-    0 100%,
-    0 var(--cut-control)
-  );
   font-size: var(--fs-field);
   font-family: var(--font-ui);
   color: var(--c-strong);
   outline: none;
-}
-
-.notes-inline-input:focus-visible {
-  box-shadow: var(--shadow-ring);
 }
 </style>

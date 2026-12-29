@@ -8,14 +8,14 @@
 
 <template>
   <span
-    class="atl-cut-keycap inline-flex items-center select-none"
+    class="atl-cut-keycap atl-edge inline-flex items-center select-none"
     :style="{
       gap: '6px',
       height: '22px',
       padding: '0 8px',
       color: 'var(--c-agent)',
-      background: 'var(--c-agent-bg)',
-      boxShadow: 'inset 0 0 0 1px var(--c-agent-border)',
+      backgroundColor: 'var(--c-agent-bg)',
+      '--atl-edge-color': 'var(--c-agent-border)',
       fontFamily: 'var(--font-mono)',
       fontSize: 'var(--fs-xs)',
       fontWeight: 'var(--fw-medium)',

@@ -184,7 +184,7 @@ defineExpose({ openNewPage, refresh });
           <SidebarViews :active-view-id="activeViewId" />
           <button
             type="button"
-            class="notes-sidebar-footer"
+            class="notes-sidebar-footer atl-cut-control atl-edge-focus"
             title="New project"
             aria-label="New project"
             @click="openFooterMenu"
@@ -254,24 +254,16 @@ defineExpose({ openNewPage, refresh });
   margin: 8px 0 8px 8px;
   padding: 0 9px;
   border: none;
-  background: transparent;
+  background-color: transparent;
   color: var(--c-muted);
   cursor: pointer;
   font-size: var(--fs-xs);
   font-weight: var(--fw-medium);
   text-align: left;
-  clip-path: polygon(
-    var(--cut-control) 0,
-    100% 0,
-    100% calc(100% - var(--cut-control)),
-    calc(100% - var(--cut-control)) 100%,
-    0 100%,
-    0 var(--cut-control)
-  );
 }
 
 .notes-sidebar-footer:hover {
-  background: var(--c-hover);
+  background-color: var(--c-hover);
   color: var(--c-strong);
 }
 </style>

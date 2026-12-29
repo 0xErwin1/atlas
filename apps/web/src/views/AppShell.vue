@@ -104,7 +104,7 @@ const showMainOnMobile = computed(() => props.mobileDetail || !hasSidebar.value)
       </template>
     </ContextSidebar>
 
-    <div class="atl-island atl-cut-card flex-1">
+    <div class="atl-island atl-cut-card atl-edge-island flex-1">
       <div class="flex flex-1 min-h-0">
         <main
           class="flex flex-col flex-1 min-w-0 overflow-hidden"

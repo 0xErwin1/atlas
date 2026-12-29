@@ -36,12 +36,11 @@ useOverlayEscape(
       <div
         role="dialog"
         :aria-label="ariaLabel || title || 'Sheet'"
-        class="atl-sheet atl-cut-modal flex flex-col"
+        class="atl-sheet atl-cut-modal atl-edge-island flex flex-col"
         style="
           width: 100%;
           max-height: 88vh;
           background-color: var(--c-panel);
-          box-shadow: inset 0 0 0 var(--bw-thin) var(--c-island-edge);
           overflow: hidden;
         "
       >

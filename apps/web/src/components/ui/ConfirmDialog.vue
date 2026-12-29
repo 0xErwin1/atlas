@@ -108,8 +108,8 @@ useOverlayEscape(
       @mousedown.self="emit('cancel')"
     >
       <div class="atl-dialog-float" :style="{ width: `${width}px`, maxWidth: '100%' }">
-        <div role="dialog" aria-modal="true" class="atl-dialog-frame atl-cut-modal" style="font-family: var(--font-ui);">
-          <div class="atl-dialog-island atl-cut-card">
+        <div role="dialog" aria-modal="true" class="atl-dialog-frame atl-cut-modal atl-edge" style="font-family: var(--font-ui);">
+          <div class="atl-dialog-island atl-cut-card atl-edge-island">
             <div class="flex items-start" style="gap: 14px; padding: 20px 20px 0;">
               <span
                 class="atl-cut-input flex items-center justify-center shrink-0"
@@ -163,7 +163,7 @@ useOverlayEscape(
               style="gap: 6px; margin: 12px 20px 0; font-size: var(--fs-sm); color: var(--c-muted);"
             >
               Type <code style="color: var(--c-strong); font-family: var(--font-mono);">{{ confirmationText }}</code> to confirm
-              <input v-model="confirmationValue" class="atl-confirm-input atl-cut-input" autocomplete="off" />
+              <input v-model="confirmationValue" class="atl-confirm-input atl-cut-input atl-edge" autocomplete="off" />
             </label>
 
             <div
@@ -205,13 +205,11 @@ useOverlayEscape(
 
 .atl-dialog-frame {
   padding: 8px;
-  background: var(--c-desk);
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  background-color: var(--c-desk);
 }
 
 .atl-dialog-island {
-  background: var(--c-panel);
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-island-edge);
+  background-color: var(--c-panel);
   overflow: hidden;
 }
 
@@ -219,13 +217,8 @@ useOverlayEscape(
   height: var(--h-input);
   padding: 0 10px;
   border: none;
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
-  background: var(--c-input);
+  background-color: var(--c-input);
   color: var(--c-strong);
   font-size: var(--fs-field);
-}
-
-.atl-confirm-input:focus-visible {
-  box-shadow: var(--shadow-ring);
 }
 </style>

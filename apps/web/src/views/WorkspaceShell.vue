@@ -140,7 +140,7 @@ function openSearch(): void {
       <NotesSidebar ref="sidebarRef" />
     </ContextSidebar>
 
-    <div class="atl-island atl-cut-card flex-1">
+    <div class="atl-island atl-cut-card atl-edge-island flex-1">
       <TabStrip
         v-if="docsTabs.length > 0"
         :tabs="docsTabs"

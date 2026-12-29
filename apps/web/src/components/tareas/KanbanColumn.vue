@@ -197,7 +197,7 @@ function onSortableMove(event: DragAutoScrollMoveEvent, originalEvent: Event): v
           ref="renameRef"
           v-model="draftName"
           type="text"
-          class="atl-col-rename"
+          class="atl-col-rename atl-cut-input atl-edge"
           aria-label="Status name"
           @keydown.enter="saveEdit"
           @keydown.esc="cancelEdit"
@@ -228,7 +228,7 @@ function onSortableMove(event: DragAutoScrollMoveEvent, originalEvent: Event): v
         data-lpignore="true"
         data-bwignore
         placeholder="Task title…"
-        class="atl-quick-add"
+        class="atl-quick-add atl-cut-input atl-edge"
         aria-label="New task title"
         @keydown="onAddKeydown"
         @blur="commitAdd"
@@ -308,14 +308,14 @@ function onSortableMove(event: DragAutoScrollMoveEvent, originalEvent: Event): v
 }
 
 .atl-col-rename {
+  --atl-edge-color: var(--c-ring);
+  --atl-edge-width: var(--bw-focus);
   flex: 1 1 auto;
   min-width: 0;
   height: 28px;
   padding: 0 8px;
-  background: var(--c-input);
+  background-color: var(--c-input);
   border: none;
-  box-shadow: var(--shadow-ring);
-  clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
   font-size: var(--fs-sm);
   font-weight: var(--fw-semibold);
   color: var(--c-strong);
@@ -347,10 +347,8 @@ function onSortableMove(event: DragAutoScrollMoveEvent, originalEvent: Event): v
   min-width: 0;
   height: 32px;
   padding: 0 9px;
-  background: var(--c-input);
+  background-color: var(--c-input);
   border: none;
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
-  clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
   font-size: var(--fs-field);
   font-family: var(--font-ui);
   color: var(--c-strong);
@@ -366,6 +364,7 @@ function onSortableMove(event: DragAutoScrollMoveEvent, originalEvent: Event): v
 }
 
 .atl-quick-add:focus {
-  box-shadow: var(--shadow-ring);
+  --atl-edge-color: var(--c-ring);
+  --atl-edge-width: var(--bw-focus);
 }
 </style>

@@ -58,7 +58,7 @@ function onInput(event: Event) {
     <!-- `control` overrides the default text input with an arbitrary control
          (Dropdown, DatePicker, …) inside the same label/helper/error shell. -->
     <slot name="control">
-      <div class="atl-field-box atl-cut-input" :class="{ 'atl-field-box--error': error }">
+      <div class="atl-field-box atl-cut-input atl-edge" :class="{ 'atl-field-box--error': error }">
         <input
           :id="id"
           :value="modelValue"
@@ -115,15 +115,15 @@ function onInput(event: Event) {
   height: var(--h-input);
   padding: 0 4px 0 10px;
   background-color: var(--c-input);
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
 }
 
 .atl-field-box--error {
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-danger);
+  --atl-edge-color: var(--c-danger);
 }
 
 .atl-field-box:focus-within {
-  box-shadow: var(--shadow-ring);
+  --atl-edge-color: var(--c-ring);
+  --atl-edge-width: var(--bw-focus);
 }
 
 .atl-field-input {
