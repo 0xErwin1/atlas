@@ -28,8 +28,8 @@ use std::time::Duration;
 
 use crate::eval::{
     BatchRequest, BatchTarget, Catalog, Ceiling, DenyMode, EffectiveActions, EffectiveRequest,
-    EvalError, EvalRequest, Evaluated, Existence, FactFailure, VisibilityPredicate,
-    evaluate_batch_limited, evaluate_limited, is_delegation_action,
+    EvalError, EvalRequest, Evaluated, Existence, FactFailure, GrantTarget, VisibilityPredicate,
+    enforced_deny_targets, evaluate_batch_limited, evaluate_limited, is_delegation_action,
 };
 use crate::ids::PrincipalId;
 use crate::ports::authorize::{AuthorizationFactsStore, GroupMembershipSource, ProductScope};
@@ -248,50 +248,110 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
         kind: &str,
         action: &ActionId,
     ) -> Result<VisibilityPredicate, EvalError> {
-        let scope = if is_delegation_action(action) {
+        self.visibility_filters(actor, &[(kind, action)])
+            .await?
+            .into_iter()
+            .next()
+            .map(|(predicate, _)| predicate)
+            .ok_or(EvalError::FactsUnavailable {
+                cause: FactFailure::Internal,
+            })
+    }
+
+    /// Compiles each `(kind, action)` list predicate with one stored-facts
+    /// load, also returning each question's enforced deny targets even when
+    /// no grant allows the action (the predicate is then `Nothing`).
+    pub async fn visibility_filters(
+        &self,
+        actor: &ActorContext,
+        queries: &[(&str, &ActionId)],
+    ) -> Result<Vec<(VisibilityPredicate, Vec<GrantTarget>)>, EvalError> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let scope = if queries
+            .iter()
+            .any(|(_, action)| is_delegation_action(action))
+        {
             ProductScope::All
         } else {
-            ProductScope::Products(vec![action.product().to_string()])
+            let products: BTreeSet<String> = queries
+                .iter()
+                .map(|(_, action)| action.product().to_string())
+                .collect();
+            ProductScope::Products(products.into_iter().collect())
         };
         let loaded = if actor.is_root {
             LoadedFacts::empty(actor.principal)
         } else {
             self.load_facts(actor.principal, scope.clone()).await?
         };
-        let primary = crate::eval::visibility_filter(
-            actor.principal,
-            actor.is_root,
-            kind,
-            action,
-            &actor.ceiling,
-            self.settings.deny_mode,
-            &loaded.facts(),
-        )?;
-        let Some(limit) = self
+        let limit = self
             .load_limit_facts(actor, scope, Some(&loaded), true)
-            .await?
-        else {
-            return Ok(primary);
-        };
-        let limit_side = limit.side();
-        let limiting = match &limit_side {
-            crate::eval::LimitingSide::Inactive => VisibilityPredicate::Nothing,
-            crate::eval::LimitingSide::Active {
-                principal,
-                is_root,
-                facts,
-            } => crate::eval::visibility_filter(
-                *principal,
-                *is_root,
+            .await?;
+        let limit_side = limit.as_ref().map(LimitFacts::side);
+        let mut answers = Vec::with_capacity(queries.len());
+
+        for (kind, action) in queries {
+            let primary = crate::eval::visibility_filter(
+                actor.principal,
+                actor.is_root,
                 kind,
                 action,
-                &Ceiling::Unrestricted,
+                &actor.ceiling,
                 self.settings.deny_mode,
-                facts,
-            )?,
-        };
+                &loaded.facts(),
+            )?;
+            let mut denies = if actor.is_root {
+                Vec::new()
+            } else {
+                enforced_deny_targets(
+                    actor.principal,
+                    kind,
+                    action,
+                    self.settings.deny_mode,
+                    &loaded.facts(),
+                )?
+            };
+            let predicate = match &limit_side {
+                None => primary,
+                Some(crate::eval::LimitingSide::Inactive) => VisibilityPredicate::Nothing,
+                Some(crate::eval::LimitingSide::Active {
+                    principal,
+                    is_root,
+                    facts,
+                }) => {
+                    if !*is_root {
+                        for target in enforced_deny_targets(
+                            *principal,
+                            kind,
+                            action,
+                            self.settings.deny_mode,
+                            facts,
+                        )? {
+                            if !denies.contains(&target) {
+                                denies.push(target);
+                            }
+                        }
+                    }
+                    let limiting = crate::eval::visibility_filter(
+                        *principal,
+                        *is_root,
+                        kind,
+                        action,
+                        &Ceiling::Unrestricted,
+                        self.settings.deny_mode,
+                        facts,
+                    )?;
+                    primary.conjoin(limiting)
+                }
+            };
 
-        Ok(primary.conjoin(limiting))
+            answers.push((predicate, denies));
+        }
+
+        Ok(answers)
     }
 
     /// The actor's effective actions on `target`, the only sanctioned input
