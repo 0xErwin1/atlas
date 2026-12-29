@@ -14,6 +14,7 @@ pub mod policy;
 pub mod v2_access;
 pub(crate) mod v2_caller;
 pub mod v2_ceiling;
+pub mod v2_enforce;
 pub mod v2_reachable_workspaces;
 pub mod v2_service;
 pub mod v2_shadow;

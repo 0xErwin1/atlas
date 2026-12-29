@@ -10,8 +10,8 @@ use crate::authz::v2_service::{ServerAuthorizationService, build_authorization_s
 use crate::authz::v2_shadow::ShadowIndex;
 use crate::config::{
     AtlasConfig, DEFAULT_MAX_ATTACHMENT_BYTES, DenyModeConfig, DispatcherConfig,
-    EmbeddingProviderKind, SearchSemanticConfig, ShadowMode, StorageConfig, env_var_nonempty,
-    read_env,
+    EmbeddingProviderKind, EnforcementMode, SearchSemanticConfig, ShadowMode, StorageConfig,
+    env_var_nonempty, read_env,
 };
 use crate::crypto::WebhookCrypto;
 use crate::embeddings::{DeterministicEmbeddingProvider, OpenAiCompatibleEmbeddingProvider};
@@ -122,6 +122,10 @@ pub struct AppState {
     /// Registry-derived `operation_id -> V2Target` for the shadow path,
     /// built once beside `route_index`.
     pub shadow_index: Arc<ShadowIndex>,
+    /// `ATLAS_CUSTOS_ENFORCE_AUTHORIZE`: when `On`, the extractors decide
+    /// from the V2 answer to the route's declared question instead of V1.
+    /// Off by default; tests set it via [`Self::with_enforce_mode`].
+    pub enforce_authorize: EnforcementMode,
 }
 
 impl AppState {
@@ -186,6 +190,7 @@ impl AppState {
             authorization,
             authorize_timeout: cfg.custos.authorize_timeout,
             shadow_authorize: cfg.custos.shadow_authorize,
+            enforce_authorize: cfg.custos.enforce_authorize,
             shadow_index,
             registry,
             diagnostics,
@@ -284,6 +289,7 @@ impl AppState {
             authorization,
             authorize_timeout: std::time::Duration::from_millis(2000),
             shadow_authorize: ShadowMode::Off,
+            enforce_authorize: EnforcementMode::Off,
             shadow_index,
             registry,
             diagnostics,
@@ -353,6 +359,13 @@ impl AppState {
     /// the shadow path against an otherwise identical server.
     pub fn with_shadow_mode(mut self, mode: ShadowMode) -> Self {
         self.shadow_authorize = mode;
+        self
+    }
+
+    /// Sets the V2 enforcement switch; the test seam for running a request
+    /// or an existing API suite with V2 deciding.
+    pub fn with_enforce_mode(mut self, mode: EnforcementMode) -> Self {
+        self.enforce_authorize = mode;
         self
     }
 

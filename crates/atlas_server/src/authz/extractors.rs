@@ -10,7 +10,11 @@ use atlas_core::principal::ApiKeyId;
 use atlas_core::principal::UserId;
 use atlas_custos::entities::identity::User;
 
+use crate::authz::v2_enforce::{
+    effective_authority, enforce, enforced_member_role, required_question, resolve_target,
+};
 use crate::authz::v2_shadow::{ShadowProbe, V1Outcome, observe};
+use crate::config::EnforcementMode;
 use crate::{
     auth::middleware::Principal,
     authz::authorized::{
@@ -46,10 +50,97 @@ impl FromRequestParts<AppState> for WorkspaceMember {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if state.enforce_authorize == EnforcementMode::On {
+            return Self::decide_enforced(parts, state).await;
+        }
+
         let mut probe = ShadowProbe::new(state, parts);
         let outcome = Self::decide(parts, state, &mut probe).await;
         observe(state, &probe, V1Outcome::of(&outcome)).await;
         outcome
+    }
+}
+
+impl WorkspaceMember {
+    async fn decide_enforced(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let principal = parts
+            .extensions
+            .get::<Principal>()
+            .cloned()
+            .ok_or(ApiError::Unauthorized)?;
+        let Path(params): Path<HashMap<String, String>> = Path::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::NotFound)?;
+        let ws_slug = params.get("ws").ok_or(ApiError::NotFound)?.clone();
+        let workspace = PgWorkspaceRepo {
+            conn: (*state.db).clone(),
+        }
+        .find_by_slug(&ws_slug)
+        .await
+        .map_err(|e| ApiError::Internal {
+            message: e.to_string(),
+        })?
+        .ok_or(ApiError::NotFound)?;
+
+        let user = match &principal {
+            Principal::User(user_id) => {
+                let user = PgUserRepo {
+                    conn: (*state.db).clone(),
+                }
+                .find_by_id(*user_id)
+                .await
+                .map_err(|e| ApiError::Internal {
+                    message: e.to_string(),
+                })?
+                .ok_or(ApiError::Unauthorized)?;
+                if user.disabled_at.is_some() {
+                    return Err(ApiError::Unauthorized);
+                }
+                Some(user)
+            }
+            Principal::ApiKey(_) => None,
+        };
+
+        let question = required_question(state, parts)?;
+        let target = resolve_target(&question.declared, &params, &workspace, || None)
+            .ok_or(ApiError::NotFound)?;
+        let enforced = enforce(state, principal.clone(), question, target).await?;
+        let (role, _) = effective_authority(state, &enforced.actor, &enforced.target).await?;
+        let domain_principal = match &principal {
+            Principal::User(uid) => atlas_core::principal::Principal::User(*uid),
+            Principal::ApiKey(kid) => atlas_core::principal::Principal::ApiKey(*kid),
+        };
+        let membership = match &domain_principal {
+            atlas_core::principal::Principal::User(user_id) => enforced_member_role(role, None)
+                .map(|role| {
+                    let now = chrono::Utc::now();
+                    atlas_acta::entities::identity::WorkspaceMembership {
+                        id: atlas_acta::ids::MembershipId::new(),
+                        workspace_id: workspace.id,
+                        user_id: *user_id,
+                        role,
+                        created_at: now,
+                        updated_at: now,
+                    }
+                }),
+            atlas_core::principal::Principal::ApiKey(_)
+            | atlas_core::principal::Principal::Group(_) => None,
+        };
+
+        match principal {
+            Principal::User(_) => Ok(WorkspaceMember {
+                workspace,
+                user,
+                api_key_id: None,
+                membership,
+            }),
+            Principal::ApiKey(key_id) => Ok(WorkspaceMember {
+                workspace,
+                user: None,
+                api_key_id: Some(key_id),
+                membership: None,
+            }),
+        }
     }
 }
 
@@ -176,10 +267,72 @@ impl FromRequestParts<AppState> for WorkspaceAccess {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if state.enforce_authorize == EnforcementMode::On {
+            return Self::decide_enforced(parts, state).await;
+        }
+
         let mut probe = ShadowProbe::new(state, parts);
         let outcome = Self::decide(parts, state, &mut probe).await;
         observe(state, &probe, V1Outcome::of(&outcome)).await;
         outcome
+    }
+}
+
+impl WorkspaceAccess {
+    async fn decide_enforced(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let principal = parts
+            .extensions
+            .get::<Principal>()
+            .cloned()
+            .ok_or(ApiError::Unauthorized)?;
+        let Path(params): Path<HashMap<String, String>> = Path::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::NotFound)?;
+        let ws_slug = params.get("ws").ok_or(ApiError::NotFound)?.clone();
+        let workspace = PgWorkspaceRepo {
+            conn: (*state.db).clone(),
+        }
+        .find_by_slug(&ws_slug)
+        .await
+        .map_err(|e| ApiError::Internal {
+            message: e.to_string(),
+        })?
+        .ok_or(ApiError::NotFound)?;
+
+        let question = required_question(state, parts)?;
+        let target = resolve_target(&question.declared, &params, &workspace, || None)
+            .ok_or(ApiError::NotFound)?;
+        let enforced = enforce(state, principal.clone(), question, target).await?;
+        let (role, _) = effective_authority(state, &enforced.actor, &enforced.target).await?;
+        let domain_principal = match &principal {
+            Principal::User(uid) => atlas_core::principal::Principal::User(*uid),
+            Principal::ApiKey(kid) => atlas_core::principal::Principal::ApiKey(*kid),
+        };
+        let membership = enforced_member_role(role, None);
+        let bypass = enforced.actor.is_root;
+        let read_scopes = match &principal {
+            Principal::User(_) => None,
+            Principal::ApiKey(key_id) => {
+                let key = PgApiKeyRepo {
+                    conn: (*state.db).clone(),
+                }
+                .get_by_id(*key_id)
+                .await
+                .map_err(|e| ApiError::Internal {
+                    message: e.to_string(),
+                })?
+                .ok_or(ApiError::NotFound)?;
+                Some(ReadScopeSet::from_scopes(&key.scopes))
+            }
+        };
+
+        Ok(WorkspaceAccess {
+            principal: domain_principal,
+            workspace,
+            membership,
+            bypass,
+            read_scopes,
+        })
     }
 }
 
@@ -444,10 +597,66 @@ impl FromRequestParts<AppState> for WorkspaceOwnerOrAdmin {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if state.enforce_authorize == EnforcementMode::On {
+            return Self::decide_enforced(parts, state).await;
+        }
+
         let mut probe = ShadowProbe::new(state, parts);
         let outcome = Self::decide(parts, state, &mut probe).await;
         observe(state, &probe, V1Outcome::of(&outcome)).await;
         outcome
+    }
+}
+
+impl WorkspaceOwnerOrAdmin {
+    async fn decide_enforced(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let principal = parts
+            .extensions
+            .get::<Principal>()
+            .cloned()
+            .ok_or(ApiError::Unauthorized)?;
+        let user_id = match principal {
+            Principal::User(uid) => uid,
+            Principal::ApiKey(_) => {
+                return Err(ApiError::Forbidden {
+                    message: "API keys cannot manage workspace members".into(),
+                });
+            }
+        };
+        let Path(params): Path<HashMap<String, String>> = Path::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::NotFound)?;
+        let ws_slug = params.get("ws").ok_or(ApiError::NotFound)?.clone();
+        let workspace = PgWorkspaceRepo {
+            conn: (*state.db).clone(),
+        }
+        .find_by_slug(&ws_slug)
+        .await
+        .map_err(|e| ApiError::Internal {
+            message: e.to_string(),
+        })?
+        .ok_or(ApiError::NotFound)?;
+
+        let question = required_question(state, parts)?;
+        let target = resolve_target(&question.declared, &params, &workspace, || None)
+            .ok_or(ApiError::NotFound)?;
+        let enforced = enforce(state, Principal::User(user_id), question, target).await?;
+        let (_, owner) = effective_authority(state, &enforced.actor, &enforced.target).await?;
+        let caller_is_root = enforced.actor.is_root;
+        let caller_class = if caller_is_root {
+            CallerClass::BreakGlass
+        } else if owner {
+            CallerClass::Owner
+        } else {
+            CallerClass::Admin
+        };
+
+        Ok(WorkspaceOwnerOrAdmin {
+            workspace,
+            caller_user_id: user_id,
+            caller_class,
+            caller_is_root,
+        })
     }
 }
 

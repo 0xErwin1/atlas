@@ -40,6 +40,7 @@ pub(crate) enum Caller {
         key_id: ApiKeyId,
         ceiling: Ceiling,
         creator_user_id: UserId,
+        is_global: bool,
     },
 }
 
@@ -82,6 +83,7 @@ pub(crate) async fn caller(state: &AppState, principal: AuthPrincipal) -> Result
                 key_id,
                 ceiling: api_key_ceiling(&key.scopes),
                 creator_user_id: key.created_by_user_id,
+                is_global: key.is_global,
             })
         }
     }
@@ -101,6 +103,7 @@ pub(crate) async fn question_actor(
             key_id,
             ceiling,
             creator_user_id,
+            is_global,
         } => {
             let principal = api_key_principal(&state.db, key_id)
                 .await
@@ -115,6 +118,24 @@ pub(crate) async fn question_actor(
                 tracing::error!(%error, "the creator of an api key could not be loaded");
                 ApiError::AuthorizationUnavailable
             })?;
+
+            if is_global {
+                return Ok(match creator {
+                    Some(user) if user.disabled_at.is_none() => ActorContext {
+                        principal: PrincipalId::from(user.id),
+                        is_root: false,
+                        ceiling,
+                        limit: None,
+                    },
+                    Some(_) | None => ActorContext {
+                        principal,
+                        is_root: false,
+                        ceiling,
+                        limit: Some(LimitingPrincipal::Inactive),
+                    },
+                });
+            }
+
             let limit = match creator {
                 // A personal key acts as its creator, who cannot narrow it.
                 Some(user)

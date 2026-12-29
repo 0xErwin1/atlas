@@ -33,7 +33,11 @@ use atlas_custos::entities::identity::User;
 
 use super::batch_authorization::ProjectionAuthContext;
 use super::policy::{ChainSegment, ResolutionInput, ResolutionQuery, ResourceChain, resolve};
+use crate::authz::v2_enforce::{
+    effective_authority, enforce, enforced_member_role, required_question, resolve_target,
+};
 use crate::authz::v2_shadow::{ShadowProbe, V1Outcome, acta_ref, observe};
+use crate::config::EnforcementMode;
 use crate::{
     auth::middleware::Principal as MiddlewarePrincipal,
     error::ApiError,
@@ -1063,6 +1067,10 @@ where
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if state.enforce_authorize == EnforcementMode::On {
+            return Self::decide_enforced(parts, state).await;
+        }
+
         let mut probe = ShadowProbe::new(state, parts);
         let outcome = Self::decide(parts, state, &mut probe).await;
         observe(state, &probe, V1Outcome::of(&outcome)).await;
@@ -1077,6 +1085,71 @@ where
     M: MinRole + 'static,
     S: RequiredScope + 'static,
 {
+    async fn decide_enforced(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let middleware_principal = parts
+            .extensions
+            .get::<MiddlewarePrincipal>()
+            .cloned()
+            .ok_or(ApiError::Unauthorized)?;
+        let path_params: Path<HashMap<String, String>> = Path::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::NotFound)?;
+        let ws_slug = path_params.get("ws").ok_or(ApiError::NotFound)?.clone();
+        let ws_repo = PgWorkspaceRepo {
+            conn: (*state.db).clone(),
+        };
+        let workspace = ws_repo
+            .find_by_slug(&ws_slug)
+            .await
+            .map_err(|e| ApiError::Internal {
+                message: e.to_string(),
+            })?
+            .ok_or(ApiError::NotFound)?;
+
+        let path_map_value =
+            serde_json::to_value(&path_params.0).map_err(|e| ApiError::Internal {
+                message: e.to_string(),
+            })?;
+        let params: R::PathParams = serde_json::from_value(path_map_value)
+            .or_else(|_| serde_json::from_value(serde_json::Value::Null))
+            .map_err(|e| ApiError::Internal {
+                message: e.to_string(),
+            })?;
+        let (resource, chain) = R::resolve(&state.db, &workspace, params).await?;
+
+        if !R::ALLOWS_ARCHIVED_WRITES && is_mutating(&parts.method) {
+            reject_archived_board(&state.db, &chain).await?;
+        }
+
+        let question = required_question(state, parts)?;
+        let principal = match middleware_principal.clone() {
+            MiddlewarePrincipal::User(uid) => Principal::User(uid),
+            MiddlewarePrincipal::ApiKey(kid) => Principal::ApiKey(kid),
+        };
+        let target = resolve_target(&question.declared, &path_params.0, &workspace, || {
+            resource.v2_target()
+        })
+        .ok_or(ApiError::NotFound)?;
+        let enforced = enforce(state, middleware_principal, question, target).await?;
+        let (effective, _) = effective_authority(state, &enforced.actor, &enforced.target).await?;
+        let membership = enforced_member_role(effective, None);
+
+        Ok(Authorized {
+            principal: principal.clone(),
+            projection_context: ProjectionAuthContext::from_enforced(
+                workspace.id,
+                principal,
+                state.authorization.clone(),
+                enforced.actor.clone(),
+            ),
+            workspace,
+            resource,
+            effective,
+            membership,
+            _min: PhantomData,
+        })
+    }
+
     async fn decide(
         parts: &mut Parts,
         state: &AppState,

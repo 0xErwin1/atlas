@@ -16,10 +16,13 @@ use atlas_acta_postgres::repos::identity::{
 };
 use atlas_acta_postgres::repos::workspace_core::PgPropertyDefinitionRepo;
 use atlas_client::AtlasClient;
+use atlas_core::error::DomainError;
 use atlas_custos_postgres::repos::identity::{
     PgActivationTokenRepo, PgApiKeyRepo, PgSessionRepo, PgUserRepo,
 };
 use atlas_server::{
+    authz::v2_access,
+    config::EnforcementMode,
     persistence::repos::{NewUser, PgFolderRepo, PgProjectRepo, User, UserRepo},
     state::AppState,
 };
@@ -86,8 +89,11 @@ impl TestDb {
         }
     }
 
-    pub(crate) fn membership_repo(&self) -> PgMembershipRepo {
-        PgMembershipRepo {
+    pub(crate) fn membership_repo(&self) -> TestMembershipRepo {
+        TestMembershipRepo {
+            inner: PgMembershipRepo {
+                conn: self.conn().clone(),
+            },
             conn: self.conn().clone(),
         }
     }
@@ -126,6 +132,121 @@ impl TestDb {
         if let Err(error) = self.fixture.teardown().await {
             tracing::warn!(%error, "test database teardown failed");
         }
+    }
+}
+
+/// Test-side membership repository: when the suite runs with the V2
+/// switch on (`ATLAS_TEST_ENFORCE_AUTHORIZE=on`), test seeding writes the
+/// same V2 rows the production dual-write writes, so the enforced suites run
+/// on databases whose V2 rows come from the dual-write.
+pub(crate) struct TestMembershipRepo {
+    inner: PgMembershipRepo,
+    conn: DatabaseConnection,
+}
+
+fn test_v2_registry() -> atlas_core::registry::Registry {
+    atlas_core::registry::build(atlas_server::reg5::reg5_component_entries(
+        atlas_server::reg5::StorageBackend::Filesystem,
+    ))
+    .expect("REG-5 entries build")
+}
+
+fn test_enforce_enabled() -> bool {
+    std::env::var("ATLAS_TEST_ENFORCE_AUTHORIZE")
+        .map(|value| value == "on")
+        .unwrap_or(false)
+}
+
+pub(crate) fn test_enforce_mode() -> EnforcementMode {
+    if test_enforce_enabled() {
+        EnforcementMode::On
+    } else {
+        EnforcementMode::Off
+    }
+}
+
+fn dual_write_error(error: atlas_server::error::ApiError) -> DomainError {
+    DomainError::Internal {
+        message: format!("test V2 dual-write failed: {error:?}"),
+    }
+}
+
+#[async_trait::async_trait]
+impl MembershipRepo for TestMembershipRepo {
+    async fn add(
+        &self,
+        ctx: &WorkspaceCtx,
+        user_id: atlas_core::principal::UserId,
+        role: atlas_acta::entities::identity::MemberRole,
+    ) -> Result<atlas_acta::entities::identity::WorkspaceMembership, DomainError> {
+        let membership = MembershipRepo::add(&self.inner, ctx, user_id, role.clone()).await?;
+        if test_enforce_enabled() {
+            let registry = test_v2_registry();
+            v2_access::membership_written(
+                &self.conn,
+                &registry,
+                ctx.workspace_id,
+                user_id,
+                role,
+                atlas_custos::ids::PrincipalId::from(user_id),
+            )
+            .await
+            .map_err(dual_write_error)?;
+        }
+        Ok(membership)
+    }
+
+    async fn find(
+        &self,
+        ctx: &WorkspaceCtx,
+        user_id: atlas_core::principal::UserId,
+    ) -> Result<Option<atlas_acta::entities::identity::WorkspaceMembership>, DomainError> {
+        MembershipRepo::find(&self.inner, ctx, user_id).await
+    }
+
+    async fn list(
+        &self,
+        ctx: &WorkspaceCtx,
+    ) -> Result<Vec<atlas_acta::entities::identity::WorkspaceMembership>, DomainError> {
+        MembershipRepo::list(&self.inner, ctx).await
+    }
+
+    async fn remove(
+        &self,
+        ctx: &WorkspaceCtx,
+        user_id: atlas_core::principal::UserId,
+    ) -> Result<(), DomainError> {
+        MembershipRepo::remove(&self.inner, ctx, user_id).await?;
+        if test_enforce_enabled() {
+            v2_access::membership_removed(&self.conn, ctx.workspace_id, user_id)
+                .await
+                .map_err(dual_write_error)?;
+        }
+        Ok(())
+    }
+
+    async fn update_role(
+        &self,
+        ctx: &WorkspaceCtx,
+        user_id: atlas_core::principal::UserId,
+        role: atlas_acta::entities::identity::MemberRole,
+    ) -> Result<atlas_acta::entities::identity::WorkspaceMembership, DomainError> {
+        let membership =
+            MembershipRepo::update_role(&self.inner, ctx, user_id, role.clone()).await?;
+        if test_enforce_enabled() {
+            let registry = test_v2_registry();
+            v2_access::membership_written(
+                &self.conn,
+                &registry,
+                ctx.workspace_id,
+                user_id,
+                role,
+                atlas_custos::ids::PrincipalId::from(user_id),
+            )
+            .await
+            .map_err(dual_write_error)?;
+        }
+        Ok(membership)
     }
 }
 
@@ -211,7 +332,8 @@ impl TestServer {
         use std::net::SocketAddr;
         let state = AppState::for_test(db.conn().clone())
             .await
-            .expect("AppState::for_test");
+            .expect("AppState::for_test")
+            .with_enforce_mode(test_enforce_mode());
         let app = atlas_server::app(state).into_make_service_with_connect_info::<SocketAddr>();
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve");

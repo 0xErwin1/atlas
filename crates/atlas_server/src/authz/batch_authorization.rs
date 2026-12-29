@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::authz::ResourceRole;
 use crate::authz::policy::{ChainSegment, ResolutionInput, ResourceChain, resolve};
@@ -9,16 +10,21 @@ use atlas_acta::permissions::ResourceRef;
 use atlas_acta::permissions::Visibility;
 use atlas_acta::permissions::VisibilityRole;
 use atlas_core::error::DomainError;
+use atlas_core::ids::{ActionId, ResourceRef as CoreResourceRef};
 use atlas_core::principal::ApiKeyId;
 use atlas_core::principal::Principal;
 use atlas_core::principal::UserId;
+use atlas_custos::authorize::ActorContext;
 use atlas_custos::capability::Capability;
 use atlas_custos::capability::CapabilityAction;
 use atlas_custos::capability::CapabilityFamily;
+use atlas_custos::eval::Decision;
 use atlas_postgres::db_err as db_error;
-use sea_orm::{DatabaseBackend, DatabaseConnection, FromQueryResult, Statement};
+use sea_orm::{DatabaseBackend, DatabaseConnection, FromQueryResult, Statement, Value};
 use serde::Deserialize;
 use uuid::Uuid;
+
+use crate::authz::v2_service::ServerAuthorizationService;
 
 /// Request-bound authorization state for viewer-relative projections.
 ///
@@ -29,6 +35,12 @@ use uuid::Uuid;
 pub(crate) struct ProjectionAuthContext {
     workspace_id: WorkspaceId,
     principal: Principal,
+    enforced: Option<Arc<EnforcedProjection>>,
+}
+
+pub(crate) struct EnforcedProjection {
+    pub(crate) service: Arc<ServerAuthorizationService>,
+    pub(crate) actor: ActorContext,
 }
 
 impl ProjectionAuthContext {
@@ -36,11 +48,29 @@ impl ProjectionAuthContext {
         Self {
             workspace_id,
             principal,
+            enforced: None,
+        }
+    }
+
+    pub(super) fn from_enforced(
+        workspace_id: WorkspaceId,
+        principal: Principal,
+        service: Arc<ServerAuthorizationService>,
+        actor: ActorContext,
+    ) -> Self {
+        Self {
+            workspace_id,
+            principal,
+            enforced: Some(Arc::new(EnforcedProjection { service, actor })),
         }
     }
 
     pub(crate) fn workspace_id(&self) -> WorkspaceId {
         self.workspace_id
+    }
+
+    fn enforced(&self) -> Option<&EnforcedProjection> {
+        self.enforced.as_deref()
     }
 }
 
@@ -1088,6 +1118,9 @@ pub(crate) async fn authorize_projection_subjects(
     if subjects.is_empty() {
         return Ok(Vec::new());
     }
+    if let Some(enforced) = context.enforced() {
+        return authorize_projection_enforced_all(connection, enforced, subjects).await;
+    }
     let service =
         BatchAuthorizationService::new(PgBatchAuthorizationSource::new(connection.clone()));
     let mut decisions = Vec::with_capacity(subjects.len());
@@ -1095,6 +1128,126 @@ pub(crate) async fn authorize_projection_subjects(
         decisions.extend(service.authorize(context, chunk).await?);
     }
     Ok(decisions)
+}
+
+#[derive(FromQueryResult)]
+struct CommentFamilyRow {
+    id: Uuid,
+    is_task: bool,
+}
+
+async fn authorize_projection_enforced_all(
+    connection: &DatabaseConnection,
+    enforced: &EnforcedProjection,
+    subjects: &[ProjectionSubject],
+) -> Result<Vec<bool>, DomainError> {
+    let comment_ids: Vec<Uuid> = subjects
+        .iter()
+        .filter_map(|subject| match subject {
+            ProjectionSubject::SourceComment(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let families = comment_families(connection, &comment_ids).await?;
+    let mut grouped: BTreeMap<(String, String, String), Vec<(usize, CoreResourceRef)>> =
+        BTreeMap::new();
+
+    for (index, subject) in subjects.iter().enumerate() {
+        let entry = match subject {
+            ProjectionSubject::Document(id) => Some((("acta", "document", "read"), *id)),
+            ProjectionSubject::Task(id) => Some((("acta", "task", "read"), *id)),
+            ProjectionSubject::Attachment(id) => Some((("acta", "attachment", "read"), *id)),
+            ProjectionSubject::SourceComment(id) => families.get(id).map(|is_task| {
+                if *is_task {
+                    (("acta", "task", "read"), *id)
+                } else {
+                    (("acta", "document", "read"), *id)
+                }
+            }),
+        };
+        let Some(((product, kind, verb), id)) = entry else {
+            continue;
+        };
+        let target_kind = match subject {
+            ProjectionSubject::SourceComment(_) => "comment",
+            ProjectionSubject::Document(_) => "document",
+            ProjectionSubject::Task(_) => "task",
+            ProjectionSubject::Attachment(_) => "attachment",
+        };
+        let Ok(target) = CoreResourceRef::new(product, target_kind, &id.to_string()) else {
+            continue;
+        };
+        grouped
+            .entry((product.to_string(), kind.to_string(), verb.to_string()))
+            .or_default()
+            .push((index, target));
+    }
+
+    let mut decisions = vec![false; subjects.len()];
+    for ((product, kind, verb), entries) in grouped {
+        let Ok(action) = ActionId::new(&product, &kind, &verb) else {
+            continue;
+        };
+        let targets: Vec<CoreResourceRef> =
+            entries.iter().map(|(_, target)| target.clone()).collect();
+        let answers = match enforced
+            .service
+            .authorize_batch(&enforced.actor, &action, &targets)
+            .await
+        {
+            Ok(answers) => answers,
+            Err(error) => {
+                tracing::warn!(
+                    target: "authz.v2_enforce",
+                    error = %error,
+                    "enforced projection batch failed; hiding the projection"
+                );
+                continue;
+            }
+        };
+        for ((index, _), answer) in entries.into_iter().zip(answers) {
+            let allowed = match answer {
+                Ok(evaluated) => evaluated.decision == Decision::Allowed,
+                Err(_) => false,
+            };
+            if let Some(slot) = decisions.get_mut(index) {
+                *slot = allowed;
+            }
+        }
+    }
+
+    Ok(decisions)
+}
+
+async fn comment_families(
+    connection: &DatabaseConnection,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, bool>, DomainError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut placeholders = String::new();
+    let mut values: Vec<Value> = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
+        if index > 0 {
+            placeholders.push(',');
+        }
+        placeholders.push_str(&format!("${}", index + 1));
+        values.push(Value::from(*id));
+    }
+    let sql = format!(
+        "SELECT id, task_id IS NOT NULL AS is_task FROM acta.comments WHERE id IN ({placeholders})"
+    );
+    let rows = CommentFamilyRow::find_by_statement(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        sql,
+        values,
+    ))
+    .all(connection)
+    .await
+    .map_err(db_error)?;
+
+    Ok(rows.into_iter().map(|row| (row.id, row.is_task)).collect())
 }
 
 fn validate_subject_facts(

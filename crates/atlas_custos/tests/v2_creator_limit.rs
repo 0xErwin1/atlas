@@ -125,9 +125,7 @@ fn the_creators_narrower_grant_and_block_rules_win() {
         )
         .unwrap()
         .decision,
-        Decision::Denied {
-            because: DenyCause::NotGranted
-        }
+        Decision::NotFound
     );
 
     let outside = request(key.actor, action(READ), DOC_OUTSIDE_FOLDER);
@@ -424,5 +422,232 @@ fn the_visibility_conjunction_permits_exactly_what_both_evaluations_allow() {
     assert_eq!(
         VisibilityPredicate::Nothing.conjoin(rules),
         VisibilityPredicate::Nothing
+    );
+}
+
+#[test]
+fn disjoint_actions_between_key_and_creator_answer_not_found() {
+    let key = Fixture::new();
+    let creator = Fixture::new();
+    let req = request(key.actor, action(READ), &doc_path().to_string());
+
+    // The key can update the document, the creator can only read it: neither
+    // holds an action on the target's kind in common.
+    let key_grants = [grant(
+        key.alice.clone(),
+        ref_target(support::DOC),
+        &[UPDATE],
+    )];
+    let creator_grants = [grant(
+        creator.alice.clone(),
+        ref_target(support::DOC),
+        &[READ],
+    )];
+    let key_facts = key.facts(&key_grants, &[]);
+    let creator_facts = creator.facts(&creator_grants, &[]);
+    assert_eq!(
+        evaluate_limited(
+            &req,
+            &key_facts,
+            Some(&active(creator.actor, false, &creator_facts)),
+        )
+        .unwrap()
+        .decision,
+        Decision::NotFound
+    );
+
+    // And the other direction: the key reads, the creator only updates.
+    let key_facts = key.facts(&creator_grants, &[]);
+    let creator_facts = creator.facts(&key_grants, &[]);
+    assert_eq!(
+        evaluate_limited(
+            &req,
+            &key_facts,
+            Some(&active(creator.actor, false, &creator_facts)),
+        )
+        .unwrap()
+        .decision,
+        Decision::NotFound
+    );
+}
+
+#[test]
+fn a_jointly_held_other_action_denies_instead_of_hiding() {
+    let key = Fixture::new();
+    let creator = Fixture::new();
+    let req = request(key.actor, action(READ), &doc_path().to_string());
+
+    let key_grants = [grant(
+        key.alice.clone(),
+        ref_target(support::DOC),
+        &[READ, UPDATE],
+    )];
+    let creator_grants = [grant(
+        creator.alice.clone(),
+        ref_target(support::DOC),
+        &[UPDATE],
+    )];
+    let key_facts = key.facts(&key_grants, &[]);
+    let creator_facts = creator.facts(&creator_grants, &[]);
+
+    assert_eq!(
+        evaluate_limited(
+            &req,
+            &key_facts,
+            Some(&active(creator.actor, false, &creator_facts)),
+        )
+        .unwrap()
+        .decision,
+        Decision::Denied {
+            because: DenyCause::NotGranted
+        }
+    );
+}
+
+#[test]
+fn batch_reports_disjoint_targets_as_not_found() {
+    let key = Fixture::new();
+    let creator = Fixture::new();
+    let key_grants = [grant(
+        key.alice.clone(),
+        ref_target(support::DOC),
+        &[UPDATE],
+    )];
+    let creator_grants = [grant(
+        creator.alice.clone(),
+        ref_target(support::DOC),
+        &[READ],
+    )];
+    let key_facts = key.facts(&key_grants, &[]);
+    let creator_facts = creator.facts(&creator_grants, &[]);
+    let batch = BatchRequest {
+        actor: key.actor,
+        is_root: false,
+        action: action(READ),
+        ceiling: Ceiling::Unrestricted,
+        deny_mode: DenyMode::Enforced,
+        targets: vec![BatchTarget {
+            target: support::DOC.parse().unwrap(),
+            path: Some(doc_path()),
+            existence: Existence::Exists,
+        }],
+    };
+
+    let decisions: Vec<Decision> = evaluate_batch_limited(
+        &batch,
+        &key_facts,
+        Some(&active(creator.actor, false, &creator_facts)),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|result| result.unwrap().decision)
+    .collect();
+
+    assert_eq!(decisions, [Decision::NotFound]);
+}
+
+#[test]
+fn audit_evidence_is_emptied_only_when_the_intersection_hides_the_target() {
+    let key = Fixture::new();
+    let creator = Fixture::new();
+    let mut req = request(key.actor, action(READ), &doc_path().to_string());
+    req.deny_mode = DenyMode::Audit;
+
+    // Disjoint actions: the target is hidden and hidden outcomes carry no
+    // evidence.
+    let key_grants = [grant(key.alice.clone(), ref_target(support::DOC), &[READ])];
+    let creator_grants = [grant(
+        creator.alice.clone(),
+        ref_target(support::DOC),
+        &[UPDATE],
+    )];
+    let key_denies = [deny(key.alice.clone(), ref_target(support::DOC), &[READ])];
+    let key_facts = key.facts(&key_grants, &key_denies);
+    let creator_facts = creator.facts(&creator_grants, &[]);
+    let disjoint = evaluate_limited(
+        &req,
+        &key_facts,
+        Some(&active(creator.actor, false, &creator_facts)),
+    )
+    .unwrap();
+    assert_eq!(disjoint.decision, Decision::NotFound);
+    assert!(disjoint.would_block.is_empty());
+
+    // A jointly held other action keeps the target visible as denied, with
+    // the audit evidence intact.
+    let key_grants = [grant(
+        key.alice.clone(),
+        ref_target(support::DOC),
+        &[READ, UPDATE],
+    )];
+    let limited_grants = [grant(
+        creator.alice.clone(),
+        ref_target(support::DOC),
+        &[UPDATE],
+    )];
+    let key_facts = key.facts(&key_grants, &key_denies);
+    let creator_facts = creator.facts(&limited_grants, &[]);
+    let visible = evaluate_limited(
+        &req,
+        &key_facts,
+        Some(&active(creator.actor, false, &creator_facts)),
+    )
+    .unwrap();
+    assert_eq!(
+        visible.decision,
+        Decision::Denied {
+            because: DenyCause::NotGranted
+        }
+    );
+    assert!(!visible.would_block.is_empty());
+}
+
+#[test]
+fn the_visibility_conjunction_permits_nothing_when_no_action_is_jointly_held() {
+    let key = Fixture::new();
+    let creator = Fixture::new();
+    let key_grants = [grant(key.alice.clone(), ref_target(support::DOC), &[READ])];
+    let creator_grants = [grant(
+        creator.alice.clone(),
+        ref_target(support::DOC),
+        &[UPDATE],
+    )];
+    let key_facts = key.facts(&key_grants, &[]);
+    let creator_facts = creator.facts(&creator_grants, &[]);
+    let read = action(READ);
+
+    let key_predicate = visibility_filter(
+        key.actor,
+        false,
+        "document",
+        &read,
+        &Ceiling::Unrestricted,
+        DenyMode::Enforced,
+        &key_facts,
+    )
+    .unwrap();
+    let creator_predicate = visibility_filter(
+        creator.actor,
+        false,
+        "document",
+        &read,
+        &Ceiling::Unrestricted,
+        DenyMode::Enforced,
+        &creator_facts,
+    )
+    .unwrap();
+    let combined = key_predicate.conjoin(creator_predicate);
+    let path: ResourcePath = doc_path();
+    assert!(!combined.permits(&path));
+    let req = request(key.actor, read, &doc_path().to_string());
+    assert_eq!(
+        evaluate_limited(
+            &req,
+            &key_facts,
+            Some(&active(creator.actor, false, &creator_facts)),
+        )
+        .unwrap()
+        .decision,
+        Decision::NotFound
     );
 }

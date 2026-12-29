@@ -19,16 +19,12 @@ use uuid::Uuid;
 
 use atlas_acta_postgres::repos::identity::Workspace;
 use atlas_core::ids::{ActionId, ResourceRef};
-use atlas_core::registry::{Registry, TargetSource, V2Target};
+use atlas_core::registry::{Registry, V2Target};
 use atlas_custos::eval::Decision;
 
 use crate::{
-    auth::middleware::Principal as AuthPrincipal,
-    authz::v2_caller::{caller, question_actor},
-    config::ShadowMode,
-    error::ApiError,
-    observability::route_index::RouteTag,
-    state::AppState,
+    auth::middleware::Principal as AuthPrincipal, config::ShadowMode, error::ApiError,
+    observability::route_index::RouteTag, state::AppState,
 };
 
 /// The whole shadow evaluation, actor resolution included, must finish
@@ -223,17 +219,8 @@ impl ShadowProbe {
             return;
         };
 
-        self.target = match &declared.target {
-            TargetSource::Workspace => acta_ref("workspace", workspace.id.0),
-            TargetSource::Comment => param_ref("comment", params.get("comment_id")),
-            TargetSource::Attachment => param_ref("attachment", params.get("attachment_id")),
-            TargetSource::WorkspaceChild { kind, param } => param_ref(kind, params.get(*param)),
-            TargetSource::Project
-            | TargetSource::Folder
-            | TargetSource::Document
-            | TargetSource::Board
-            | TargetSource::Task => resolved(),
-        };
+        self.target =
+            crate::authz::v2_enforce::resolve_target(declared, params, workspace, resolved);
     }
 }
 
@@ -242,6 +229,7 @@ pub fn acta_ref(kind: &str, id: Uuid) -> Option<ResourceRef> {
     ResourceRef::new("acta", kind, &id.to_string()).ok()
 }
 
+#[cfg(test)]
 fn param_ref(kind: &str, raw: Option<&String>) -> Option<ResourceRef> {
     let id = Uuid::parse_str(raw?).ok()?;
     acta_ref(kind, id)
@@ -294,15 +282,10 @@ async fn shadow_decision(
     action: &ActionId,
     target: &ResourceRef,
 ) -> Option<Decision> {
-    let caller = caller(state, principal).await.ok()?;
-    let actor = question_actor(state, caller).await.ok()?;
-
-    state
-        .authorization
-        .authorize(&actor, action, target)
+    crate::authz::v2_enforce::evaluate(state, principal, action, target)
         .await
         .ok()
-        .map(|evaluated| evaluated.decision)
+        .map(|(decision, _)| decision)
 }
 
 /// Emits the comparison: `agree` at debug, everything else (a mismatch,
@@ -362,6 +345,7 @@ fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atlas_core::registry::TargetSource;
     use atlas_custos::eval::DenyCause;
 
     fn denied() -> Decision {
