@@ -59,12 +59,13 @@ const style = computed(() => {
 <template>
   <span
     class="atl-cut-keycap inline-flex items-center shrink-0 select-none"
+    :class="{ 'atl-edge': style.border !== 'transparent' }"
     :style="{
       gap: '4px',
       height: '18px',
       padding: '0 6px',
       backgroundColor: style.bg,
-      boxShadow: style.border === 'transparent' ? 'none' : `inset 0 0 0 1px ${style.border}`,
+      '--atl-edge-color': style.border,
       color: style.color,
       fontFamily: 'var(--font-mono)',
       fontSize: 'var(--fs-label)',

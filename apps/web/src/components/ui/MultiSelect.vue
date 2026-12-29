@@ -55,7 +55,7 @@ const chosen = (): MultiSelectOption[] => props.options.filter((o) => model.valu
   <Popover placement="bottom-start" block>
     <template #trigger="{ open, toggle: togglePopover }">
       <div
-        class="atl-cut-input flex items-center cursor-pointer select-none"
+        class="atl-cut-input atl-edge flex items-center cursor-pointer select-none"
         :style="{
           gap: '5px',
           width: '100%',
@@ -63,8 +63,9 @@ const chosen = (): MultiSelectOption[] => props.options.filter((o) => model.valu
           padding: '2px 8px',
           fontSize: 'var(--fs-xs)',
           color: 'var(--c-strong)',
-          background: 'var(--c-input)',
-          boxShadow: open ? 'var(--shadow-ring)' : 'inset 0 0 0 var(--bw-thin) var(--c-line-2)',
+          backgroundColor: 'var(--c-input)',
+          '--atl-edge-color': open ? 'var(--c-ring)' : 'var(--c-line-2)',
+          '--atl-edge-width': open ? 'var(--bw-focus)' : 'var(--bw-thin)',
         }"
         @click="togglePopover"
       >
@@ -123,11 +124,11 @@ const chosen = (): MultiSelectOption[] => props.options.filter((o) => model.valu
         >
           <span
             class="atl-cut-keycap inline-flex items-center justify-center shrink-0"
+            :class="{ 'atl-edge': !isSelected(opt.value) }"
             :style="{
               width: 'var(--h-checkbox)',
               height: 'var(--h-checkbox)',
-              boxShadow: isSelected(opt.value) ? 'none' : 'inset 0 0 0 var(--bw-thin) var(--c-line-2)',
-              background: isSelected(opt.value) ? 'var(--c-primary-fill)' : 'var(--c-input)',
+              backgroundColor: isSelected(opt.value) ? 'var(--c-primary-fill)' : 'var(--c-input)',
               color: 'var(--c-primary-fg)',
             }"
           >

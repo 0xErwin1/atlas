@@ -15,7 +15,7 @@ const shortcut = formatShortcut('command-palette');
   <header class="atl-titlebar">
     <button
       type="button"
-      class="atl-cmd atl-cut-control"
+      class="atl-cmd atl-cut-control atl-edge"
       :aria-label="label"
       :title="`Command palette ${shortcut}`"
       @click="ui.openPalette()"
@@ -45,8 +45,7 @@ const shortcut = formatShortcut('command-palette');
   height: var(--h-input);
   padding: 0 8px 0 10px;
   border: none;
-  background: color-mix(in srgb, var(--c-panel) 85%, transparent);
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  background-color: color-mix(in srgb, var(--c-panel) 85%, transparent);
   color: var(--c-muted);
   cursor: pointer;
   font-size: var(--fs-sm);
@@ -55,10 +54,6 @@ const shortcut = formatShortcut('command-palette');
 
 .atl-cmd:hover {
   color: var(--c-foreground);
-}
-
-.atl-cmd:focus-visible {
-  box-shadow: var(--shadow-ring);
 }
 
 .atl-cmd-text {

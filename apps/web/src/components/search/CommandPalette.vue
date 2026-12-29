@@ -143,7 +143,7 @@ watch(
       @click.self="emit('close')"
     >
       <div class="atl-pal-float w-full">
-        <div class="atl-pal atl-cut-overlay flex flex-col w-full">
+        <div class="atl-pal atl-cut-overlay atl-edge flex flex-col w-full">
           <div class="atl-pal-input">
             <Icon name="search" :size="18" :style="{ color: 'var(--c-primary)', flex: '0 0 auto' }" />
             <input
@@ -219,14 +219,14 @@ watch(
             <span><Kbd>esc</Kbd>close</span>
             <span :style="{ flex: 1 }" />
             <span
-              class="atl-cut-keycap"
+              class="atl-cut-keycap atl-edge"
               :style="{
                 gap: '6px',
                 height: '22px',
                 padding: '0 8px',
                 color: 'var(--c-agent)',
-                boxShadow: 'inset 0 0 0 1px var(--c-agent-border)',
-                background: 'var(--c-agent-bg)',
+                '--atl-edge-color': 'var(--c-agent-border)',
+                backgroundColor: 'var(--c-agent-bg)',
               }"
             >
               <span class="atl-pulse" :style="{ width: '6px', height: '6px', clipPath: 'polygon(50% 0, 100% 50%, 50% 100%, 0 50%)', background: 'var(--c-agent)', flex: '0 0 auto' }" />
@@ -248,8 +248,7 @@ watch(
 
 .atl-pal {
   max-height: 60vh;
-  background: var(--c-panel);
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  background-color: var(--c-panel);
 }
 
 .atl-pal-input {

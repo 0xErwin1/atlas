@@ -186,7 +186,7 @@ function clear(close: () => void): void {
     <template #trigger="{ open, toggle }">
       <button
         type="button"
-        class="atl-dp-trigger atl-cut-input"
+        class="atl-dp-trigger atl-cut-input atl-edge"
         :class="{ 'atl-dp-placeholder': !hasValue }"
         data-dp-trigger
         :disabled="disabled"
@@ -275,15 +275,10 @@ function clear(close: () => void): void {
   padding: 0 10px;
   background-color: var(--c-input);
   border: none;
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
   color: var(--c-strong);
   font-size: var(--fs-field);
   cursor: pointer;
   text-align: left;
-}
-
-.atl-dp-trigger:focus-visible {
-  box-shadow: var(--shadow-ring);
 }
 
 .atl-dp-trigger:disabled {

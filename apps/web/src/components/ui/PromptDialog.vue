@@ -100,10 +100,10 @@ useOverlayEscape(
           role="dialog"
           aria-modal="true"
           :aria-labelledby="titleId"
-          class="atl-dialog-frame atl-cut-modal"
+          class="atl-dialog-frame atl-cut-modal atl-edge"
           @keydown="trapFocus"
         >
-          <div class="atl-dialog-island atl-cut-card">
+          <div class="atl-dialog-island atl-cut-card atl-edge-island">
             <h2
               :id="titleId"
               style="font-size: var(--fs-lg); font-weight: var(--fw-bold); line-height: 1.3; color: var(--c-strong); margin: 0 0 12px;"
@@ -120,7 +120,7 @@ useOverlayEscape(
               :placeholder="placeholder"
               :aria-invalid="error ? 'true' : undefined"
               :aria-describedby="error ? errorId : undefined"
-              class="atl-prompt-input atl-cut-input"
+              class="atl-prompt-input atl-cut-input atl-edge"
               :class="{ 'atl-prompt-input--error': error }"
               @keydown.enter.prevent="emit('confirm', value)"
             />
@@ -144,24 +144,21 @@ useOverlayEscape(
 
 .atl-dialog-frame {
   padding: 8px;
-  background: var(--c-desk);
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  background-color: var(--c-desk);
   font-family: var(--font-ui);
 }
 
 .atl-dialog-island {
   padding: 18px 18px 20px;
-  background: var(--c-panel);
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-island-edge);
+  background-color: var(--c-panel);
 }
 
 .atl-prompt-input {
   width: 100%;
   height: var(--h-input);
   padding: 0 10px;
-  background: var(--c-input);
+  background-color: var(--c-input);
   border: none;
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
   font-family: var(--font-ui);
   font-size: var(--fs-field);
   color: var(--c-strong);
@@ -169,11 +166,12 @@ useOverlayEscape(
 }
 
 .atl-prompt-input:focus {
-  box-shadow: var(--shadow-ring);
+  --atl-edge-color: var(--c-ring);
+  --atl-edge-width: var(--bw-focus);
 }
 
 .atl-prompt-input--error {
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-danger);
+  --atl-edge-color: var(--c-danger);
 }
 
 .atl-prompt-error {

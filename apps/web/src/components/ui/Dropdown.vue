@@ -53,7 +53,7 @@ const selectedLabel = (): string => selectedOption()?.label ?? props.placeholder
     <template #trigger="{ open, toggle }">
       <button
         type="button"
-        class="atl-dd atl-dd-trigger atl-cut-input"
+        class="atl-dd atl-dd-trigger atl-cut-input atl-edge"
         :class="{ 'atl-dd-trigger--open': open }"
         :disabled="disabled"
         @click="toggle"
@@ -124,8 +124,7 @@ const selectedLabel = (): string => selectedOption()?.label ?? props.placeholder
   height: var(--h-input);
   padding: 0 10px;
   border: none;
-  background: var(--c-input);
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  background-color: var(--c-input);
   color: var(--c-strong);
   font-family: var(--font-ui);
   font-size: var(--fs-field);
@@ -135,12 +134,12 @@ const selectedLabel = (): string => selectedOption()?.label ?? props.placeholder
 }
 
 .atl-dd-trigger:hover:not(:disabled) {
-  background: var(--c-input);
+  background-color: var(--c-input);
 }
 
-.atl-dd-trigger--open,
-.atl-dd-trigger:focus-visible {
-  box-shadow: var(--shadow-ring);
+.atl-dd-trigger--open {
+  --atl-edge-color: var(--c-ring);
+  --atl-edge-width: var(--bw-focus);
 }
 
 .atl-dd-trigger:disabled {
