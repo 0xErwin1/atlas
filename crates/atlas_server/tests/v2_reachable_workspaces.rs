@@ -359,6 +359,13 @@ fn sorted(ids: impl IntoIterator<Item = Uuid>) -> Vec<Uuid> {
     ids
 }
 
+fn lcg_next(state: &mut u64) -> usize {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    (*state >> 33) as usize
+}
+
 #[tokio::test]
 async fn membership_roles_and_root_reach_while_system_admin_has_no_implicit_reach() {
     let db = TestDb::create().await.expect("TestDb::create");
@@ -1180,6 +1187,25 @@ async fn reachable_workspaces_matches_per_resource_evaluation_over_seeded_worlds
         builtin("viewer"),
     )
     .await;
+    let blocked_attachment_user = seed_user(&db, "s3-blocked-attachment", false, false).await;
+    grant(
+        &db,
+        SubjectRecord::Principal(PrincipalId::from(atlas_core::principal::UserId(
+            blocked_attachment_user,
+        ))),
+        ref_target(&format!("acta::comment::{comment}")),
+        builtin("viewer"),
+    )
+    .await;
+    grant(
+        &db,
+        SubjectRecord::Principal(PrincipalId::from(atlas_core::principal::UserId(
+            blocked_attachment_user,
+        ))),
+        ref_target(&format!("acta::attachment::{comment_attachment}")),
+        GrantAuthority::Actions(vec![action("acta::document::update")]),
+    )
+    .await;
     let saved_user = seed_user(&db, "s3-saved", false, false).await;
     grant(
         &db,
@@ -1395,6 +1421,11 @@ async fn reachable_workspaces_matches_per_resource_evaluation_over_seeded_worlds
             Principal::User(UserId(comment_attachment_user)),
         ),
         (
+            "blocked-attachment",
+            user_context(blocked_attachment_user, false),
+            Principal::User(UserId(blocked_attachment_user)),
+        ),
+        (
             "saved",
             user_context(saved_user, false),
             Principal::User(UserId(saved_user)),
@@ -1465,6 +1496,107 @@ async fn reachable_workspaces_matches_per_resource_evaluation_over_seeded_worlds
         }
         let actual: BTreeSet<Uuid> = reachable(&state, principal).await.into_iter().collect();
         assert_eq!(actual, expected, "S3 consistency for {name}");
+    }
+
+    let target_pool: Vec<TargetRecord> = vec![
+        ref_target(&format!("acta::workspace::{ws_one}")),
+        ref_target(&format!("acta::workspace::{ws_two}")),
+        ref_target(&format!("acta::project::{}", r1.project)),
+        ref_target(&format!("acta::project::{}", r2.project)),
+        ref_target(&format!("acta::folder::{}", r1.folder)),
+        ref_target(&format!("acta::document::{}", r1.document)),
+        ref_target(&format!("acta::board::{}", r1.board)),
+        ref_target(&format!("acta::task::{}", r1.task)),
+        ref_target(&format!("acta::saved_search::{saved}")),
+        ref_target(&format!("acta::task_view::{view}")),
+        ref_target(&format!("acta::attachment::{attachment}")),
+        ref_target(&format!("acta::attachment::{comment_attachment}")),
+        ref_target(&format!("acta::comment::{comment}")),
+        TargetRecord::Path(
+            format!(
+                "acta::workspace::{ws_one}/project::{}/folder::{}",
+                r1.project, r1.folder
+            )
+            .parse()
+            .expect("path target"),
+        ),
+        TargetRecord::Path(
+            format!("acta::workspace::{ws_two}/project::{}", r2.project)
+                .parse()
+                .expect("path target"),
+        ),
+        TargetRecord::Selector(
+            format!("acta::workspace::{ws_one}/project::{}/**", r1.project)
+                .parse()
+                .expect("selector target"),
+        ),
+        TargetRecord::Selector("acta::**".parse().expect("selector target")),
+        TargetRecord::Selector("acta::*".parse().expect("selector target")),
+    ];
+    let mut random_state = 0x5e2_u64;
+    for index in 0..6 {
+        let user = seed_user(&db, &format!("s3-random-{index}"), false, false).await;
+        let is_member = lcg_next(&mut random_state).is_multiple_of(2);
+        if is_member {
+            add_member(&db, ws_one, user, "member").await;
+        }
+        let grants = 1 + lcg_next(&mut random_state) % 4;
+        for _ in 0..grants {
+            let allow = &target_pool[lcg_next(&mut random_state) % target_pool.len()];
+            grant(
+                &db,
+                SubjectRecord::Principal(PrincipalId::from(atlas_core::principal::UserId(user))),
+                allow.clone(),
+                builtin("viewer"),
+            )
+            .await;
+            if lcg_next(&mut random_state).is_multiple_of(3) {
+                let block = &target_pool[lcg_next(&mut random_state) % target_pool.len()];
+                grant(
+                    &db,
+                    SubjectRecord::Principal(PrincipalId::from(atlas_core::principal::UserId(
+                        user,
+                    ))),
+                    block.clone(),
+                    GrantAuthority::Actions(vec![action("acta::document::update")]),
+                )
+                .await;
+            }
+        }
+        if lcg_next(&mut random_state).is_multiple_of(3) {
+            let denied = &target_pool[lcg_next(&mut random_state) % target_pool.len()];
+            deny(
+                &db,
+                SubjectRecord::Principal(PrincipalId::from(atlas_core::principal::UserId(user))),
+                denied.clone(),
+                vec![action("acta::document::read")],
+            )
+            .await;
+        }
+        let actor = user_context(user, false);
+        let mut expected: BTreeSet<Uuid> = BTreeSet::new();
+        if is_member {
+            expected.insert(ws_one);
+        }
+        for (target, read_action, workspace) in &resources {
+            let resource: ResourceRef = target.parse().expect("resource ref");
+            let evaluated = AuthorizationService::authorize(
+                &state.authorization,
+                &actor,
+                read_action,
+                &resource,
+            )
+            .await
+            .expect("authorize");
+            if evaluated.decision == Decision::Allowed {
+                expected.insert(*workspace);
+            }
+        }
+        let actual: BTreeSet<Uuid> = reachable(&state, Principal::User(UserId(user)))
+            .await
+            .into_iter()
+            .collect();
+        assert_eq!(actual, expected, "S3 consistency for random actor {index}");
     }
 }
 

@@ -27,7 +27,7 @@ use atlas_acta::provider::ActaResourceProvider;
 use atlas_acta_postgres::repos::identity::{NewWorkspace, PgWorkspaceRepo, WorkspaceRepo};
 use atlas_acta_postgres::repos::resource_store::PgActaResourceStore;
 use atlas_acta_postgres::repos::visible_lists::{Page, PgVisibleListRepo};
-use atlas_acta_postgres::visibility_sql::{VisibleKind, path_sql};
+use atlas_acta_postgres::visibility_sql::{VisibleKind, liveness_sql, path_sql};
 use atlas_core::capabilities::{ResourceExistence, ResourceProvider};
 use atlas_core::ids::ResourceRef;
 use atlas_core::registry::Authorization;
@@ -281,6 +281,163 @@ async fn seed(db: &TestDb) -> Seeded {
     }
 }
 
+struct DeletionCase {
+    table: &'static str,
+    node: Uuid,
+    attachment_probe: Option<Uuid>,
+}
+
+fn deletion_case(table: &'static str, node: Uuid, attachment_probe: Option<Uuid>) -> DeletionCase {
+    DeletionCase {
+        table,
+        node,
+        attachment_probe,
+    }
+}
+
+async fn seed_deletion(db: &TestDb) -> Vec<DeletionCase> {
+    let (u, ws) = seed_identity(db).await;
+    let project = Uuid::now_v7();
+    let (outer, inner, loose) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let (doc_folder, doc_bare) = (Uuid::now_v7(), Uuid::now_v7());
+    let (board_folder, board_project) = (Uuid::now_v7(), Uuid::now_v7());
+    let (column_folder, column_project) = (Uuid::now_v7(), Uuid::now_v7());
+    let (task, subtask, task_project) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let (doc_comment, task_comment) = (Uuid::now_v7(), Uuid::now_v7());
+    let (doc_attachment, task_attachment, comment_attachment, doc_comment_attachment) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    let (saved, view, webhook, automation, integration) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+
+    exec(
+        db,
+        format!(
+            "INSERT INTO acta.projects (id, workspace_id, name, slug, task_prefix, next_task_number, \
+                 visibility, created_by_user_id, created_at, updated_at) \
+             VALUES ('{project}', '{ws}', 'D', 'd', 'DP', 1, 'workspace', '{u}', now(), now()); \
+             INSERT INTO acta.folders (id, workspace_id, project_id, parent_folder_id, name, \
+                 created_by_user_id, created_at, updated_at) \
+             VALUES ('{outer}', '{ws}', '{project}', NULL, 'Outer', '{u}', now(), now()), \
+                    ('{inner}', '{ws}', '{project}', '{outer}', 'Inner', '{u}', now(), now()), \
+                    ('{loose}', '{ws}', NULL, NULL, 'Loose', '{u}', now(), now()); \
+             INSERT INTO acta.documents (id, workspace_id, project_id, folder_id, title, created_by_user_id) \
+             VALUES ('{doc_folder}', '{ws}', '{project}', '{inner}', 'Folder doc', '{u}'), \
+                    ('{doc_bare}', '{ws}', NULL, NULL, 'Bare doc', '{u}'); \
+             INSERT INTO acta.boards (id, workspace_id, project_id, folder_id, name, created_by_user_id, \
+                 created_at, updated_at) \
+             VALUES ('{board_folder}', '{ws}', '{project}', '{inner}', 'Folder board', '{u}', now(), now()), \
+                    ('{board_project}', '{ws}', '{project}', NULL, 'Project board', '{u}', now(), now()); \
+             INSERT INTO acta.board_columns (id, workspace_id, board_id, name, position_key, \
+                 created_by_user_id, created_at, updated_at) \
+             VALUES ('{column_folder}', '{ws}', '{board_folder}', 'Todo', 'a0', '{u}', now(), now()), \
+                    ('{column_project}', '{ws}', '{board_project}', 'Todo', 'a0', '{u}', now(), now()); \
+             INSERT INTO acta.tasks (id, workspace_id, project_id, board_id, column_id, parent_task_id, \
+                 readable_id, title, position_key, created_by_user_id, created_at, updated_at) \
+             VALUES ('{task}', '{ws}', '{project}', '{board_folder}', '{column_folder}', NULL, \
+                     'DP-1', 'Task', 'a0', '{u}', now(), now()), \
+                    ('{subtask}', '{ws}', '{project}', '{board_folder}', '{column_folder}', '{task}', \
+                     'DP-2', 'Subtask', 'a1', '{u}', now(), now()), \
+                    ('{task_project}', '{ws}', '{project}', '{board_project}', '{column_project}', NULL, \
+                     'DP-3', 'Project task', 'a0', '{u}', now(), now()); \
+             INSERT INTO acta.comments (id, workspace_id, document_id, body, created_by_user_id, \
+                 created_at, updated_at) \
+             VALUES ('{doc_comment}', '{ws}', '{doc_folder}', 'Doc comment', '{u}', now(), now()); \
+             INSERT INTO acta.comments (id, workspace_id, task_id, body, created_by_user_id, \
+                 created_at, updated_at) \
+             VALUES ('{task_comment}', '{ws}', '{task}', 'Task comment', '{u}', now(), now()); \
+             INSERT INTO acta.attachments (id, workspace_id, document_id, file_name, content_type, \
+                 size_bytes, sha256, created_by_user_id, created_at, updated_at) \
+             VALUES ('{doc_attachment}', '{ws}', '{doc_folder}', 'doc.txt', 'text/plain', 1, 'dd', '{u}', now(), now()); \
+             INSERT INTO acta.attachments (id, workspace_id, task_id, file_name, content_type, \
+                 size_bytes, sha256, created_by_user_id, created_at, updated_at) \
+             VALUES ('{task_attachment}', '{ws}', '{task}', 'task.txt', 'text/plain', 1, 'ta', '{u}', now(), now()); \
+             INSERT INTO acta.attachments (id, workspace_id, comment_id, file_name, content_type, \
+                 size_bytes, sha256, created_by_user_id, created_at, updated_at) \
+             VALUES ('{comment_attachment}', '{ws}', '{task_comment}', 'comment.txt', 'text/plain', 1, 'ca', '{u}', now(), now()), \
+                    ('{doc_comment_attachment}', '{ws}', '{doc_comment}', 'dc.txt', 'text/plain', 1, 'dc', '{u}', now(), now()); \
+             INSERT INTO acta.saved_searches (id, workspace_id, name, query, owner_user_id) \
+             VALUES ('{saved}', '{ws}', 'Search', 'q', '{u}'); \
+             INSERT INTO acta.task_views (id, workspace_id, name, owner_user_id) \
+             VALUES ('{view}', '{ws}', 'View', '{u}'); \
+             INSERT INTO acta.webhook_subscriptions (id, workspace_id, target_url, event_types, \
+                 scope_type, encrypted_secret, secret_nonce, created_by_user_id) \
+             VALUES ('{webhook}', '{ws}', 'https://example.invalid/hook', ARRAY['task.created'], \
+                 'workspace', '\\x00', '\\x00', '{u}'); \
+             INSERT INTO acta.automation_rules (id, workspace_id, name, is_active, trigger_event_type, \
+                 action_type, action_params, created_by_user_id, created_at, updated_at) \
+             VALUES ('{automation}', '{ws}', 'Rule', true, 'external.github.push', 'create_task', \
+                 '{{}}'::jsonb, '{u}', now(), now());",
+        ),
+    )
+    .await;
+
+    let integration_key = PgApiKeyRepo {
+        conn: db.conn().clone(),
+    }
+    .create_for_user(
+        atlas_core::principal::UserId(u),
+        NewApiKey {
+            name: "path-parity-integration".to_string(),
+            token_hash: "path-parity-integration-hash".to_string(),
+            type_: ApiKeyType::Integration,
+            expires_at: None,
+            scopes: Vec::new(),
+        },
+    )
+    .await
+    .expect("seed integration key")
+    .id
+    .0;
+    exec(
+        db,
+        format!(
+            "INSERT INTO acta.integration_configs (id, workspace_id, integration, encrypted_secret, \
+                 secret_nonce, integration_api_key_id, created_by_user_id) \
+             VALUES ('{integration}', '{ws}', 'github', '\\x00', '\\x00', '{integration_key}', '{u}')",
+        ),
+    )
+    .await;
+
+    vec![
+        deletion_case("workspaces", ws, Some(doc_attachment)),
+        deletion_case("projects", project, Some(doc_attachment)),
+        deletion_case("folders", outer, Some(doc_attachment)),
+        deletion_case("folders", inner, Some(doc_attachment)),
+        deletion_case("folders", loose, Some(doc_attachment)),
+        deletion_case("documents", doc_folder, Some(doc_attachment)),
+        deletion_case("documents", doc_bare, Some(doc_attachment)),
+        deletion_case("boards", board_folder, Some(task_attachment)),
+        deletion_case("boards", board_project, Some(task_attachment)),
+        deletion_case("tasks", task, Some(comment_attachment)),
+        deletion_case("tasks", subtask, Some(task_attachment)),
+        deletion_case("tasks", task_project, Some(task_attachment)),
+        deletion_case("attachments", doc_attachment, Some(doc_attachment)),
+        deletion_case("attachments", task_attachment, Some(task_attachment)),
+        deletion_case("attachments", comment_attachment, Some(comment_attachment)),
+        deletion_case(
+            "attachments",
+            doc_comment_attachment,
+            Some(doc_comment_attachment),
+        ),
+        deletion_case("saved_searches", saved, Some(doc_attachment)),
+        deletion_case("task_views", view, Some(doc_attachment)),
+        deletion_case("webhook_subscriptions", webhook, Some(doc_attachment)),
+        deletion_case("automation_rules", automation, Some(doc_attachment)),
+        deletion_case("integration_configs", integration, Some(doc_attachment)),
+        deletion_case("comments", task_comment, Some(comment_attachment)),
+        deletion_case("comments", doc_comment, Some(doc_comment_attachment)),
+    ]
+}
+
 fn provider(db: &TestDb) -> ActaResourceProvider<PgActaResourceStore> {
     ActaResourceProvider::new(
         PgActaResourceStore {
@@ -303,6 +460,13 @@ struct PathRow {
     path: Option<String>,
 }
 
+#[derive(Debug, FromQueryResult)]
+struct LivePathRow {
+    id: Uuid,
+    path: Option<String>,
+    live: bool,
+}
+
 /// Every row of `table` with its SQL path, NULL when it has none.
 async fn sql_paths(db: &TestDb, kind: VisibleKind, table: &str) -> Vec<PathRow> {
     PathRow::find_by_statement(Statement::from_string(
@@ -316,6 +480,118 @@ async fn sql_paths(db: &TestDb, kind: VisibleKind, table: &str) -> Vec<PathRow> 
     .all(db.conn())
     .await
     .unwrap_or_else(|error| panic!("{table}: path query failed: {error}"))
+}
+
+/// Every row of `table`, or only `only_id`, with its SQL path and liveness
+/// condition.
+async fn sql_live_paths(
+    db: &TestDb,
+    kind: VisibleKind,
+    table: &str,
+    only_id: Option<Uuid>,
+) -> Vec<LivePathRow> {
+    let filter = if only_id.is_some() {
+        "WHERE listed.id = $1"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT listed.id AS id, array_to_string({}, '/') AS path, ({}) AS live \
+         FROM acta.{table} listed {filter} ORDER BY listed.id",
+        path_sql(kind, "listed"),
+        liveness_sql(kind, "listed"),
+    );
+    let values: Vec<sea_orm::Value> = only_id.map(Into::into).into_iter().collect();
+    LivePathRow::find_by_statement(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        sql,
+        values,
+    ))
+    .all(db.conn())
+    .await
+    .unwrap_or_else(|error| panic!("{table}: live path query failed: {error}"))
+}
+
+#[tokio::test]
+async fn liveness_sql_and_path_sql_match_the_provider_when_a_node_is_deleted() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let cases = seed_deletion(&db).await;
+    let provider = provider(&db);
+    let mut compared = 0usize;
+
+    for case in cases {
+        let table = case.table;
+        let node = case.node;
+        let toggle = |deleted: bool| {
+            let sql = if deleted {
+                format!("UPDATE acta.{table} SET deleted_at = now() WHERE id = $1")
+            } else {
+                format!("UPDATE acta.{table} SET deleted_at = NULL WHERE id = $1")
+            };
+            let conn = db.conn().clone();
+            async move {
+                conn.execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    sql,
+                    [node.into()],
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("{table}/{node}: toggle failed: {error}"));
+            }
+        };
+        toggle(true).await;
+
+        let mut queried: Vec<(&'static str, Vec<LivePathRow>)> = Vec::new();
+        let mut refs: Vec<ResourceRef> = Vec::new();
+        for (kind, listed_table, ref_kind) in KINDS {
+            let only = (listed_table == "attachments")
+                .then_some(case.attachment_probe)
+                .flatten();
+            let rows = sql_live_paths(&db, kind, listed_table, only).await;
+            refs.extend(
+                rows.iter()
+                    .map(|row| format!("acta::{ref_kind}::{}", row.id).parse().unwrap()),
+            );
+            queried.push((listed_table, rows));
+        }
+        let facts = provider.resource_facts(&refs).await.unwrap();
+        let mut fact_iter = facts.iter();
+
+        for (listed_table, rows) in &queried {
+            for row in rows {
+                let fact = fact_iter.next().expect("one fact per row");
+                let exists = fact.existence == ResourceExistence::Exists;
+                let sql_path = row.path.as_ref().map(|path| format!("acta::{path}"));
+                assert_eq!(
+                    row.live && sql_path.is_some(),
+                    exists,
+                    "{listed_table} row {} after deleting {table}/{node}: existence",
+                    row.id
+                );
+                if row.path.is_some() {
+                    assert_eq!(
+                        row.live, exists,
+                        "{listed_table} row {} after deleting {table}/{node}: liveness",
+                        row.id
+                    );
+                }
+                if exists {
+                    assert_eq!(
+                        sql_path,
+                        fact.path.as_ref().map(ToString::to_string),
+                        "{listed_table} row {} after deleting {table}/{node}: path",
+                        row.id
+                    );
+                }
+                compared += 1;
+            }
+        }
+
+        toggle(false).await;
+    }
+
+    assert!(compared > 400, "only {compared} row checks compared");
+    db.teardown().await.expect("teardown");
 }
 
 #[tokio::test]
