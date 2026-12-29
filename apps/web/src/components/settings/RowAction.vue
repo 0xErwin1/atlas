@@ -27,7 +27,7 @@ defineEmits<{
     :type="type"
     :title="title"
     :disabled="disabled"
-    class="atl-rowact"
+    class="atl-rowact atl-cut-control atl-edge-focus"
     :class="{ 'atl-rowact--icon': iconOnly, 'atl-rowact--danger': tone === 'danger' }"
     @click="!disabled && $emit('click', $event)"
   >
@@ -44,8 +44,7 @@ defineEmits<{
   height: var(--h-compact);
   padding: 0 9px;
   border: none;
-  background: var(--c-secondary);
-  clip-path: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
+  background-color: var(--c-secondary);
   color: var(--c-strong);
   cursor: pointer;
   font-size: var(--fs-xs);
@@ -58,7 +57,7 @@ defineEmits<{
 }
 
 .atl-rowact:hover:enabled {
-  background: var(--c-secondary-hover);
+  background-color: var(--c-secondary-hover);
 }
 
 .atl-rowact:disabled {
@@ -71,6 +70,6 @@ defineEmits<{
 }
 
 .atl-rowact--danger:hover:enabled {
-  background: color-mix(in srgb, var(--c-danger) 14%, transparent);
+  background-color: color-mix(in srgb, var(--c-danger) 14%, transparent);
 }
 </style>

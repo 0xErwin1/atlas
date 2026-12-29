@@ -27,7 +27,8 @@ describe('shared field focus rings', () => {
     const focusedBox = ruleBody(formField, '.atl-field-box:focus-within');
     const focusedInput = ruleBody(formField, '.atl-field-input:focus-visible');
 
-    expect(focusedBox).toContain('box-shadow: var(--shadow-ring)');
+    expect(focusedBox).toContain('--atl-edge-color: var(--c-ring)');
+    expect(focusedBox).toContain('--atl-edge-width: var(--bw-focus)');
     expect(focusedBox).not.toContain('border-color');
     expect(focusedInput).toContain('box-shadow: none');
   });

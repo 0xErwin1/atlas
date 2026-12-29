@@ -29,7 +29,7 @@ function onChange(event: Event): void {
   <input
     v-bind="$attrs"
     type="checkbox"
-    class="atl-square-checkbox atl-cut-keycap"
+    class="atl-square-checkbox atl-cut-keycap atl-edge"
     :class="`atl-square-checkbox--${tone}`"
     :aria-label="label"
     :checked="modelValue"
@@ -53,8 +53,7 @@ function onChange(event: Event): void {
   margin: 0;
   padding: 0;
   border: none;
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
-  background: var(--c-input);
+  background-color: var(--c-input);
   color: var(--atl-square-check);
   cursor: pointer;
 }
@@ -70,8 +69,11 @@ function onChange(event: Event): void {
 }
 
 .atl-square-checkbox:checked {
-  box-shadow: none;
-  background: var(--atl-square-accent);
+  background-color: var(--atl-square-accent);
+}
+
+.atl-square-checkbox:checked:not(:focus-visible) {
+  --atl-edge-color: transparent;
 }
 
 .atl-square-checkbox:checked::before {
@@ -80,7 +82,6 @@ function onChange(event: Event): void {
 
 .atl-square-checkbox:focus-visible {
   outline: none;
-  box-shadow: var(--shadow-ring);
 }
 
 .atl-square-checkbox:disabled {

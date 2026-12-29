@@ -221,7 +221,7 @@ function onListKeydown(event: KeyboardEvent): void {
               color: 'var(--c-foreground)',
               opacity: store.query.trim() === '' ? 0.5 : 1,
               cursor: store.query.trim() === '' ? 'not-allowed' : 'pointer',
-              background: open ? 'var(--c-selection)' : undefined,
+              backgroundColor: open ? 'var(--c-selection)' : undefined,
             }"
             @click="onSaveTriggerClick(toggle)"
           >

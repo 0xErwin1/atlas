@@ -57,7 +57,7 @@ const visible = computed(() => props.variant !== 'alert' || state.value !== 'con
   <div
     v-if="visible"
     class="atl-live-status"
-    :class="[`variant-${variant}`, { offline: state === 'offline' }]"
+    :class="[`variant-${variant}`, { offline: state === 'offline', 'atl-cut-control': variant === 'chip' }]"
     role="status"
     :title="label"
     :aria-label="label"
@@ -95,18 +95,10 @@ const visible = computed(() => props.variant !== 'alert' || state.value !== 'con
   width: auto;
   height: var(--shell-status-chip);
   padding: 0 10px;
-  background: color-mix(in srgb, var(--c-panel) 85%, transparent);
+  background-color: color-mix(in srgb, var(--c-panel) 85%, transparent);
   color: var(--c-foreground);
   font-size: var(--fs-xs);
   white-space: nowrap;
-  clip-path: polygon(
-    var(--cut-control) 0,
-    100% 0,
-    100% calc(100% - var(--cut-control)),
-    calc(100% - var(--cut-control)) 100%,
-    0 100%,
-    0 var(--cut-control)
-  );
 }
 
 .atl-live-diamond {

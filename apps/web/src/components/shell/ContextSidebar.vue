@@ -86,7 +86,7 @@ onBeforeUnmount(finishResize);
       flexShrink: 0,
     }"
   >
-    <div class="atl-island atl-cut-card atl-sidebar-island">
+    <div class="atl-island atl-cut-card atl-edge-island atl-sidebar-island">
       <div class="atl-sidebar-bar">
         <div class="flex-1 min-w-0">
           <WorkspaceSwitcher />
@@ -149,23 +149,16 @@ onBeforeUnmount(finishResize);
 
 /* Header actions are raised, chamfered icon buttons whatever the host passes in. */
 .atl-sidebar-actions :deep(.atl-gbtn) {
+  --atl-cut: var(--cut-control);
   width: var(--h-button);
   height: var(--h-button);
   padding: 0;
-  background: var(--c-secondary);
+  background-color: var(--c-secondary);
   color: var(--c-muted);
-  clip-path: polygon(
-    var(--cut-control) 0,
-    100% 0,
-    100% calc(100% - var(--cut-control)),
-    calc(100% - var(--cut-control)) 100%,
-    0 100%,
-    0 var(--cut-control)
-  );
 }
 
 .atl-sidebar-actions :deep(.atl-gbtn:hover) {
-  background: var(--c-secondary-hover);
+  background-color: var(--c-secondary-hover);
   color: var(--c-strong);
 }
 

@@ -101,8 +101,8 @@ const diagnostics = computed(() => {
       style="flex: 1; gap: 12px; padding: 24px; min-height: 0;"
     >
       <div
-        class="atl-cut-input text-left"
-        style="width: 340px; max-width: 100%; background-color: var(--c-banner-err-bg); box-shadow: inset 0 0 0 var(--bw-thin) color-mix(in srgb, var(--c-danger) 32%, transparent); padding: 10px 12px;"
+        class="atl-cut-input atl-edge text-left"
+        style="width: 340px; max-width: 100%; background-color: var(--c-banner-err-bg); --atl-edge-color: color-mix(in srgb, var(--c-danger) 32%, transparent); padding: 10px 12px;"
       >
         <div
           class="flex items-center"
@@ -144,8 +144,8 @@ Retry
     style="gap: 12px; padding: 24px; flex: 1; min-height: 0;"
   >
     <div
-      class="atl-cut-input text-left"
-      style="width: 340px; max-width: 100%; background-color: var(--c-banner-err-bg); box-shadow: inset 0 0 0 var(--bw-thin) color-mix(in srgb, var(--c-danger) 32%, transparent); padding: 10px 12px;"
+      class="atl-cut-input atl-edge text-left"
+      style="width: 340px; max-width: 100%; background-color: var(--c-banner-err-bg); --atl-edge-color: color-mix(in srgb, var(--c-danger) 32%, transparent); padding: 10px 12px;"
     >
       <div
         class="flex items-center"

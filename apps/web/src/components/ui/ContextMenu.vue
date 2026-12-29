@@ -87,15 +87,14 @@ useOverlayEscape(
     <div
       v-if="open"
       id="atl-context-menu"
-      class="atl-menu atl-cut-overlay"
+      class="atl-menu atl-cut-overlay atl-edge"
       role="menu"
       :style="{
         position: 'fixed',
         top,
         left,
         width: `${width}px`,
-        background: 'var(--c-raised)',
-        boxShadow: 'inset 0 0 0 var(--bw-thin) var(--c-line-2)',
+        backgroundColor: 'var(--c-raised)',
         padding: '4px 0',
         fontFamily: 'var(--font-ui)',
         zIndex: 200,
@@ -140,7 +139,7 @@ useOverlayEscape(
 
           <div
             v-if="openSub === i"
-            class="atl-submenu atl-cut-overlay"
+            class="atl-submenu atl-cut-overlay atl-edge"
             role="menu"
             :style="{
               position: 'absolute',
@@ -149,8 +148,7 @@ useOverlayEscape(
               minWidth: `${width}px`,
               maxHeight: '60vh',
               overflowY: 'auto',
-              background: 'var(--c-raised)',
-              boxShadow: 'inset 0 0 0 var(--bw-thin) var(--c-line-2)',
+              backgroundColor: 'var(--c-raised)',
               padding: '4px 0',
               zIndex: 201,
             }"
