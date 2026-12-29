@@ -75,7 +75,7 @@ use atlas_custos_postgres::repos::security_audit::PgSecurityAuditRepo;
 
 use crate::{
     auth::middleware::Principal as AuthPrincipal,
-    authz::v2_access::MEMBERSHIP_ROLE_PREFIX,
+    authz::v2_access::{MEMBERSHIP_ROLE_PREFIX, is_workspace_members_grant},
     authz::v2_caller::{Caller, actor_of, caller, unavailable},
     authz::v2_service::{product_specs, resolve_grant_actions, validation_catalog},
     config::DenyModeConfig,
@@ -1040,7 +1040,16 @@ pub(crate) async fn list_grants_v2(
         .await
         .map_err(ApiError::Domain)?;
 
-    Ok(Json(grants.iter().map(grant_dto).collect()))
+    Ok(Json(
+        grants
+            .iter()
+            .filter(|grant| {
+                !matches!(grant.subject, SubjectRecord::PrincipalSet(_))
+                    && !is_workspace_members_grant(grant)
+            })
+            .map(grant_dto)
+            .collect(),
+    ))
 }
 
 #[utoipa::path(
@@ -1089,6 +1098,9 @@ pub(crate) async fn create_grant_v2(
         created_by,
         created_at: Utc::now(),
     };
+    if matches!(candidate.subject, SubjectRecord::PrincipalSet(_)) {
+        return Err(reserved_membership_grant());
+    }
     let granted = Validation::new(&state.registry)?
         .validate_grant(&candidate, &role_repo(&state))
         .await?;
@@ -1173,6 +1185,10 @@ pub(crate) async fn delete_grant_v2(
                 refuse_key(&state, &caller, ceiling, &request, DelegationAction::Delete).await?,
             );
         }
+    }
+    if matches!(grant.subject, SubjectRecord::PrincipalSet(_)) || is_workspace_members_grant(&grant)
+    {
+        return Err(reserved_membership_grant());
     }
     refuse_membership_authority(&state, &grant.authority).await?;
 

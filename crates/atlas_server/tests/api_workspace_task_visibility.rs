@@ -20,6 +20,9 @@ use atlas_api::dtos::boards_tasks::{
 };
 use atlas_api::dtos::{ApiKeyScope, CreatePersonalApiKeyRequest, LoginRequest};
 use atlas_client::{AtlasClient, ClientError};
+use atlas_core::principal::{ApiKeyId, GroupId, UserId};
+use atlas_server::authz::ResourceRole;
+use atlas_server::authz::policy::NewPermissionGrant;
 use atlas_server::persistence::repos::{NewUser, UserRepo};
 use sea_orm::ConnectionTrait;
 use support::{TestDb, TestServer};
@@ -117,6 +120,16 @@ impl World {
             c1 = columns[1],
         ))
         .await;
+
+        if visibility != "private" {
+            support::seed_project_visibility_grant(
+                &self.db,
+                atlas_acta::ids::WorkspaceId(self.workspace),
+                atlas_acta::ids::ProjectId(id),
+                atlas_core::principal::UserId(self.owner_id),
+            )
+            .await;
+        }
 
         for (index, (board, column)) in boards.iter().zip(columns).enumerate() {
             let readable = self
@@ -242,12 +255,28 @@ impl World {
     }
 
     async fn grant(&self, column: &str, subject: Uuid, kind: &str, resource: Uuid) {
-        let (id, workspace) = (Uuid::now_v7(), self.workspace);
-        self.exec(format!(
-            "INSERT INTO custos.permission_grants (id, workspace_id, {column}, resource_ref, role, \
-                 created_at, updated_at) \
-             VALUES ('{id}', '{workspace}', '{subject}', 'acta::{kind}::{resource}', 'viewer', now(), now())"
-        ))
+        let resource_ref: atlas_core::ids::ResourceRef = format!("acta::{kind}::{resource}")
+            .parse()
+            .expect("valid grant resource ref");
+        let (user_id, api_key_id, group_id) = match column {
+            "user_id" => (Some(UserId(subject)), None, None),
+            "api_key_id" => (None, Some(ApiKeyId(subject)), None),
+            "group_id" => (None, None, Some(GroupId(subject))),
+            other => panic!("unknown grant subject column {other}"),
+        };
+        let _seeded = support::seed_permission_grant(
+            &self.db,
+            NewPermissionGrant {
+                workspace_id: atlas_custos::WorkspaceScope(self.workspace),
+                user_id,
+                api_key_id,
+                group_id,
+                resource_ref,
+                role: ResourceRole::Viewer,
+                created_by_user_id: Some(UserId(self.owner_id)),
+                created_by_api_key_id: None,
+            },
+        )
         .await;
     }
 
@@ -442,12 +471,23 @@ async fn users_list_exactly_the_tasks_they_can_open() {
         client: Some(support::login_root_user(&world.server, &world.db).await),
         boards: every.clone(),
     });
-    let (client, _) = support::login_system_admin(&world.server, &world.db).await;
-    callers.push(Caller {
-        name: "system admin",
-        client: Some(client),
-        boards: every.clone(),
-    });
+    let (system_admin_client, _) = support::login_system_admin(&world.server, &world.db).await;
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        let denied = system_admin_client
+            .acta()
+            .list_workspace_tasks(&world.ws, &WorkspaceTaskQueryParams::default())
+            .await;
+        assert!(
+            matches!(denied, Err(ClientError::Api(ref problem)) if problem.status == 404),
+            "V2 gives a system admin no implicit workspace access: {denied:?}"
+        );
+    } else {
+        callers.push(Caller {
+            name: "system admin",
+            client: Some(system_admin_client),
+            boards: every.clone(),
+        });
+    }
 
     let (client, _) = world.user("plain", Some(MemberRole::Member)).await;
     callers.push(Caller {

@@ -39,12 +39,10 @@ use atlas_api::dtos::documents::CreateDocumentRequest;
 use atlas_custos::capability::Capability;
 use atlas_custos::entities::identity::{ApiKeyType, NewApiKey};
 use atlas_custos_postgres::repos::identity::{ApiKeyRepo, PgApiKeyRepo};
-use atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo;
 use atlas_server::auth::tokens::{generate_api_key, hash_token};
 use atlas_server::authz::policy::NewPermissionGrant;
 use atlas_server::authz::v2_shadow::{SHADOW_TOTAL, ShadowProbe};
 use atlas_server::config::ShadowMode;
-use atlas_server::persistence::repos::PermissionGrantRepo;
 use atlas_server::state::AppState;
 
 /// One request of the matrix: the bearer token to present and the relative
@@ -140,24 +138,23 @@ async fn matrix(server: &support::TestServer, db: &support::TestDb) -> Vec<Probe
     // A workspace-scoped agent key reaches the workspace only through a
     // grant there; without one V1 conceals the workspace (404) before the
     // scope check could refuse it (403).
-    PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    }
-    .upsert(NewPermissionGrant {
-        workspace_id: atlas_custos::WorkspaceScope(ws.id.0),
-        user_id: None,
-        api_key_id: Some(key.id),
-        group_id: None,
-        resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
-            &atlas_acta::permissions::ResourceRef::Workspace,
-            ws.id,
-        ),
-        role: atlas_server::authz::ResourceRole::Viewer,
-        created_by_user_id: Some(owner.id),
-        created_by_api_key_id: None,
-    })
-    .await
-    .expect("grant the key the workspace");
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
+            workspace_id: atlas_custos::WorkspaceScope(ws.id.0),
+            user_id: None,
+            api_key_id: Some(key.id),
+            group_id: None,
+            resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
+                &atlas_acta::permissions::ResourceRef::Workspace,
+                ws.id,
+            ),
+            role: atlas_server::authz::ResourceRole::Viewer,
+            created_by_user_id: Some(owner.id),
+            created_by_api_key_id: None,
+        },
+    )
+    .await;
 
     let owner_token = owner_client.token().expect("owner token").to_string();
     let outsider_token = outsider_client.token().expect("outsider token").to_string();

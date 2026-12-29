@@ -101,6 +101,24 @@ impl WorkspaceMember {
             Principal::ApiKey(_) => None,
         };
 
+        let v1_membership = match &principal {
+            Principal::User(user_id) => {
+                let ctx = atlas_acta::actor::WorkspaceCtx::new(
+                    workspace.id,
+                    atlas_acta::actor::Actor::User(atlas_acta::actor::UserAttributionId(user_id.0)),
+                );
+                PgMembershipRepo {
+                    conn: (*state.db).clone(),
+                }
+                .find(&ctx, *user_id)
+                .await
+                .map_err(|e| ApiError::Internal {
+                    message: e.to_string(),
+                })?
+                .map(|membership| membership.role)
+            }
+            Principal::ApiKey(_) => None,
+        };
         let question = required_question(state, parts)?;
         let target = resolve_target(&question.declared, &params, &workspace, || None)
             .ok_or(ApiError::NotFound)?;
@@ -111,8 +129,8 @@ impl WorkspaceMember {
             Principal::ApiKey(kid) => atlas_core::principal::Principal::ApiKey(*kid),
         };
         let membership = match &domain_principal {
-            atlas_core::principal::Principal::User(user_id) => enforced_member_role(role, None)
-                .map(|role| {
+            atlas_core::principal::Principal::User(user_id) => {
+                enforced_member_role(role, v1_membership).map(|role| {
                     let now = chrono::Utc::now();
                     atlas_acta::entities::identity::WorkspaceMembership {
                         id: atlas_acta::ids::MembershipId::new(),
@@ -122,7 +140,8 @@ impl WorkspaceMember {
                         created_at: now,
                         updated_at: now,
                     }
-                }),
+                })
+            }
             atlas_core::principal::Principal::ApiKey(_)
             | atlas_core::principal::Principal::Group(_) => None,
         };
@@ -308,7 +327,25 @@ impl WorkspaceAccess {
             Principal::User(uid) => atlas_core::principal::Principal::User(*uid),
             Principal::ApiKey(kid) => atlas_core::principal::Principal::ApiKey(*kid),
         };
-        let membership = enforced_member_role(role, None);
+        let v1_membership = match &principal {
+            Principal::User(user_id) => {
+                let ctx = atlas_acta::actor::WorkspaceCtx::new(
+                    workspace.id,
+                    atlas_acta::actor::Actor::User(atlas_acta::actor::UserAttributionId(user_id.0)),
+                );
+                PgMembershipRepo {
+                    conn: (*state.db).clone(),
+                }
+                .find(&ctx, *user_id)
+                .await
+                .map_err(|e| ApiError::Internal {
+                    message: e.to_string(),
+                })?
+                .map(|membership| membership.role)
+            }
+            Principal::ApiKey(_) => None,
+        };
+        let membership = enforced_member_role(role, v1_membership);
         let bypass = enforced.actor.is_root;
         let read_scopes = match &principal {
             Principal::User(_) => None,

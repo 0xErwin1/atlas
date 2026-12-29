@@ -15,8 +15,17 @@ mod support;
 
 use std::sync::Arc;
 
+use atlas_api::dtos::authorization::{
+    AuthorityDto, CreateDenyRequest, CreateGrantV2Request, CreateRoleRequest, SubjectDto,
+    TargetDto, UpdateRoleRequest,
+};
 use atlas_api::dtos::groups::CreateGroupRequest;
-use atlas_api::dtos::{CreateGrantRequest, GrantPrincipal};
+use atlas_api::dtos::saved_searches::CreateSavedSearchRequest;
+use atlas_api::dtos::{
+    ApiKeyScope, CreateAgentApiKeyRequest, CreateAgentRequest, CreateGrantRequest,
+    CreateProjectRequest, GrantPrincipal, UpdateWorkspaceRequest,
+    boards_tasks::{CreateBoardRequest, CreateColumnRequest, CreateTaskRequest},
+};
 use atlas_client::ClientError;
 use atlas_custos::authorize::{AuthorizationSettings, ProviderSet};
 use atlas_custos::eval::DenyMode;
@@ -24,9 +33,11 @@ use atlas_custos_postgres::repos::authorize::{PgAuthorizationFactsStore, PgGroup
 use atlas_server::authz::v2_service::{
     ServerAuthorizationService, TokioSleeper, validation_catalog,
 };
-use atlas_server::config::EnforcementMode;
+use atlas_server::config::{DenyModeConfig, EnforcementMode};
+use atlas_server::persistence::repos::UserRepo;
 use atlas_server::reg5::{StorageBackend, reg5_component_entries};
 use atlas_server::state::AppState;
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use support::{TestDb, TestServer};
 
 fn status_of<T>(result: Result<T, ClientError>) -> u16 {
@@ -106,8 +117,8 @@ async fn enforced_v2_denies_what_the_declared_question_denies() {
         .await
         .expect("add member");
 
-    // Without a grant on the workspace the member holds no V2 action there:
-    // NotFound (S3).
+    // The members grant gives the member other workspace actions, so an
+    // action it lacks is Denied (S3, S10).
     let result = member
         .custos()
         .create_group(
@@ -117,7 +128,7 @@ async fn enforced_v2_denies_what_the_declared_question_denies() {
             },
         )
         .await;
-    assert_eq!(status_of(result), 404);
+    assert_eq!(status_of(result), 403);
 
     // With a V2 viewer grant on the workspace the member holds an action on
     // the target's kind but not group creation: Denied (S3).
@@ -247,4 +258,463 @@ async fn enforced_v2_unavailable_answers_503() {
 
     let result = client.acta().get_workspace(&ws.slug).await;
     assert_eq!(status_of(result), 503);
+}
+
+#[tokio::test]
+async fn enforced_v2_plain_member_keeps_workspace_level_access_and_private_project_is_hidden() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = enforced_server(&db).await;
+    let (owner, ws, _owner_user) = owner_with_workspace(&server, &db, "enf-member-owner").await;
+
+    let private = owner
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "Private".to_string(),
+                slug: "private".to_string(),
+                task_prefix: "PRV".to_string(),
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("create private project");
+
+    let (member, member_user) = support::login_user(&server, &db, "enf-member").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, member_user.id.0, "member")
+        .await
+        .expect("add member");
+
+    assert_eq!(status_of(member.acta().get_workspace(&ws.slug).await), 200);
+    assert_eq!(
+        status_of(member.acta().list_workspace_members(&ws.slug).await),
+        200
+    );
+    assert_eq!(
+        status_of(
+            member
+                .acta()
+                .list_workspace_activity(&ws.slug, None, None, None, None)
+                .await
+        ),
+        200
+    );
+    assert!(
+        member
+            .acta()
+            .create_saved_search(
+                &ws.slug,
+                CreateSavedSearchRequest {
+                    name: "mine".to_string(),
+                    query: "x".to_string(),
+                }
+            )
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        status_of(member.acta().list_saved_searches(&ws.slug).await),
+        200
+    );
+    assert_eq!(
+        status_of(member.acta().list_task_views(&ws.slug).await),
+        200
+    );
+    assert_eq!(
+        status_of(
+            member
+                .acta()
+                .update_workspace(
+                    &ws.slug,
+                    UpdateWorkspaceRequest {
+                        name: "Renamed By Member".to_string(),
+                    }
+                )
+                .await
+        ),
+        200
+    );
+    assert_eq!(
+        status_of(member.acta().get_project(&ws.slug, &private.slug).await),
+        404,
+        "the members grant opens nothing inside a private project"
+    );
+}
+
+#[tokio::test]
+async fn enforced_v2_workspace_members_grant_is_not_an_ordinary_share() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = enforced_server(&db).await;
+    let (_owner, ws, _) = owner_with_workspace(&server, &db, "enf-internal-owner").await;
+
+    let row = db
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id::text FROM custos.grants_v2 \
+             WHERE subject_kind = 'principal_set' AND target = $1",
+            [format!("acta::workspace::{}", ws.id).into()],
+        ))
+        .await
+        .expect("query members grant")
+        .expect("members grant row");
+    let grant_id: uuid::Uuid = row
+        .try_get::<String>("", "id")
+        .expect("grant id")
+        .parse()
+        .expect("uuid");
+
+    let (admin, _) = support::login_system_admin(&server, &db).await;
+    let listed = admin
+        .custos()
+        .list_grants_v2("acta")
+        .await
+        .expect("list grants");
+    assert!(
+        !listed
+            .iter()
+            .any(|grant| matches!(grant.subject, SubjectDto::PrincipalSet { .. })),
+        "internal principal-set grants are not listed as ordinary shares"
+    );
+    let delete = admin.custos().delete_grant_v2(grant_id).await;
+    assert_eq!(status_of(delete), 422);
+}
+
+#[tokio::test]
+async fn enforced_v2_global_key_of_root_reaches_its_ceiling_but_obeys_ceiling_and_denies() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = enforced_server(&db).await;
+    let (owner, ws, _) = owner_with_workspace(&server, &db, "enf-global-owner").await;
+    let project = owner
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "Global".to_string(),
+                slug: "global".to_string(),
+                task_prefix: "GLB".to_string(),
+                visibility: Some("workspace".to_string()),
+                visibility_role: Some("editor".to_string()),
+            },
+        )
+        .await
+        .expect("project");
+    let board = owner
+        .acta()
+        .create_board(
+            &ws.slug,
+            &project.slug,
+            CreateBoardRequest {
+                folder_id: None,
+                name: "Board".to_string(),
+            },
+        )
+        .await
+        .expect("board");
+    let column = owner
+        .acta()
+        .create_column(
+            &ws.slug,
+            board.id,
+            CreateColumnRequest {
+                name: "Todo".to_string(),
+                before: None,
+                after: None,
+                color: None,
+            },
+        )
+        .await
+        .expect("column");
+    let task = owner
+        .acta()
+        .create_task(
+            &ws.slug,
+            board.id,
+            CreateTaskRequest {
+                references: vec![],
+                column_id: column.id,
+                title: "Root key task".to_string(),
+                description: None,
+                properties: None,
+                before: None,
+                after: None,
+            },
+        )
+        .await
+        .expect("task");
+
+    let root = support::login_root_user(&server, &db).await;
+    let agent = root
+        .custos()
+        .create_agent(CreateAgentRequest {
+            display_name: "root-global-agent".to_string(),
+        })
+        .await
+        .expect("create agent");
+    let created = root
+        .custos()
+        .create_agent_api_key(CreateAgentApiKeyRequest {
+            agent_id: agent.id,
+            name: "root-global".to_string(),
+            r#type: None,
+            expires_at: None,
+            initial_grant: None,
+            scopes: Some(vec![ApiKeyScope::ConfigRead, ApiKeyScope::TasksRead]),
+        })
+        .await
+        .expect("create key");
+    root.custos()
+        .set_agent_api_key_global(created.id, true)
+        .await
+        .expect("make global");
+    let key = server.client().with_token(created.secret);
+
+    assert_eq!(status_of(key.acta().get_workspace(&ws.slug).await), 200);
+    assert_eq!(
+        status_of(key.acta().get_task(&ws.slug, &task.readable_id).await),
+        200
+    );
+    let update = key
+        .acta()
+        .update_task(
+            &ws.slug,
+            &task.readable_id,
+            atlas_api::dtos::boards_tasks::UpdateTaskRequest {
+                title: Some("should not happen".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        status_of(update),
+        403,
+        "the key's ceiling still bounds a global key of root"
+    );
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn enforced_v2_global_key_of_root_never_passes_a_deny_or_a_disabled_creator() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let base = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    let state = base
+        .with_enforce_mode(EnforcementMode::On)
+        .with_deny_mode(DenyModeConfig::Enforced)
+        .expect("deny mode");
+    let server = TestServer::spawn_with_state(state).await;
+    let (owner, ws, _) = owner_with_workspace(&server, &db, "enf-deny-owner").await;
+    let project = owner
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "Deny".to_string(),
+                slug: "deny".to_string(),
+                task_prefix: "DNY".to_string(),
+                visibility: Some("workspace".to_string()),
+                visibility_role: Some("editor".to_string()),
+            },
+        )
+        .await
+        .expect("project");
+    let board = owner
+        .acta()
+        .create_board(
+            &ws.slug,
+            &project.slug,
+            CreateBoardRequest {
+                folder_id: None,
+                name: "Board".to_string(),
+            },
+        )
+        .await
+        .expect("board");
+    let column = owner
+        .acta()
+        .create_column(
+            &ws.slug,
+            board.id,
+            CreateColumnRequest {
+                name: "Todo".to_string(),
+                before: None,
+                after: None,
+                color: None,
+            },
+        )
+        .await
+        .expect("column");
+    let task = owner
+        .acta()
+        .create_task(
+            &ws.slug,
+            board.id,
+            CreateTaskRequest {
+                references: vec![],
+                column_id: column.id,
+                title: "Denied task".to_string(),
+                description: None,
+                properties: None,
+                before: None,
+                after: None,
+            },
+        )
+        .await
+        .expect("task");
+
+    let root = support::login_root_user(&server, &db).await;
+    let root_user = db
+        .user_repo()
+        .find_root()
+        .await
+        .expect("find root")
+        .expect("root");
+    let agent = root
+        .custos()
+        .create_agent(CreateAgentRequest {
+            display_name: "root-denied-agent".to_string(),
+        })
+        .await
+        .expect("create agent");
+    let created = root
+        .custos()
+        .create_agent_api_key(CreateAgentApiKeyRequest {
+            agent_id: agent.id,
+            name: "root-denied".to_string(),
+            r#type: None,
+            expires_at: None,
+            initial_grant: None,
+            scopes: Some(vec![ApiKeyScope::TasksRead]),
+        })
+        .await
+        .expect("create key");
+    root.custos()
+        .set_agent_api_key_global(created.id, true)
+        .await
+        .expect("make global");
+
+    root.custos()
+        .create_deny(CreateDenyRequest {
+            subject: SubjectDto::Principal { id: root_user.id.0 },
+            target: TargetDto::Ref {
+                value: format!("acta::workspace::{}", ws.id),
+            },
+            actions: vec!["acta::task::read".to_string()],
+        })
+        .await
+        .expect("create deny");
+    let key = server.client().with_token(created.secret.clone());
+    let denied = key.acta().get_task(&ws.slug, &task.readable_id).await;
+    assert_eq!(status_of(denied), 403, "the deny applies to the global key");
+
+    db.conn()
+        .execute_unprepared(&format!(
+            "UPDATE custos.users SET disabled_at = now() WHERE id = '{}'",
+            root_user.id.0
+        ))
+        .await
+        .expect("disable creator");
+    let closed = key.acta().get_task(&ws.slug, &task.readable_id).await;
+    assert_eq!(
+        status_of(closed),
+        401,
+        "a disabled creator closes the global key"
+    );
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn enforced_v2_custom_role_edited_after_grant_is_still_capped() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = enforced_server(&db).await;
+    let (owner, ws, _) = owner_with_workspace(&server, &db, "enf-cap-owner").await;
+    let (admin, _) = support::login_system_admin(&server, &db).await;
+
+    let role = admin
+        .custos()
+        .create_role(CreateRoleRequest {
+            product: "acta".to_string(),
+            name: "edited-after-grant".to_string(),
+            actions: vec!["acta::document::read".to_string()],
+        })
+        .await
+        .expect("create custom role");
+
+    let agent = owner
+        .custos()
+        .create_agent(CreateAgentRequest {
+            display_name: "cap-agent".to_string(),
+        })
+        .await
+        .expect("create agent");
+    let created = owner
+        .custos()
+        .create_agent_api_key(CreateAgentApiKeyRequest {
+            agent_id: agent.id,
+            name: "cap-key".to_string(),
+            r#type: None,
+            expires_at: None,
+            initial_grant: None,
+            scopes: Some(vec![ApiKeyScope::ConfigRead]),
+        })
+        .await
+        .expect("create key");
+    let row = db
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT principal_id::text FROM custos.api_keys WHERE id = $1",
+            [created.id.into()],
+        ))
+        .await
+        .expect("query agent principal")
+        .expect("agent principal row");
+    let agent_principal: uuid::Uuid = row
+        .try_get::<String>("", "principal_id")
+        .expect("principal id")
+        .parse()
+        .expect("uuid");
+
+    admin
+        .custos()
+        .create_grant_v2(CreateGrantV2Request {
+            subject: SubjectDto::Principal {
+                id: agent_principal,
+            },
+            target: TargetDto::Ref {
+                value: format!("acta::workspace::{}", ws.id),
+            },
+            authority: AuthorityDto::Custom { role_id: role.id },
+        })
+        .await
+        .expect("grant custom role");
+
+    admin
+        .custos()
+        .update_role(
+            role.id,
+            UpdateRoleRequest {
+                name: None,
+                actions: Some(vec!["acta::workspace::manage_access".to_string()]),
+            },
+        )
+        .await
+        .expect("edit role after grant");
+
+    let key = server.client().with_token(created.secret);
+    let audit = key
+        .custos()
+        .list_workspace_audit(&ws.slug, None, None, None, None, None)
+        .await;
+    assert_ne!(
+        status_of(audit),
+        200,
+        "the editor cap still refuses admin actions"
+    );
 }

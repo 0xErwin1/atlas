@@ -6,15 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::timeout::{BoxFuture, within};
 use super::{ActorContext, AuthorizationService};
 use crate::eval::{
-    DenyRule, EvalError, EvaluationFacts, Existence, FactFailure, Grant, LimitingPrincipal,
-    LimitingSide, Membership, MembershipFacts, Subject, grant_spec,
+    ActionSet, DenyRule, EvalError, EvaluationFacts, Existence, FactFailure, Grant, GrantTarget,
+    LimitingPrincipal, LimitingSide, Membership, MembershipFacts, Subject, grant_spec,
 };
 use crate::ids::{GroupId, PrincipalId};
 use crate::ports::authorize::{
     AuthorizationFactsStore, DeclaredSet, GroupMembershipSource, ProductScope,
 };
 use atlas_core::capabilities::{CapabilityError, ResourceExistence};
-use atlas_core::ids::{PrincipalId as CorePrincipalId, PrincipalSetId, ResourcePath, ResourceRef};
+use atlas_core::ids::{
+    PrincipalId as CorePrincipalId, PrincipalSetId, ResourcePath, ResourceRef, ResourceSelector,
+};
 
 /// What the provider reported for one target.
 pub(super) struct TargetFacts {
@@ -109,10 +111,10 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
                 } else if *principal == actor.principal {
                     match actor_facts {
                         Some(facts) => facts.clone(),
-                        None => self.load_facts(*principal, scope).await?,
+                        None => self.load_facts(*principal, scope, false).await?,
                     }
                 } else {
-                    self.load_facts(*principal, scope).await?
+                    self.load_facts(*principal, scope, false).await?
                 };
 
                 Ok(Some(LimitFacts::Active {
@@ -205,6 +207,7 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
         &self,
         actor: PrincipalId,
         scope: ProductScope,
+        full_authority: bool,
     ) -> Result<LoadedFacts, EvalError> {
         let internal = |_| EvalError::FactsUnavailable {
             cause: FactFailure::Internal,
@@ -217,7 +220,7 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
             .await
             .map_err(internal)?;
 
-        let grants = stored
+        let mut grants = stored
             .grants
             .iter()
             .map(|record| {
@@ -233,6 +236,9 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
             .iter()
             .map(DenyRule::try_from)
             .collect::<Result<Vec<_>, _>>()?;
+        if full_authority {
+            grants = full_authority_grants(&self.settings.catalog, actor, &scope)?;
+        }
 
         let subjects: Vec<&Subject> = grants
             .iter()
@@ -340,6 +346,36 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
 
         Ok(answers)
     }
+}
+
+fn full_authority_grants(
+    catalog: &crate::eval::Catalog,
+    actor: PrincipalId,
+    scope: &ProductScope,
+) -> Result<Vec<Grant>, EvalError> {
+    let unavailable = || EvalError::FactsUnavailable {
+        cause: FactFailure::Internal,
+    };
+    let by_product = catalog.actions_by_product();
+    let in_scope = |product: &str| match scope {
+        ProductScope::All => true,
+        ProductScope::Products(products) => products.iter().any(|listed| listed == product),
+    };
+    let mut grants = Vec::new();
+    for (product, actions) in by_product.into_iter().filter(|(p, _)| in_scope(p)) {
+        let selector: ResourceSelector = format!("{product}::**")
+            .parse()
+            .map_err(|_| unavailable())?;
+        let action_set = ActionSet::new(actions).map_err(|_| unavailable())?;
+        let grant = Grant::new(
+            Subject::Principal(actor),
+            GrantTarget::Selector(selector),
+            action_set,
+        )
+        .map_err(|_| unavailable())?;
+        grants.push(grant);
+    }
+    Ok(grants)
 }
 
 fn referenced_groups(subjects: &[&Subject]) -> BTreeSet<GroupId> {

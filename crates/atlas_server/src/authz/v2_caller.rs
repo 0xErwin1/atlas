@@ -7,9 +7,13 @@
 //! (`authz::v2_ceiling`) and by its creator evaluated as a user on the
 //! current request.
 
+use std::collections::HashSet;
+
 use atlas_core::Attribution;
 use atlas_core::attribution::{ApiKeyAttributionId, UserAttributionId};
+use atlas_core::ids::ActionId;
 use atlas_core::principal::{ApiKeyId, UserId};
+use atlas_core::registry::ComponentId;
 use atlas_custos::authorize::ActorContext;
 use atlas_custos::entities::identity::User;
 use atlas_custos::eval::{Ceiling, EvalError, LimitingPrincipal};
@@ -18,7 +22,7 @@ use atlas_custos_postgres::repos::identity::{ApiKeyRepo, PgApiKeyRepo, PgUserRep
 
 use crate::{
     auth::middleware::Principal as AuthPrincipal,
-    authz::v2_ceiling::{api_key_ceiling, session_ceiling},
+    authz::v2_ceiling::{capped_api_key_ceiling, session_ceiling},
     error::ApiError,
     persistence::repos::api_key_principal,
     routes::agents::{caller_user_record, is_platform_admin},
@@ -62,6 +66,7 @@ pub(crate) async fn caller(state: &AppState, principal: AuthPrincipal) -> Result
                 is_root: user.is_root,
                 ceiling: session_ceiling(),
                 limit: None,
+                full_authority: false,
             };
 
             Ok(Caller::Session {
@@ -79,9 +84,10 @@ pub(crate) async fn caller(state: &AppState, principal: AuthPrincipal) -> Result
             .map_err(ApiError::Domain)?
             .ok_or(ApiError::Unauthorized)?;
 
+            let editor_cap = editor_cap_actions(state);
             Ok(Caller::ApiKey {
                 key_id,
-                ceiling: api_key_ceiling(&key.scopes),
+                ceiling: capped_api_key_ceiling(&key.scopes, &editor_cap),
                 creator_user_id: key.created_by_user_id,
                 is_global: key.is_global,
             })
@@ -126,12 +132,14 @@ pub(crate) async fn question_actor(
                         is_root: false,
                         ceiling,
                         limit: None,
+                        full_authority: user.is_root,
                     },
                     Some(_) | None => ActorContext {
                         principal,
                         is_root: false,
                         ceiling,
                         limit: Some(LimitingPrincipal::Inactive),
+                        full_authority: false,
                     },
                 });
             }
@@ -155,9 +163,41 @@ pub(crate) async fn question_actor(
                 is_root: false,
                 ceiling,
                 limit,
+                full_authority: false,
             })
         }
     }
+}
+
+/// The actions an API key capped at the built-in editor role may exercise:
+/// the latest `editor` role of `acta`, plus the actions of the routes whose
+/// agent floor is editor while the human floor is admin (webhooks).
+fn editor_cap_actions(state: &AppState) -> HashSet<ActionId> {
+    let mut cap: HashSet<ActionId> = ComponentId::new("acta")
+        .ok()
+        .and_then(|component| state.registry.get(&component))
+        .and_then(|entry| {
+            entry
+                .authorization
+                .role_definitions_v2
+                .iter()
+                .filter(|role| role.name == "editor")
+                .max_by_key(|role| role.version)
+                .map(|role| role.actions.iter().cloned().collect())
+        })
+        .unwrap_or_default();
+
+    for raw in [
+        "acta::webhook::create",
+        "acta::webhook::update",
+        "acta::webhook::delete",
+    ] {
+        if let Ok(action) = raw.parse::<ActionId>() {
+            cap.insert(action);
+        }
+    }
+
+    cap
 }
 
 /// The attribution of a human session's user.

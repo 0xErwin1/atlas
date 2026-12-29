@@ -656,12 +656,9 @@ async fn agent_with_all_capabilities_and_editor_grant_cannot_create_project_gran
     use atlas_acta::ids::ProjectId;
     use atlas_core::principal::ApiKeyId;
     use atlas_server::authz::policy::NewPermissionGrant;
-    use atlas_server::persistence::repos::PermissionGrantRepo;
-    let grant_repo = atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: None,
             api_key_id: Some(ApiKeyId(key.id.0)),
@@ -673,9 +670,9 @@ async fn agent_with_all_capabilities_and_editor_grant_cannot_create_project_gran
             role: atlas_server::authz::ResourceRole::Editor,
             created_by_user_id: Some(owner_user.id),
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("seed agent editor grant on project");
+        },
+    )
+    .await;
 
     let (_, grantee_user) = add_user_to_workspace(
         &db,

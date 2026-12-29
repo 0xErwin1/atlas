@@ -289,6 +289,25 @@ impl Catalog {
             .find(|role| role.name == name && role.version == version)
     }
 
+    /// Every declared action, grouped by product and ascending within each
+    /// product. A full-authority actor uses these as its synthetic grant basis.
+    pub fn actions_by_product(&self) -> Vec<(String, Vec<ActionId>)> {
+        let mut products: Vec<&String> = self.products.keys().collect();
+        products.sort();
+        products
+            .into_iter()
+            .map(|product| {
+                let mut actions: Vec<ActionId> = self
+                    .products
+                    .get(product)
+                    .map(|entry| entry.actions.iter().cloned().collect())
+                    .unwrap_or_default();
+                actions.sort();
+                (product.clone(), actions)
+            })
+            .collect()
+    }
+
     /// Every declared principal set as `(product, set name)`, in ascending
     /// order.
     pub fn declared_principal_sets(&self) -> Vec<(&str, &str)> {

@@ -14,9 +14,8 @@ use atlas_api::dtos::{
     AdminUpdateWorkspaceRequest, CreateGrantRequest, GrantPrincipal, UpdateWorkspaceRequest,
 };
 use atlas_client::ClientError;
-use atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo;
 use atlas_server::authz::policy::NewPermissionGrant;
-use atlas_server::persistence::repos::{ApiKeyRepo, NewApiKey, PermissionGrantRepo, UserRepo};
+use atlas_server::persistence::repos::{ApiKeyRepo, NewApiKey, UserRepo};
 use support::{TestDb, TestServer, login_user_with_workspace};
 
 #[tokio::test]
@@ -295,14 +294,23 @@ async fn rename_workspace_agent_without_config_update_gets_403() {
     match err {
         ClientError::Api(p) => {
             assert_eq!(p.status, 403, "expected 403, got {}", p.status);
-            assert!(
-                p.detail
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("lacks required scope"),
-                "expected a scope-denial detail, got {:?}",
-                p.detail
-            );
+            if support::test_enforce_mode() == atlas_server::config::EnforcementMode::Off {
+                assert!(
+                    p.detail
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("lacks required scope"),
+                    "expected a scope-denial detail, got {:?}",
+                    p.detail
+                );
+            } else {
+                assert_eq!(
+                    p.detail.as_deref(),
+                    Some("insufficient permissions for this resource"),
+                    "V2 reports the denied decision, got {:?}",
+                    p.detail
+                );
+            }
         }
         other => panic!("unexpected error: {other:?}"),
     }
@@ -785,11 +793,9 @@ async fn api_key_with_grants_in_two_workspaces_sees_both_distinct() {
         .expect("add the key's creator to workspace-b");
 
     // Grant in workspace B directly via the repo so we can use a different workspace owner
-    let grant_repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws_b.id).0),
             user_id: None,
             api_key_id: Some(key.id),
@@ -801,13 +807,14 @@ async fn api_key_with_grants_in_two_workspaces_sees_both_distinct() {
             role: atlas_server::authz::ResourceRole::Viewer,
             created_by_user_id: Some(owner_b_user.id),
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("grant workspace-b viewer via repo");
+        },
+    )
+    .await;
 
     // Add a second grant in workspace-a to verify no duplicates are returned
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws_a.id).0),
             user_id: None,
             api_key_id: Some(key.id),
@@ -819,9 +826,9 @@ async fn api_key_with_grants_in_two_workspaces_sees_both_distinct() {
             role: atlas_server::authz::ResourceRole::Viewer,
             created_by_user_id: Some(owner_a_user.id),
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("second grant in workspace-a (for dedup test)");
+        },
+    )
+    .await;
 
     let agent = atlas_client::AtlasClient::new(server.base_url().to_string()).with_token(plain);
 

@@ -18,10 +18,9 @@ use atlas_api::dtos::{
     CreateProjectRequest,
     boards_tasks::{CreateBoardRequest, CreateColumnRequest, CreateTaskRequest},
 };
-use atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo;
 use atlas_server::authz::ResourceRole;
 use atlas_server::authz::policy::NewPermissionGrant;
-use atlas_server::persistence::repos::{NewUser, PermissionGrantRepo, UserRepo};
+use atlas_server::persistence::repos::{NewUser, UserRepo};
 
 // ---------------------------------------------------------------------------
 // Seed helpers
@@ -181,11 +180,9 @@ async fn grant_board(
     user_id: atlas_core::principal::UserId,
     role: ResourceRole,
 ) {
-    let grant_repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
             user_id: Some(user_id),
             api_key_id: None,
@@ -197,9 +194,9 @@ async fn grant_board(
             role,
             created_by_user_id: None,
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("grant board");
+        },
+    )
+    .await;
 }
 
 async fn grant_project(
@@ -209,11 +206,9 @@ async fn grant_project(
     user_id: atlas_core::principal::UserId,
     role: ResourceRole,
 ) {
-    let grant_repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
             user_id: Some(user_id),
             api_key_id: None,
@@ -225,9 +220,9 @@ async fn grant_project(
             role,
             created_by_user_id: None,
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("grant project");
+        },
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1006,11 +1001,9 @@ async fn workspace_activity_ungranted_api_key_cannot_see_workspace_visible_proje
         .await
         .expect("create api key");
 
-    let grant_repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: None,
             api_key_id: Some(atlas_core::principal::ApiKeyId(key_created.id)),
@@ -1022,9 +1015,9 @@ async fn workspace_activity_ungranted_api_key_cannot_see_workspace_visible_proje
             role: ResourceRole::Viewer,
             created_by_user_id: None,
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("grant board to api_key");
+        },
+    )
+    .await;
 
     let api_key_client = atlas_client::AtlasClient::new(server.base_url().to_string())
         .with_token(key_created.secret.clone());
@@ -1190,12 +1183,21 @@ async fn workspace_activity_api_key_without_tasks_read_is_forbidden() {
         .await
         .expect("activity request");
 
-    assert_eq!(
-        resp.status().as_u16(),
-        403,
-        "an agent lacking tasks:read must be forbidden from the workspace activity feed; got {:?}",
-        resp.status()
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert_eq!(
+            resp.status().as_u16(),
+            404,
+            "V2 conceals a route the key holds no action for; got {:?}",
+            resp.status()
+        );
+    } else {
+        assert_eq!(
+            resp.status().as_u16(),
+            403,
+            "an agent lacking tasks:read must be forbidden from the workspace activity feed; got {:?}",
+            resp.status()
+        );
+    }
 }
 
 /// TEST — an API key WITH `tasks:read` sees the full workspace activity feed.

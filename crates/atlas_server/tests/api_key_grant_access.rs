@@ -22,9 +22,7 @@ use atlas_api::dtos::{
 use atlas_client::ClientError;
 use atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo;
 use atlas_server::authz::policy::NewPermissionGrant;
-use atlas_server::persistence::repos::{
-    ApiKeyRepo, NewApiKey, NewUser, PermissionGrantRepo, UserRepo,
-};
+use atlas_server::persistence::repos::{ApiKeyRepo, NewApiKey, NewUser, UserRepo};
 use sea_orm::ConnectionTrait;
 use support::{TestDb, TestServer, login_user_with_workspace};
 
@@ -570,12 +568,9 @@ async fn data_migration_backfills_grant_for_existing_workspace_key() {
     // For this integration test we explicitly add the workspace grant (simulating what
     // the migration does for pre-existing keys) and verify the key can access the workspace.
 
-    let grant_repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: None,
             api_key_id: Some(key.id),
@@ -587,9 +582,9 @@ async fn data_migration_backfills_grant_for_existing_workspace_key() {
             role: atlas_server::authz::ResourceRole::Editor,
             created_by_user_id: Some(owner_user.id),
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("back-fill grant (simulating migration)");
+        },
+    )
+    .await;
 
     // The key should now be able to access the workspace
     let plain_secret = "atlas_migrated_hash_b205";
@@ -614,14 +609,12 @@ async fn data_migration_backfills_grant_for_existing_workspace_key() {
     );
 
     // Verify the grant exists (post back-fill)
-    let has_grant = grant_repo
-        .principal_has_any_grant_in_workspace(
-            atlas_custos::WorkspaceScope(ws.id.0),
-            None,
-            Some(key.id),
-        )
-        .await
-        .expect("check grant existence");
+    let has_grant = PgPermissionGrantRepo {
+        conn: db.conn().clone(),
+    }
+    .principal_has_any_grant_in_workspace(atlas_custos::WorkspaceScope(ws.id.0), None, Some(key.id))
+    .await
+    .expect("check grant existence");
     assert!(
         has_grant,
         "back-filled grant must exist for the migrated key"

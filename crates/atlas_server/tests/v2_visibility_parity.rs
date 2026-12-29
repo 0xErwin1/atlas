@@ -197,6 +197,7 @@ fn user_actor(user: &atlas_server::persistence::repos::User) -> ActorContext {
         is_root: false,
         ceiling: Ceiling::Unrestricted,
         limit: None,
+        full_authority: false,
     }
 }
 
@@ -678,6 +679,7 @@ async fn seed_world() -> World {
                 is_root: true,
                 ceiling: Ceiling::Unrestricted,
                 limit: None,
+                full_authority: false,
             },
         },
         Actor2 {
@@ -691,6 +693,7 @@ async fn seed_world() -> World {
                     principal: PrincipalId::from(owner.id),
                     is_root: false,
                 }),
+                full_authority: false,
             },
         },
     ];

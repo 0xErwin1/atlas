@@ -170,6 +170,16 @@ pub async fn effective_authority(
         .effective_actions(actor, target)
         .await
         .map_err(unavailable)?;
+    let credential_scoped = matches!(actor.ceiling, atlas_custos::eval::Ceiling::Restricted(_));
+    let role_actor = atlas_custos::authorize::ActorContext {
+        ceiling: atlas_custos::eval::Ceiling::Unrestricted,
+        ..actor.clone()
+    };
+    let role_primary = state
+        .authorization
+        .effective_actions(&role_actor, target)
+        .await
+        .map_err(unavailable)?;
 
     let limiting = match &actor.limit {
         None => None,
@@ -192,6 +202,7 @@ pub async fn effective_authority(
                 is_root: false,
                 ceiling: atlas_custos::eval::Ceiling::Unrestricted,
                 limit: None,
+                full_authority: false,
             };
             Some(
                 state
@@ -209,15 +220,26 @@ pub async fn effective_authority(
                 .as_ref()
                 .is_none_or(|creator| creator.contains(action))
     };
-    let all = |actions: &[ActionId]| !actions.is_empty() && actions.iter().all(holds);
+    let role_holds = |action: &ActionId| {
+        role_primary.contains(action)
+            && limiting
+                .as_ref()
+                .is_none_or(|creator| creator.contains(action))
+    };
+    let all = |actions: &[ActionId], predicate: &dyn Fn(&ActionId) -> bool| {
+        !actions.is_empty() && actions.iter().all(predicate)
+    };
 
-    let role = if all(&admin) {
+    let mut role = if all(&admin, &role_holds) {
         crate::authz::ResourceRole::Admin
-    } else if all(&editor) {
+    } else if all(&editor, &role_holds) {
         crate::authz::ResourceRole::Editor
     } else {
         crate::authz::ResourceRole::Viewer
     };
+    if credential_scoped {
+        role = role.min(crate::authz::ResourceRole::Editor);
+    }
     let owner = ["transfer", "delete"].iter().all(|verb| {
         ActionId::new("acta", "workspace", verb)
             .map(|action| holds(&action))

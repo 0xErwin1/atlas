@@ -102,6 +102,10 @@ pub struct ActorContext {
     /// The principal whose authority additionally bounds this actor, if any
     /// (the creator of an API key in V2).
     pub limit: Option<crate::eval::LimitingPrincipal>,
+    /// The actor holds root's full grant authority while `is_root` stays
+    /// false: it reaches every action its ceiling permits and every deny that
+    /// applies to it still applies (a global key of a root creator).
+    pub full_authority: bool,
 }
 
 /// Loads facts through the providers, the store and the membership source,
@@ -164,7 +168,10 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
         let actor_loaded = if actor.is_root || !exists {
             None
         } else {
-            Some(self.load_facts(actor.principal, scope.clone()).await?)
+            Some(
+                self.load_facts(actor.principal, scope.clone(), actor.full_authority)
+                    .await?,
+            )
         };
         let limit = self
             .load_limit_facts(actor, scope, actor_loaded.as_ref(), exists)
@@ -220,7 +227,10 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
         let actor_loaded = if actor.is_root || !has_existing {
             None
         } else {
-            Some(self.load_facts(actor.principal, scope.clone()).await?)
+            Some(
+                self.load_facts(actor.principal, scope.clone(), actor.full_authority)
+                    .await?,
+            )
         };
         let limit = self
             .load_limit_facts(actor, scope, actor_loaded.as_ref(), has_existing)
@@ -285,7 +295,8 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
         let loaded = if actor.is_root {
             LoadedFacts::empty(actor.principal)
         } else {
-            self.load_facts(actor.principal, scope.clone()).await?
+            self.load_facts(actor.principal, scope.clone(), actor.full_authority)
+                .await?
         };
         let limit = self
             .load_limit_facts(actor, scope, Some(&loaded), true)
@@ -388,7 +399,7 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
         }
 
         let loaded = self
-            .load_facts(actor.principal, products_of([target]))
+            .load_facts(actor.principal, products_of([target]), actor.full_authority)
             .await?;
 
         crate::eval::effective_actions(&request, &loaded.facts())

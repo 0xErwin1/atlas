@@ -109,6 +109,41 @@ pub fn members_set(workspace: WorkspaceId) -> Result<PrincipalSetId, ApiError> {
     })
 }
 
+/// The workspace-level actions a plain workspace member keeps in V2: every
+/// V1 `WorkspaceMember` workspace-level route a member can call (read the
+/// workspace and its members, read workspace activity, rename the workspace,
+/// stream live events, manage their own saved searches and task views). It
+/// carries no action on any resource inside the workspace, so a private
+/// project stays NotFound.
+pub const MEMBERS_GRANT_ACTIONS: [&str; 12] = [
+    "acta::workspace::read",
+    "acta::workspace::read_activity",
+    "acta::workspace::update",
+    "acta::workspace::subscribe_events",
+    "acta::saved_search::read",
+    "acta::saved_search::create",
+    "acta::saved_search::update",
+    "acta::saved_search::delete",
+    "acta::task_view::read",
+    "acta::task_view::create",
+    "acta::task_view::update",
+    "acta::task_view::delete",
+];
+
+/// The sorted action list of the workspace `members` grant.
+pub fn members_grant_actions() -> Result<Vec<ActionId>, ApiError> {
+    let actions: BTreeSet<ActionId> = MEMBERS_GRANT_ACTIONS
+        .iter()
+        .map(|raw| {
+            raw.parse::<ActionId>().map_err(|_| ApiError::Internal {
+                message: format!("`{raw}` is not a valid action id"),
+            })
+        })
+        .collect::<Result<_, _>>()?;
+
+    Ok(actions.into_iter().collect())
+}
+
 /// The built-in role a V1 resource role stands for.
 pub fn builtin_authority(role: ResourceRole) -> GrantAuthority {
     let name = match role {
@@ -596,6 +631,60 @@ pub async fn grant_revoked<C: ConnectionTrait>(
 
 fn is_builtin(authority: &GrantAuthority) -> bool {
     matches!(authority, GrantAuthority::Builtin { .. })
+}
+
+/// Writes the workspace's own `members` set grant on the workspace when the
+/// workspace is created, in the caller's transaction. Idempotent: an existing
+/// identical grant is left in place rather than duplicated.
+pub async fn workspace_members_grant_written<C: ConnectionTrait>(
+    conn: &C,
+    workspace: WorkspaceId,
+    created_by: PrincipalId,
+) -> Result<GrantRecord, ApiError> {
+    let subject = SubjectRecord::PrincipalSet(members_set(workspace)?);
+    let target = workspace_ref(workspace)?;
+    let authority = GrantAuthority::Actions(members_grant_actions()?);
+
+    if let Some(existing) =
+        PgGrantV2Repo::find_matching_in(conn, &subject, &TargetRecord::Ref(target.clone()))
+            .await
+            .map_err(ApiError::Domain)?
+            .into_iter()
+            .find(|grant| grant.authority == authority)
+    {
+        return Ok(existing);
+    }
+
+    create_grant(conn, subject, target, authority, created_by).await
+}
+
+/// Whether `grant` is a workspace's own internal `members` base grant, never
+/// an ordinary share.
+pub fn is_workspace_members_grant(grant: &GrantRecord) -> bool {
+    let SubjectRecord::PrincipalSet(set) = &grant.subject else {
+        return false;
+    };
+    let TargetRecord::Ref(target) = &grant.target else {
+        return false;
+    };
+    let GrantAuthority::Actions(actions) = &grant.authority else {
+        return false;
+    };
+    let scope = set.scope();
+    if scope.product() != PRODUCT
+        || scope.kind() != "workspace"
+        || set.set() != "members"
+        || target != scope
+    {
+        return false;
+    }
+    let Ok(expected) = members_grant_actions() else {
+        return false;
+    };
+    let granted: BTreeSet<&ActionId> = actions.iter().collect();
+    let expected: BTreeSet<&ActionId> = expected.iter().collect();
+
+    granted == expected
 }
 
 /// After a project's visibility was written: the `members` set of the

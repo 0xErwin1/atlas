@@ -35,12 +35,9 @@ use atlas_api::dtos::{
 };
 use atlas_client::AtlasClient;
 use atlas_core::principal::{ApiKeyId, Principal, UserId};
-use atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo;
 use atlas_server::authz::policy::NewPermissionGrant;
 use atlas_server::embeddings::DeterministicEmbeddingProvider;
-use atlas_server::persistence::repos::{
-    PermissionGrantRepo, PgProjectRepo, PgWorkspaceAttachmentRepo, ProjectRepo,
-};
+use atlas_server::persistence::repos::{PgProjectRepo, PgWorkspaceAttachmentRepo, ProjectRepo};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{Value, json};
 use support::{TestDb, TestServer, login_user_with_workspace, path::api_url};
@@ -224,21 +221,20 @@ async fn seed_grant_on(
     user: Option<UserId>,
     key: Option<ApiKeyId>,
 ) {
-    PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    }
-    .upsert(NewPermissionGrant {
-        workspace_id: atlas_custos::WorkspaceScope(ws.id.0),
-        user_id: user,
-        api_key_id: key,
-        group_id: None,
-        resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(&resource, ws.id),
-        role: atlas_server::authz::ResourceRole::Editor,
-        created_by_user_id: user,
-        created_by_api_key_id: None,
-    })
-    .await
-    .expect("seed grant");
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
+            workspace_id: atlas_custos::WorkspaceScope(ws.id.0),
+            user_id: user,
+            api_key_id: key,
+            group_id: None,
+            resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(&resource, ws.id),
+            role: atlas_server::authz::ResourceRole::Editor,
+            created_by_user_id: user,
+            created_by_api_key_id: None,
+        },
+    )
+    .await;
 }
 
 async fn count(db: &TestDb, table: &str) -> i64 {
@@ -595,7 +591,19 @@ async fn keys_of_a_system_admin_keep_working() {
     let (admin, _) = support::login_system_admin(&server, &db).await;
 
     let (_, secret) = secret_of(create_personal_key(&server, &admin, Some(&victim.ws.slug)).await);
-    assert_admitted(&server, &secret, &victim.ws.slug).await;
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        for path in ENTRY_GATED_READS {
+            let (status, body) = get(
+                &server,
+                &secret,
+                &format!("/workspaces/{}{path}", victim.ws.slug),
+            )
+            .await;
+            assert_eq!(status, 404, "GET {path:?}: {body}");
+        }
+    } else {
+        assert_admitted(&server, &secret, &victim.ws.slug).await;
+    }
 
     db.teardown().await;
 }
@@ -979,9 +987,16 @@ async fn privileged_creators_keys_still_see_everything() {
     let (system_admin, _) = support::login_system_admin(&server, &db).await;
     let root = support::login_root_user(&server, &db).await;
 
-    for creator in [&split.victim.owner, &admin, &system_admin, &root] {
+    for creator in [&split.victim.owner, &admin, &root] {
         assert_key_matches_creator(&server, creator, &ws.slug, ["OS"; 6]).await;
     }
+    let system_admin_expected: [&str; 6] =
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            ["404"; 6]
+        } else {
+            ["OS"; 6]
+        };
+    assert_key_matches_creator(&server, &system_admin, &ws.slug, system_admin_expected).await;
 
     db.teardown().await;
 }
