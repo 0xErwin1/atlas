@@ -95,8 +95,8 @@ use crate::{
         TasksUpdate, ViewerMin, WorkspaceMember, authorize_board_destination,
         authorized::effective_membership_for_user,
         batch_authorization::{
-            BatchAuthorizationService, PgBatchAuthorizationSource, ProjectionAuthContext,
-            ProjectionSubject, authorize_projection_subjects,
+            PROJECTION_AUTH_CHUNK_SIZE, ProjectionAuthContext, ProjectionSubject,
+            authorize_projection_subjects,
         },
         build_board_chain, build_document_chain, enforce_api_key_scope,
         policy::{ChainSegment, ResolutionInput, ResourceChain, resolve},
@@ -3383,11 +3383,9 @@ async fn authorize_graph_nodes(
         .chain(documents.iter().map(|id| ProjectionSubject::Document(*id)))
         .collect();
 
-    let decisions =
-        BatchAuthorizationService::new(PgBatchAuthorizationSource::new((*state.db).clone()))
-            .authorize(auth.projection_context(), &subjects)
-            .await
-            .map_err(ApiError::Domain)?;
+    let decisions = authorize_projection_subjects(&state.db, auth.projection_context(), &subjects)
+        .await
+        .map_err(ApiError::Domain)?;
 
     let mut allowed_tasks = Vec::new();
     let mut allowed_documents = Vec::new();
@@ -3437,77 +3435,103 @@ pub(crate) async fn list_backlinks(
     let ctx = WorkspaceCtx::new(auth.workspace.id, actor);
     let ref_repo = PgTaskReferenceRepo::new((*state.db).clone());
 
-    let mut inbound = ref_repo
+    let inbound = ref_repo
         .list_inbound(&ctx, auth.resource.0.id)
         .await
         .map_err(ApiError::Domain)?;
 
-    let source_ids = inbound
-        .iter()
-        .map(|reference| reference.source_task_id.0)
-        .collect::<Vec<_>>();
-    let subjects = source_ids
-        .iter()
-        .map(|id| ProjectionSubject::Task(*id))
-        .collect::<Vec<_>>();
-    let decisions = authorize_projection_subjects(&state.db, auth.projection_context(), &subjects)
-        .await
-        .map_err(ApiError::Domain)?;
-    let allowed_source_ids: std::collections::HashSet<uuid::Uuid> = source_ids
-        .iter()
-        .copied()
-        .zip(decisions)
-        .filter_map(|(id, allowed)| allowed.then_some(id))
-        .collect();
-    let sources = if allowed_source_ids.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        task::Entity::find()
-            .filter(task::Column::WorkspaceId.eq(ctx.workspace_id.0))
-            .filter(task::Column::DeletedAt.is_null())
-            .filter(task::Column::Id.is_in(allowed_source_ids.iter().copied().collect::<Vec<_>>()))
-            .all(&*state.db)
-            .await
-            .map_err(|error| ApiError::Internal {
-                message: error.to_string(),
-            })?
-            .into_iter()
-            .map(|source| (source.id, source))
-            .collect::<std::collections::HashMap<_, _>>()
-    };
-    inbound.retain(|reference| sources.contains_key(&reference.source_task_id.0));
-
     let after_id = q.cursor.as_deref().and_then(Cursor::decode).map(|c| c.0);
-    if let Some(id) = after_id
-        && let Some(pos) = inbound.iter().position(|r| r.id.0 == id)
-    {
-        inbound = inbound.into_iter().skip(pos + 1).collect();
+    let start = after_id
+        .and_then(|id| {
+            inbound
+                .iter()
+                .position(|reference| reference.id.0 == id)
+                .map(|position| position + 1)
+        })
+        .unwrap_or(0);
+    let mut remaining = inbound.into_iter().skip(start);
+    let mut page_entries: Vec<(uuid::Uuid, TaskBacklinkDto)> = Vec::new();
+
+    while page_entries.len() <= limit {
+        let chunk: Vec<_> = remaining
+            .by_ref()
+            .take(PROJECTION_AUTH_CHUNK_SIZE)
+            .collect();
+        if chunk.is_empty() {
+            break;
+        }
+
+        let source_ids = chunk
+            .iter()
+            .map(|reference| reference.source_task_id.0)
+            .collect::<Vec<_>>();
+        let subjects = source_ids
+            .iter()
+            .map(|id| ProjectionSubject::Task(*id))
+            .collect::<Vec<_>>();
+        let decisions =
+            authorize_projection_subjects(&state.db, auth.projection_context(), &subjects)
+                .await
+                .map_err(ApiError::Domain)?;
+        let allowed_source_ids: std::collections::HashSet<uuid::Uuid> = source_ids
+            .iter()
+            .copied()
+            .zip(decisions)
+            .filter_map(|(id, allowed)| allowed.then_some(id))
+            .collect();
+        let sources = if allowed_source_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            task::Entity::find()
+                .filter(task::Column::WorkspaceId.eq(ctx.workspace_id.0))
+                .filter(task::Column::DeletedAt.is_null())
+                .filter(
+                    task::Column::Id.is_in(allowed_source_ids.iter().copied().collect::<Vec<_>>()),
+                )
+                .all(&*state.db)
+                .await
+                .map_err(|error| ApiError::Internal {
+                    message: error.to_string(),
+                })?
+                .into_iter()
+                .map(|source| (source.id, source))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+
+        for reference in chunk {
+            if !allowed_source_ids.contains(&reference.source_task_id.0) {
+                continue;
+            }
+            let Some(t) = sources.get(&reference.source_task_id.0) else {
+                continue;
+            };
+            page_entries.push((
+                reference.id.0,
+                TaskBacklinkDto {
+                    source_task_id: t.id,
+                    source_readable_id: t.readable_id.clone(),
+                    source_title: t.title.clone(),
+                    kind: reference.kind.as_str().to_string(),
+                    comment_source: None,
+                    document_source: None,
+                },
+            ));
+            if page_entries.len() > limit {
+                break;
+            }
+        }
     }
 
-    let has_more = inbound.len() > limit;
+    let has_more = page_entries.len() > limit;
     if has_more {
-        inbound.truncate(limit);
+        page_entries.truncate(limit);
     }
-
     let next_cursor = if has_more {
-        inbound.last().map(|r| Cursor(r.id.0))
+        page_entries.last().map(|(id, _)| Cursor(*id))
     } else {
         None
     };
-
-    let mut dtos = Vec::with_capacity(inbound.len());
-    for r in inbound {
-        if let Some(t) = sources.get(&r.source_task_id.0) {
-            dtos.push(TaskBacklinkDto {
-                source_task_id: t.id,
-                source_readable_id: t.readable_id.clone(),
-                source_title: t.title.clone(),
-                kind: r.kind.as_str().to_string(),
-                comment_source: None,
-                document_source: None,
-            });
-        }
-    }
+    let mut dtos: Vec<TaskBacklinkDto> = page_entries.into_iter().map(|(_, dto)| dto).collect();
 
     let comment_links = PgCommentLinkRepo::new((*state.db).clone())
         .backlinks_for_target(&ctx, CommentLinkTarget::Task(auth.resource.0.id))
@@ -3517,14 +3541,9 @@ pub(crate) async fn list_backlinks(
         .iter()
         .map(|link| ProjectionSubject::SourceComment(link.comment_id.0))
         .collect::<Vec<_>>();
-    let decisions = if subjects.is_empty() {
-        Vec::new()
-    } else {
-        BatchAuthorizationService::new(PgBatchAuthorizationSource::new((*state.db).clone()))
-            .authorize(auth.projection_context(), &subjects)
-            .await
-            .map_err(ApiError::Domain)?
-    };
+    let decisions = authorize_projection_subjects(&state.db, auth.projection_context(), &subjects)
+        .await
+        .map_err(ApiError::Domain)?;
     for (link, allowed) in comment_links.into_iter().zip(decisions) {
         if !allowed {
             continue;
@@ -3579,73 +3598,75 @@ async fn wikilink_backlinks(
     .await
     .map_err(ApiError::Domain)?;
 
-    let subjects = links
-        .iter()
-        .filter_map(|link| link.source_task_id.map(|id| ProjectionSubject::Task(id.0)))
-        .chain(links.iter().filter_map(|link| {
-            link.source_document_id
-                .map(|id| ProjectionSubject::Document(id.0))
-        }))
-        .collect::<Vec<_>>();
-    let decisions = authorize_projection_subjects(&state.db, context, &subjects)
-        .await
-        .map_err(ApiError::Domain)?;
-    let mut allowed_tasks = std::collections::HashSet::new();
-    let mut allowed_documents = std::collections::HashSet::new();
-    for (subject, allowed) in subjects.into_iter().zip(decisions) {
-        if !allowed {
-            continue;
-        }
-        match subject {
-            ProjectionSubject::Task(id) => {
-                allowed_tasks.insert(id);
-            }
-            ProjectionSubject::Document(id) => {
-                allowed_documents.insert(id);
-            }
-            _ => {}
-        }
-    }
-
-    let task_sources = load_task_sources(state, ctx, &links).await?;
-    let document_sources = load_document_sources(state, ctx, &links).await?;
-
     let mut dtos = Vec::with_capacity(links.len());
-    for link in links {
-        if let Some(id) = link.source_task_id {
-            if !allowed_tasks.contains(&id.0) {
+    for chunk in links.chunks(PROJECTION_AUTH_CHUNK_SIZE) {
+        let subjects = chunk
+            .iter()
+            .filter_map(|link| link.source_task_id.map(|id| ProjectionSubject::Task(id.0)))
+            .chain(chunk.iter().filter_map(|link| {
+                link.source_document_id
+                    .map(|id| ProjectionSubject::Document(id.0))
+            }))
+            .collect::<Vec<_>>();
+        let decisions = authorize_projection_subjects(&state.db, context, &subjects)
+            .await
+            .map_err(ApiError::Domain)?;
+        let mut allowed_tasks = std::collections::HashSet::new();
+        let mut allowed_documents = std::collections::HashSet::new();
+        for (subject, allowed) in subjects.into_iter().zip(decisions) {
+            if !allowed {
                 continue;
             }
-            if let Some(source) = task_sources.get(&id.0) {
-                dtos.push(TaskBacklinkDto {
-                    source_task_id: source.id,
-                    source_readable_id: source.readable_id.clone(),
-                    source_title: source.title.clone(),
-                    kind: "wikilink".into(),
-                    comment_source: None,
-                    document_source: None,
-                });
-                continue;
+            match subject {
+                ProjectionSubject::Task(id) => {
+                    allowed_tasks.insert(id);
+                }
+                ProjectionSubject::Document(id) => {
+                    allowed_documents.insert(id);
+                }
+                _ => {}
             }
         }
 
-        if let Some(id) = link.source_document_id {
-            if !allowed_documents.contains(&id.0) {
-                continue;
+        let task_sources = load_task_sources(state, ctx, chunk).await?;
+        let document_sources = load_document_sources(state, ctx, chunk).await?;
+
+        for link in chunk {
+            if let Some(id) = link.source_task_id {
+                if !allowed_tasks.contains(&id.0) {
+                    continue;
+                }
+                if let Some(source) = task_sources.get(&id.0) {
+                    dtos.push(TaskBacklinkDto {
+                        source_task_id: source.id,
+                        source_readable_id: source.readable_id.clone(),
+                        source_title: source.title.clone(),
+                        kind: "wikilink".into(),
+                        comment_source: None,
+                        document_source: None,
+                    });
+                    continue;
+                }
             }
-            if let Some(source) = document_sources.get(&id.0) {
-                dtos.push(TaskBacklinkDto {
-                    source_task_id: source.id,
-                    source_readable_id: String::new(),
-                    source_title: String::new(),
-                    kind: "wikilink".into(),
-                    comment_source: None,
-                    document_source: Some(DocumentBacklinkSourceDto {
-                        document_id: source.id,
-                        slug: source.slug.clone(),
-                        title: source.title.clone(),
-                    }),
-                });
+
+            if let Some(id) = link.source_document_id {
+                if !allowed_documents.contains(&id.0) {
+                    continue;
+                }
+                if let Some(source) = document_sources.get(&id.0) {
+                    dtos.push(TaskBacklinkDto {
+                        source_task_id: source.id,
+                        source_readable_id: String::new(),
+                        source_title: String::new(),
+                        kind: "wikilink".into(),
+                        comment_source: None,
+                        document_source: Some(DocumentBacklinkSourceDto {
+                            document_id: source.id,
+                            slug: source.slug.clone(),
+                            title: source.title.clone(),
+                        }),
+                    });
+                }
             }
         }
     }

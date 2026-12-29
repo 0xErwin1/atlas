@@ -366,121 +366,206 @@ const QUERY_A_SUBJECT_FACTS: &str = r#"
 WITH RECURSIVE requested AS (
     SELECT ordinal, kind, id
     FROM jsonb_to_recordset($2::jsonb) AS subjects(ordinal bigint, kind text, id uuid)
+), resolved_attachments AS (
+    SELECT requested.ordinal, attachment.document_id, attachment.task_id, attachment.comment_id
+    FROM requested
+    JOIN LATERAL (
+        SELECT attachments.document_id, attachments.task_id, attachments.comment_id,
+               attachments.workspace_id, attachments.deleted_at
+        FROM acta.attachments attachments
+        WHERE attachments.id = requested.id
+        OFFSET 0
+    ) attachment ON true
+    WHERE requested.kind = 'attachment'
+      AND attachment.workspace_id = $1::uuid
+      AND attachment.deleted_at IS NULL
+      AND num_nonnulls(attachment.document_id, attachment.task_id, attachment.comment_id) = 1
+), resolved_comments AS (
+    SELECT requested.ordinal, comment.document_id, comment.task_id
+    FROM requested
+    JOIN LATERAL (
+        SELECT comments.document_id, comments.task_id, comments.workspace_id, comments.deleted_at
+        FROM acta.comments comments
+        WHERE comments.id = requested.id
+        OFFSET 0
+    ) comment ON true
+    WHERE requested.kind = 'source_comment'
+      AND comment.workspace_id = $1::uuid
+      AND comment.deleted_at IS NULL
+      AND num_nonnulls(comment.document_id, comment.task_id) = 1
+), resolved_attachment_comments AS (
+    SELECT resolved_attachments.ordinal, comment.document_id, comment.task_id
+    FROM resolved_attachments
+    JOIN LATERAL (
+        SELECT comments.document_id, comments.task_id, comments.workspace_id, comments.deleted_at
+        FROM acta.comments comments
+        WHERE comments.id = resolved_attachments.comment_id
+        OFFSET 0
+    ) comment ON true
+    WHERE resolved_attachments.comment_id IS NOT NULL
+      AND comment.workspace_id = $1::uuid
+      AND comment.deleted_at IS NULL
+      AND num_nonnulls(comment.document_id, comment.task_id) = 1
 ), subject_targets AS (
-    SELECT requested.ordinal, 'documents'::text AS family, documents.id AS document_id, NULL::uuid AS task_id
+    SELECT requested.ordinal, 'documents'::text AS family, document.id AS document_id, NULL::uuid AS task_id
     FROM requested
-    JOIN acta.documents ON requested.kind = 'document'
-        AND documents.id = requested.id
-        AND documents.workspace_id = $1::uuid
-        AND documents.deleted_at IS NULL
+    JOIN LATERAL (
+        SELECT documents.id, documents.workspace_id, documents.deleted_at
+        FROM acta.documents documents
+        WHERE documents.id = requested.id
+        OFFSET 0
+    ) document ON true
+    WHERE requested.kind = 'document'
+      AND document.workspace_id = $1::uuid
+      AND document.deleted_at IS NULL
     UNION ALL
-    SELECT requested.ordinal, 'tasks'::text, NULL, tasks.id
+    SELECT requested.ordinal, 'tasks'::text, NULL, task.id
     FROM requested
-    JOIN acta.tasks ON requested.kind = 'task'
-        AND tasks.id = requested.id
-        AND tasks.workspace_id = $1::uuid
-        AND tasks.deleted_at IS NULL
+    JOIN LATERAL (
+        SELECT tasks.id, tasks.workspace_id, tasks.deleted_at
+        FROM acta.tasks tasks
+        WHERE tasks.id = requested.id
+        OFFSET 0
+    ) task ON true
+    WHERE requested.kind = 'task'
+      AND task.workspace_id = $1::uuid
+      AND task.deleted_at IS NULL
     UNION ALL
-    SELECT requested.ordinal, 'documents'::text, documents.id, NULL
-    FROM requested
-    JOIN acta.attachments ON requested.kind = 'attachment'
-        AND attachments.id = requested.id
-        AND attachments.workspace_id = $1::uuid
-        AND attachments.deleted_at IS NULL
-        AND num_nonnulls(attachments.document_id, attachments.task_id, attachments.comment_id) = 1
-    JOIN acta.documents ON documents.id = attachments.document_id
-        AND documents.workspace_id = $1::uuid
-        AND documents.deleted_at IS NULL
+    SELECT resolved_attachments.ordinal, 'documents'::text, document.id, NULL
+    FROM resolved_attachments
+    JOIN LATERAL (
+        SELECT documents.id, documents.workspace_id, documents.deleted_at
+        FROM acta.documents documents
+        WHERE documents.id = resolved_attachments.document_id
+        OFFSET 0
+    ) document ON true
+    WHERE resolved_attachments.document_id IS NOT NULL
+      AND document.workspace_id = $1::uuid
+      AND document.deleted_at IS NULL
     UNION ALL
-    SELECT requested.ordinal, 'tasks'::text, NULL, tasks.id
-    FROM requested
-    JOIN acta.attachments ON requested.kind = 'attachment'
-        AND attachments.id = requested.id
-        AND attachments.workspace_id = $1::uuid
-        AND attachments.deleted_at IS NULL
-        AND num_nonnulls(attachments.document_id, attachments.task_id, attachments.comment_id) = 1
-    JOIN acta.tasks ON tasks.id = attachments.task_id
-        AND tasks.workspace_id = $1::uuid
-        AND tasks.deleted_at IS NULL
+    SELECT resolved_attachments.ordinal, 'tasks'::text, NULL, task.id
+    FROM resolved_attachments
+    JOIN LATERAL (
+        SELECT tasks.id, tasks.workspace_id, tasks.deleted_at
+        FROM acta.tasks tasks
+        WHERE tasks.id = resolved_attachments.task_id
+        OFFSET 0
+    ) task ON true
+    WHERE resolved_attachments.task_id IS NOT NULL
+      AND task.workspace_id = $1::uuid
+      AND task.deleted_at IS NULL
     UNION ALL
-    SELECT requested.ordinal, 'documents'::text, documents.id, NULL
-    FROM requested
-    JOIN acta.attachments ON requested.kind = 'attachment'
-        AND attachments.id = requested.id
-        AND attachments.workspace_id = $1::uuid
-        AND attachments.deleted_at IS NULL
-        AND num_nonnulls(attachments.document_id, attachments.task_id, attachments.comment_id) = 1
-    JOIN acta.comments ON comments.id = attachments.comment_id
-        AND comments.workspace_id = $1::uuid
-        AND comments.deleted_at IS NULL
-        AND num_nonnulls(comments.document_id, comments.task_id) = 1
-    JOIN acta.documents ON documents.id = comments.document_id
-        AND documents.workspace_id = $1::uuid
-        AND documents.deleted_at IS NULL
+    SELECT resolved_attachment_comments.ordinal, 'documents'::text, document.id, NULL
+    FROM resolved_attachment_comments
+    JOIN LATERAL (
+        SELECT documents.id, documents.workspace_id, documents.deleted_at
+        FROM acta.documents documents
+        WHERE documents.id = resolved_attachment_comments.document_id
+        OFFSET 0
+    ) document ON true
+    WHERE resolved_attachment_comments.document_id IS NOT NULL
+      AND document.workspace_id = $1::uuid
+      AND document.deleted_at IS NULL
     UNION ALL
-    SELECT requested.ordinal, 'tasks'::text, NULL, tasks.id
-    FROM requested
-    JOIN acta.attachments ON requested.kind = 'attachment'
-        AND attachments.id = requested.id
-        AND attachments.workspace_id = $1::uuid
-        AND attachments.deleted_at IS NULL
-        AND num_nonnulls(attachments.document_id, attachments.task_id, attachments.comment_id) = 1
-    JOIN acta.comments ON comments.id = attachments.comment_id
-        AND comments.workspace_id = $1::uuid
-        AND comments.deleted_at IS NULL
-        AND num_nonnulls(comments.document_id, comments.task_id) = 1
-    JOIN acta.tasks ON tasks.id = comments.task_id
-        AND tasks.workspace_id = $1::uuid
-        AND tasks.deleted_at IS NULL
+    SELECT resolved_attachment_comments.ordinal, 'tasks'::text, NULL, task.id
+    FROM resolved_attachment_comments
+    JOIN LATERAL (
+        SELECT tasks.id, tasks.workspace_id, tasks.deleted_at
+        FROM acta.tasks tasks
+        WHERE tasks.id = resolved_attachment_comments.task_id
+        OFFSET 0
+    ) task ON true
+    WHERE resolved_attachment_comments.task_id IS NOT NULL
+      AND task.workspace_id = $1::uuid
+      AND task.deleted_at IS NULL
     UNION ALL
-    SELECT requested.ordinal, 'documents'::text, documents.id, NULL
-    FROM requested
-    JOIN acta.comments ON requested.kind = 'source_comment'
-        AND comments.id = requested.id
-        AND comments.workspace_id = $1::uuid
-        AND comments.deleted_at IS NULL
-        AND num_nonnulls(comments.document_id, comments.task_id) = 1
-    JOIN acta.documents ON documents.id = comments.document_id
-        AND documents.workspace_id = $1::uuid
-        AND documents.deleted_at IS NULL
+    SELECT resolved_comments.ordinal, 'documents'::text, document.id, NULL
+    FROM resolved_comments
+    JOIN LATERAL (
+        SELECT documents.id, documents.workspace_id, documents.deleted_at
+        FROM acta.documents documents
+        WHERE documents.id = resolved_comments.document_id
+        OFFSET 0
+    ) document ON true
+    WHERE resolved_comments.document_id IS NOT NULL
+      AND document.workspace_id = $1::uuid
+      AND document.deleted_at IS NULL
     UNION ALL
-    SELECT requested.ordinal, 'tasks'::text, NULL, tasks.id
-    FROM requested
-    JOIN acta.comments ON requested.kind = 'source_comment'
-        AND comments.id = requested.id
-        AND comments.workspace_id = $1::uuid
-        AND comments.deleted_at IS NULL
-        AND num_nonnulls(comments.document_id, comments.task_id) = 1
-    JOIN acta.tasks ON tasks.id = comments.task_id
-        AND tasks.workspace_id = $1::uuid
-        AND tasks.deleted_at IS NULL
+    SELECT resolved_comments.ordinal, 'tasks'::text, NULL, task.id
+    FROM resolved_comments
+    JOIN LATERAL (
+        SELECT tasks.id, tasks.workspace_id, tasks.deleted_at
+        FROM acta.tasks tasks
+        WHERE tasks.id = resolved_comments.task_id
+        OFFSET 0
+    ) task ON true
+    WHERE resolved_comments.task_id IS NOT NULL
+      AND task.workspace_id = $1::uuid
+      AND task.deleted_at IS NULL
 ), folder_ancestry AS (
     SELECT subject_targets.ordinal, folders.id, folders.parent_folder_id, folders.project_id, 0 AS depth
     FROM subject_targets
-    JOIN acta.documents ON documents.id = subject_targets.document_id
-    JOIN acta.folders ON folders.id = documents.folder_id
-        AND folders.workspace_id = $1::uuid
-        AND folders.deleted_at IS NULL
+    JOIN LATERAL (
+        SELECT documents.folder_id, documents.workspace_id, documents.deleted_at
+        FROM acta.documents documents
+        WHERE documents.id = subject_targets.document_id
+        OFFSET 0
+    ) document_row ON true
+    JOIN LATERAL (
+        SELECT folders.id, folders.parent_folder_id, folders.project_id,
+               folders.workspace_id, folders.deleted_at
+        FROM acta.folders folders
+        WHERE folders.id = document_row.folder_id
+        OFFSET 0
+    ) folders ON true
+    WHERE subject_targets.document_id IS NOT NULL
+      AND document_row.workspace_id = $1::uuid
+      AND document_row.deleted_at IS NULL
+      AND folders.workspace_id = $1::uuid
+      AND folders.deleted_at IS NULL
     UNION ALL
     SELECT subject_targets.ordinal, folders.id, folders.parent_folder_id, folders.project_id, 0 AS depth
     FROM subject_targets
-    JOIN acta.tasks ON tasks.id = subject_targets.task_id
-        AND tasks.workspace_id = $1::uuid
-        AND tasks.deleted_at IS NULL
-    JOIN acta.boards ON boards.id = tasks.board_id
-        AND boards.workspace_id = $1::uuid
-        AND boards.deleted_at IS NULL
-    JOIN acta.folders ON folders.id = boards.folder_id
-        AND folders.workspace_id = $1::uuid
-        AND folders.deleted_at IS NULL
+    JOIN LATERAL (
+        SELECT tasks.board_id, tasks.workspace_id, tasks.deleted_at
+        FROM acta.tasks tasks
+        WHERE tasks.id = subject_targets.task_id
+        OFFSET 0
+    ) task_row ON true
+    JOIN LATERAL (
+        SELECT boards.folder_id, boards.workspace_id, boards.deleted_at
+        FROM acta.boards boards
+        WHERE boards.id = task_row.board_id
+        OFFSET 0
+    ) board_row ON true
+    JOIN LATERAL (
+        SELECT folders.id, folders.parent_folder_id, folders.project_id,
+               folders.workspace_id, folders.deleted_at
+        FROM acta.folders folders
+        WHERE folders.id = board_row.folder_id
+        OFFSET 0
+    ) folders ON true
+    WHERE subject_targets.task_id IS NOT NULL
+      AND task_row.workspace_id = $1::uuid
+      AND task_row.deleted_at IS NULL
+      AND board_row.workspace_id = $1::uuid
+      AND board_row.deleted_at IS NULL
+      AND folders.workspace_id = $1::uuid
+      AND folders.deleted_at IS NULL
     UNION ALL
     SELECT folder_ancestry.ordinal, folders.id, folders.parent_folder_id, folders.project_id,
            folder_ancestry.depth + 1
     FROM folder_ancestry
-    JOIN acta.folders ON folders.id = folder_ancestry.parent_folder_id
-        AND folders.workspace_id = $1::uuid
-        AND folders.deleted_at IS NULL
+    JOIN LATERAL (
+        SELECT folders.id, folders.parent_folder_id, folders.project_id,
+               folders.workspace_id, folders.deleted_at
+        FROM acta.folders folders
+        WHERE folders.id = folder_ancestry.parent_folder_id
+        OFFSET 0
+    ) folders ON true
     WHERE folder_ancestry.depth < 31
+      AND folders.workspace_id = $1::uuid
+      AND folders.deleted_at IS NULL
 ), document_chains AS (
     SELECT subject_targets.ordinal,
            jsonb_build_array(jsonb_build_object('resource', 'acta::document::' || documents.id::text, 'visibility', NULL))
@@ -887,17 +972,19 @@ fn decode_grants(
     grants: Vec<StoredGrant>,
     workspace: WorkspaceId,
 ) -> Result<Vec<(ResourceRef, ResourceRole)>, DomainError> {
-    let mut decoded = Vec::with_capacity(grants.len());
-    let mut resources = BTreeSet::new();
+    let mut decoded: Vec<(ResourceRef, ResourceRole)> = Vec::with_capacity(grants.len());
 
     for grant in grants {
         let resource = decode_resource(&grant.resource, workspace)?;
-        if !resources.insert(resource.clone()) {
-            return Err(DomainError::Internal {
-                message: "batch principal facts contained duplicate grants".into(),
-            });
+        let role = decode_role(&grant.role)?;
+        if let Some((_, existing)) = decoded
+            .iter_mut()
+            .find(|(existing, _)| existing == &resource)
+        {
+            *existing = (*existing).max(role);
+        } else {
+            decoded.push((resource, role));
         }
-        decoded.push((resource, decode_role(&grant.role)?));
     }
 
     Ok(decoded)
@@ -991,6 +1078,8 @@ where
     }
 }
 
+pub(crate) const PROJECTION_AUTH_CHUNK_SIZE: usize = 100;
+
 pub(crate) async fn authorize_projection_subjects(
     connection: &DatabaseConnection,
     context: &ProjectionAuthContext,
@@ -999,9 +1088,13 @@ pub(crate) async fn authorize_projection_subjects(
     if subjects.is_empty() {
         return Ok(Vec::new());
     }
-    BatchAuthorizationService::new(PgBatchAuthorizationSource::new(connection.clone()))
-        .authorize(context, subjects)
-        .await
+    let service =
+        BatchAuthorizationService::new(PgBatchAuthorizationSource::new(connection.clone()));
+    let mut decisions = Vec::with_capacity(subjects.len());
+    for chunk in subjects.chunks(PROJECTION_AUTH_CHUNK_SIZE) {
+        decisions.extend(service.authorize(context, chunk).await?);
+    }
+    Ok(decisions)
 }
 
 fn validate_subject_facts(
@@ -1162,36 +1255,17 @@ fn validate_principal_facts(
         (Principal::User(context_id), PrincipalFacts::User(facts))
             if *context_id == facts.user_id =>
         {
-            validate_grants(&facts.grants)
+            Ok(())
         }
         (Principal::ApiKey(context_id), PrincipalFacts::ApiKey(facts))
             if *context_id == facts.key_id =>
         {
-            validate_grants(&facts.grants)?;
-            validate_user_facts(&facts.creator)?;
             validate_scopes(&facts.scopes)
         }
         _ => Err(DomainError::Internal {
             message: "batch authorization source returned facts for the wrong principal".into(),
         }),
     }
-}
-
-fn validate_user_facts(facts: &UserFacts) -> Result<(), DomainError> {
-    validate_grants(&facts.grants)
-}
-
-fn validate_grants(grants: &[(ResourceRef, ResourceRole)]) -> Result<(), DomainError> {
-    let mut seen = BTreeSet::new();
-    for (resource, role) in grants {
-        if !seen.insert(resource.clone()) {
-            return Err(DomainError::Internal {
-                message: "batch authorization source returned duplicate grants".into(),
-            });
-        }
-        let _ = role;
-    }
-    Ok(())
 }
 
 fn validate_scopes(scopes: &[Capability]) -> Result<(), DomainError> {
@@ -1295,5 +1369,59 @@ mod membership_join_debt_tests {
              (principal membership, api-key creator membership) — this is deferred to E4's \
              ResourceProvider::members_of (D3), not resolved by the S3b3 port cut"
         );
+    }
+}
+
+#[cfg(test)]
+mod grant_decoding_tests {
+    use super::*;
+    use atlas_acta::ids::ProjectId;
+
+    fn grant(resource: &str, role: &str) -> StoredGrant {
+        StoredGrant {
+            resource: resource.to_string(),
+            role: role.to_string(),
+        }
+    }
+
+    #[test]
+    fn decode_grants_combines_a_repeated_resource_with_the_highest_role() {
+        let workspace = WorkspaceId(Uuid::now_v7());
+        let project = ProjectId(Uuid::now_v7());
+        let resource = format!("acta::project::{}", project.0);
+
+        for (first, second) in [("viewer", "editor"), ("editor", "viewer")] {
+            let decoded = decode_grants(
+                vec![grant(&resource, first), grant(&resource, second)],
+                workspace,
+            )
+            .expect("repeated grants decode");
+            assert_eq!(
+                decoded,
+                vec![(ResourceRef::Project(project), ResourceRole::Editor)]
+            );
+        }
+    }
+
+    #[test]
+    fn decode_grants_keeps_rejecting_unknown_foreign_and_malformed_grants() {
+        let workspace = WorkspaceId(Uuid::now_v7());
+        let foreign_workspace = WorkspaceId(Uuid::now_v7());
+        let project = ProjectId(Uuid::now_v7());
+
+        for invalid in [
+            grant(&format!("acta::widget::{}", project.0), "viewer"),
+            grant(
+                &format!("acta::workspace::{}", foreign_workspace.0),
+                "viewer",
+            ),
+            grant("acta::project::not-a-uuid", "viewer"),
+            grant(&format!("acta::project::{}", project.0), "owner"),
+        ] {
+            assert!(
+                decode_grants(vec![invalid], workspace).is_err(),
+                "integrity checks must fail closed"
+            );
+        }
     }
 }

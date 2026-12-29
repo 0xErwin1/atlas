@@ -1703,3 +1703,233 @@ async fn unresolvable_document_and_folder_events_fail_closed_even_for_owner() {
     drop(server);
     db.teardown().await;
 }
+
+fn folder_payload(event_type: &str, folder_id: Uuid, marker: Uuid) -> Arc<str> {
+    Arc::from(
+        format!(
+            r#"{{"event_type":"{event_type}","data":{{"folder_id":"{folder_id}","marker":"{marker}"}}}}"#
+        )
+        .as_str(),
+    )
+}
+
+fn document_payload(event_type: &str, document_id: Uuid, marker: Uuid) -> Arc<str> {
+    Arc::from(
+        format!(
+            r#"{{"event_type":"{event_type}","data":{{"document_id":"{document_id}","marker":"{marker}"}}}}"#
+        )
+        .as_str(),
+    )
+}
+
+#[tokio::test]
+async fn deleted_document_event_is_not_denied_by_an_earlier_update_decision() {
+    let db = support::TestDb::create().await.expect("TestDb");
+    let state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    let hub = state.live.clone();
+    let server = support::TestServer::spawn_with_state(state).await;
+
+    let (owner_client, ws, owner) =
+        support::login_user_with_workspace(&server, &db, "s8-deleted-doc-owner").await;
+    let owner_token = owner_client.token().expect("owner token").to_string();
+    let ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(owner.id.0)),
+    );
+
+    let documents = DocumentService::new(db.conn().clone(), 50);
+    let doc = documents
+        .create(
+            &ctx,
+            NewDocument {
+                title: "Already deleted document".to_owned(),
+                slug: Some("s8-already-deleted-doc".to_owned()),
+                content: "body".to_owned(),
+                folder_id: None,
+                project_id: None,
+                frontmatter: None,
+            },
+        )
+        .await
+        .expect("create document");
+    documents
+        .soft_delete(&ctx, doc.id)
+        .await
+        .expect("soft delete document");
+
+    let mut resp = open_stream(server.base_url(), &ws.slug, &owner_token).await;
+
+    hub.publish(LiveEvent {
+        workspace_id: ws.id.0,
+        project_id: None,
+        board_id: None,
+        document_id: Some(doc.id.0),
+        event_type: "document.updated".to_string(),
+        payload: marked_payload("document.updated", Uuid::now_v7()),
+    });
+    let deleted_marker = Uuid::now_v7();
+    hub.publish(LiveEvent {
+        workspace_id: ws.id.0,
+        project_id: None,
+        board_id: None,
+        document_id: Some(doc.id.0),
+        event_type: "document.deleted".to_string(),
+        payload: marked_payload("document.deleted", deleted_marker),
+    });
+    let sentinel = publish_ws_level_event(&hub, ws.id, "task.updated");
+
+    let (name, data) = next_sse_event(&mut resp, &mut String::new(), Duration::from_secs(5))
+        .await
+        .expect("owner must receive the document deletion event");
+    assert_eq!(name, "document.deleted");
+    assert!(data.contains(&deleted_marker.to_string()));
+
+    let (next_name, next_data) =
+        next_sse_event(&mut resp, &mut String::new(), Duration::from_secs(5))
+            .await
+            .expect("owner must receive the workspace sentinel");
+    assert_eq!(next_name, "task.updated");
+    assert!(next_data.contains(&sentinel.to_string()));
+
+    drop(resp);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn deleted_folder_event_is_not_denied_by_an_earlier_update_decision() {
+    let db = support::TestDb::create().await.expect("TestDb");
+    let state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    let hub = state.live.clone();
+    let server = support::TestServer::spawn_with_state(state).await;
+
+    let (owner_client, ws, owner) =
+        support::login_user_with_workspace(&server, &db, "s8-deleted-folder-owner").await;
+    let owner_token = owner_client.token().expect("owner token").to_string();
+    let ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(owner.id.0)),
+    );
+
+    let folder_repo = PgFolderRepo {
+        conn: db.conn().clone(),
+    };
+    let folder = folder_repo
+        .create(
+            &ctx,
+            NewFolder {
+                project_id: None,
+                parent_folder_id: None,
+                name: "Already deleted folder".to_owned(),
+            },
+        )
+        .await
+        .expect("create folder");
+    folder_repo
+        .soft_delete(&ctx, folder.id)
+        .await
+        .expect("soft delete folder");
+
+    let mut resp = open_stream(server.base_url(), &ws.slug, &owner_token).await;
+
+    hub.publish(LiveEvent {
+        workspace_id: ws.id.0,
+        project_id: None,
+        board_id: None,
+        document_id: None,
+        event_type: "folder.updated".to_string(),
+        payload: folder_payload("folder.updated", folder.id.0, Uuid::now_v7()),
+    });
+    let deleted_marker = Uuid::now_v7();
+    hub.publish(LiveEvent {
+        workspace_id: ws.id.0,
+        project_id: None,
+        board_id: None,
+        document_id: None,
+        event_type: "folder.deleted".to_string(),
+        payload: folder_payload("folder.deleted", folder.id.0, deleted_marker),
+    });
+    let sentinel = publish_ws_level_event(&hub, ws.id, "task.updated");
+
+    let (name, data) = next_sse_event(&mut resp, &mut String::new(), Duration::from_secs(5))
+        .await
+        .expect("owner must receive the folder deletion event");
+    assert_eq!(name, "folder.deleted");
+    assert!(data.contains(&deleted_marker.to_string()));
+
+    let (next_name, next_data) =
+        next_sse_event(&mut resp, &mut String::new(), Duration::from_secs(5))
+            .await
+            .expect("owner must receive the workspace sentinel");
+    assert_eq!(next_name, "task.updated");
+    assert!(next_data.contains(&sentinel.to_string()));
+
+    drop(resp);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn document_id_matching_a_project_id_does_not_poison_that_project_decision() {
+    let db = support::TestDb::create().await.expect("TestDb");
+    let state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    let hub = state.live.clone();
+    let server = support::TestServer::spawn_with_state(state).await;
+
+    let (owner_client, ws, owner) =
+        support::login_user_with_workspace(&server, &db, "s8-id-collision-owner").await;
+    let owner_token = owner_client.token().expect("owner token").to_string();
+    let ctx = WorkspaceCtx::new(
+        ws.id,
+        Actor::User(atlas_acta::actor::UserAttributionId(owner.id.0)),
+    );
+    let (project_id, _board_id) = seed_project_and_board(
+        &db,
+        &ctx,
+        "s8-id-collision",
+        "S8C",
+        Visibility::Workspace(VisibilityRole::Viewer),
+    )
+    .await;
+
+    let mut resp = open_stream(server.base_url(), &ws.slug, &owner_token).await;
+
+    let missing_doc_marker = Uuid::now_v7();
+    hub.publish(LiveEvent {
+        workspace_id: ws.id.0,
+        project_id: None,
+        board_id: None,
+        document_id: None,
+        event_type: "document.updated".to_string(),
+        payload: document_payload("document.updated", project_id.0, missing_doc_marker),
+    });
+    let sentinel = publish_ws_level_event(&hub, ws.id, "task.updated");
+    let (name, data) = next_sse_event(&mut resp, &mut String::new(), Duration::from_secs(5))
+        .await
+        .expect("owner must receive the workspace sentinel");
+    assert_eq!(name, "task.updated");
+    assert!(data.contains(&sentinel.to_string()));
+
+    let project_marker = Uuid::now_v7();
+    hub.publish(LiveEvent {
+        workspace_id: ws.id.0,
+        project_id: Some(project_id.0),
+        board_id: None,
+        document_id: None,
+        event_type: "project.updated".to_string(),
+        payload: marked_payload("project.updated", project_marker),
+    });
+    let (event_name, event_data) =
+        next_sse_event(&mut resp, &mut String::new(), Duration::from_secs(5))
+            .await
+            .expect("project event must not reuse the document decision");
+    assert_eq!(event_name, "project.updated");
+    assert!(event_data.contains(&project_marker.to_string()));
+
+    drop(resp);
+    db.teardown().await;
+}

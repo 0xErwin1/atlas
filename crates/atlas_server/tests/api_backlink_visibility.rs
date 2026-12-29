@@ -19,15 +19,16 @@ use atlas_api::dtos::folders::CreateFolderRequest;
 use atlas_api::dtos::{
     ApiKeyScope, CreatePersonalApiKeyRequest, CreateProjectRequest, InitialGrantRequest,
     boards_tasks::{
-        CreateBoardRequest, CreateColumnRequest, CreateReferenceRequest, CreateTaskRequest,
-        TaskBacklinkDto,
+        CreateBoardRequest, CreateColumnRequest, CreateCommentRequest, CreateReferenceRequest,
+        CreateTaskRequest, TaskBacklinkDto,
     },
-    documents::CreateDocumentRequest,
+    documents::{CommentBacklinkParentDto, CreateDocumentRequest},
 };
 use atlas_api::pagination::Page;
 use atlas_client::{AtlasClient, ClientError};
 use atlas_server::persistence::repos::{NewUser, UserRepo};
 use sea_orm::ConnectionTrait;
+use serde_json::Value;
 use support::{TestDb, TestServer};
 use uuid::Uuid;
 
@@ -289,9 +290,14 @@ impl World {
     }
 
     async fn grant_user(&self, user_id: Uuid, kind: &str, resource_id: Uuid) {
+        self.grant_user_role(user_id, kind, resource_id, "viewer")
+            .await;
+    }
+
+    async fn grant_user_role(&self, user_id: Uuid, kind: &str, resource_id: Uuid, role: &str) {
         self.exec(&format!(
             "INSERT INTO custos.permission_grants (id, workspace_id, user_id, resource_ref, role, created_at, updated_at) \
-             VALUES ('{}', '{}', '{user_id}', 'acta::{kind}::{resource_id}', 'viewer', now(), now())",
+             VALUES ('{}', '{}', '{user_id}', 'acta::{kind}::{resource_id}', '{role}', now(), now())",
             Uuid::now_v7(),
             self.workspace_id,
         ))
@@ -299,6 +305,11 @@ impl World {
     }
 
     async fn grant_group(&self, member_id: Uuid, kind: &str, resource_id: Uuid) {
+        self.grant_group_role(member_id, kind, resource_id, "viewer")
+            .await;
+    }
+
+    async fn grant_group_role(&self, member_id: Uuid, kind: &str, resource_id: Uuid, role: &str) {
         let group_id = Uuid::now_v7();
         self.exec(&format!(
             "INSERT INTO custos.groups (id, workspace_id, name, created_by, created_at, updated_at) \
@@ -306,9 +317,19 @@ impl World {
              INSERT INTO custos.group_members (group_id, user_id, created_at) \
              VALUES ('{group_id}', '{member_id}', now()); \
              INSERT INTO custos.permission_grants (id, workspace_id, group_id, resource_ref, role, created_at, updated_at) \
-             VALUES ('{}', '{}', '{group_id}', 'acta::{kind}::{resource_id}', 'viewer', now(), now())",
+             VALUES ('{}', '{}', '{group_id}', 'acta::{kind}::{resource_id}', '{role}', now(), now())",
             self.workspace_id,
             self.owner_id,
+            Uuid::now_v7(),
+            self.workspace_id,
+        ))
+        .await;
+    }
+
+    async fn insert_comment_link(&self, comment_id: Uuid, column: &str, target_id: Uuid) {
+        self.exec(&format!(
+            "INSERT INTO acta.comment_links (id, workspace_id, comment_id, {column}, created_at) \
+             VALUES ('{}', '{}', '{comment_id}', '{target_id}', now())",
             Uuid::now_v7(),
             self.workspace_id,
         ))
@@ -905,6 +926,787 @@ async fn document_backlinks_return_only_sources_the_caller_can_open() {
         }
         assert_eq!(paged, expected, "{} paged document backlinks", caller.name);
     }
+
+    world.db.teardown().await;
+}
+
+async fn task_backlink_matches_get(world: &World, token: &str, item: &TaskBacklinkDto) -> bool {
+    if let Some(document) = &item.document_source {
+        return match document.slug.as_deref() {
+            Some(slug) => world.opens_document(token, slug).await,
+            None => false,
+        };
+    }
+    if let Some(comment) = &item.comment_source {
+        return match &comment.parent {
+            CommentBacklinkParentDto::Task { readable_id, .. } => {
+                world.opens_task(token, readable_id).await
+            }
+            CommentBacklinkParentDto::Document { slug, .. } => match slug.as_deref() {
+                Some(slug) => world.opens_document(token, slug).await,
+                None => false,
+            },
+        };
+    }
+    world.opens_task(token, &item.source_readable_id).await
+}
+
+async fn document_backlink_matches_get(
+    world: &World,
+    token: &str,
+    item: &atlas_api::dtos::documents::BacklinkDto,
+) -> bool {
+    if let Some(comment) = &item.comment_source {
+        return match &comment.parent {
+            CommentBacklinkParentDto::Task { readable_id, .. } => {
+                world.opens_task(token, readable_id).await
+            }
+            CommentBacklinkParentDto::Document { slug, .. } => match slug.as_deref() {
+                Some(slug) => world.opens_document(token, slug).await,
+                None => false,
+            },
+        };
+    }
+    match item.source_slug.as_deref() {
+        Some(slug) => world.opens_document(token, slug).await,
+        None => false,
+    }
+}
+
+async fn full_feed_json(world: &World, token: &str, path: String) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .get(support::path::api_url(
+            world.server.base_url(),
+            "acta",
+            &path,
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("request full comment feed");
+    let status = response.status().as_u16();
+    let value = response.json().await.unwrap_or(Value::Null);
+    (status, value)
+}
+
+fn graph_node_identity(node: &atlas_api::dtos::boards_tasks::TaskGraphNodeDto) -> String {
+    format!("{}:{}", node.kind, node.id)
+}
+
+async fn graph_node_matches_get(
+    world: &World,
+    token: &str,
+    node: &atlas_api::dtos::boards_tasks::TaskGraphNodeDto,
+) -> bool {
+    match node.kind.as_str() {
+        "task" => match node.readable_id.as_deref() {
+            Some(readable_id) => world.opens_task(token, readable_id).await,
+            None => false,
+        },
+        "document" => match node.document_slug.as_deref() {
+            Some(slug) => world.opens_document(token, slug).await,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+async fn create_reference_to(
+    world: &World,
+    source: &TaskRef,
+    kind: &str,
+    target_task: Option<&TaskRef>,
+    target_document_id: Option<Uuid>,
+) {
+    world
+        .owner
+        .acta()
+        .create_reference(
+            &world.ws,
+            &source.readable_id,
+            CreateReferenceRequest {
+                kind: kind.to_string(),
+                target_task_readable_id: target_task.map(|task| task.readable_id.clone()),
+                target_document_id,
+            },
+        )
+        .await
+        .expect("create reference");
+}
+
+#[tokio::test]
+async fn repeated_project_grants_match_get_across_every_batch_projection() {
+    let mut world = World::create().await;
+
+    let open = world.project("s7-open", "S7O", "workspace", false).await;
+    let target_task = world.task(&open, "S7 backlink target task", None).await;
+    let target_doc = world
+        .document(&open, "S7 backlink target document", None)
+        .await;
+
+    let shared = world.project("s7-shared", "S7S", "private", false).await;
+    let shared_task_source = world
+        .task(
+            &shared,
+            "S7 shared task source",
+            Some(format!(
+                "See [[task:{}|target]] and [[note:{}]]",
+                target_task.readable_id, target_doc.slug
+            )),
+        )
+        .await;
+    let shared_doc_source = world
+        .document(
+            &shared,
+            "S7 shared doc source",
+            Some(format!(
+                "See [[task:{}]] and [[note:{}]]",
+                target_task.readable_id, target_doc.slug
+            )),
+        )
+        .await;
+    let shared_ref_task = world.task(&shared, "S7 shared referenced task", None).await;
+    let shared_ref_doc = world
+        .document(&shared, "S7 shared referenced document", None)
+        .await;
+
+    let hidden = world.project("s7-hidden", "S7H", "private", false).await;
+    let hidden_task_source = world
+        .task(
+            &hidden,
+            "S7 hidden task source",
+            Some(format!(
+                "See [[task:{}|target]] and [[note:{}]]",
+                target_task.readable_id, target_doc.slug
+            )),
+        )
+        .await;
+    let hidden_doc_source = world
+        .document(
+            &hidden,
+            "S7 hidden doc source",
+            Some(format!(
+                "See [[task:{}]] and [[note:{}]]",
+                target_task.readable_id, target_doc.slug
+            )),
+        )
+        .await;
+    let hidden_ref_task = world.task(&hidden, "S7 hidden referenced task", None).await;
+    let hidden_ref_doc = world
+        .document(&hidden, "S7 hidden referenced document", None)
+        .await;
+
+    create_reference_to(
+        &world,
+        &shared_task_source,
+        "relates",
+        Some(&target_task),
+        None,
+    )
+    .await;
+    create_reference_to(
+        &world,
+        &hidden_task_source,
+        "relates",
+        Some(&target_task),
+        None,
+    )
+    .await;
+    create_reference_to(
+        &world,
+        &target_task,
+        "relates",
+        Some(&shared_ref_task),
+        None,
+    )
+    .await;
+    create_reference_to(
+        &world,
+        &target_task,
+        "relates",
+        Some(&hidden_ref_task),
+        None,
+    )
+    .await;
+    create_reference_to(&world, &target_task, "spec", None, Some(shared_ref_doc.id)).await;
+    create_reference_to(&world, &target_task, "spec", None, Some(hidden_ref_doc.id)).await;
+
+    let shared_comment = world
+        .owner
+        .acta()
+        .add_document_comment(
+            &world.ws,
+            &shared_doc_source.slug,
+            CreateCommentRequest {
+                body: "S7 shared comment".into(),
+                draft_id: None,
+            },
+        )
+        .await
+        .expect("add shared source comment");
+    world
+        .insert_comment_link(shared_comment.id, "target_task_id", target_task.id)
+        .await;
+
+    let hidden_comment = world
+        .owner
+        .acta()
+        .add_document_comment(
+            &world.ws,
+            &hidden_doc_source.slug,
+            CreateCommentRequest {
+                body: "S7 hidden comment".into(),
+                draft_id: None,
+            },
+        )
+        .await
+        .expect("add hidden source comment");
+    world
+        .insert_comment_link(hidden_comment.id, "target_task_id", target_task.id)
+        .await;
+
+    let target_task_comment = world
+        .owner
+        .acta()
+        .add_comment(
+            &world.ws,
+            &target_task.readable_id,
+            CreateCommentRequest {
+                body: "S7 task feed comment".into(),
+                draft_id: None,
+            },
+        )
+        .await
+        .expect("add target task comment");
+    for (column, target_id) in [
+        ("target_task_id", shared_ref_task.id),
+        ("target_document_id", shared_ref_doc.id),
+        ("target_task_id", hidden_ref_task.id),
+        ("target_document_id", hidden_ref_doc.id),
+    ] {
+        world
+            .insert_comment_link(target_task_comment.id, column, target_id)
+            .await;
+    }
+
+    let target_doc_comment = world
+        .owner
+        .acta()
+        .add_document_comment(
+            &world.ws,
+            &target_doc.slug,
+            CreateCommentRequest {
+                body: "S7 document feed comment".into(),
+                draft_id: None,
+            },
+        )
+        .await
+        .expect("add target document comment");
+    for (column, target_id) in [
+        ("target_task_id", shared_ref_task.id),
+        ("target_document_id", shared_ref_doc.id),
+        ("target_task_id", hidden_ref_task.id),
+        ("target_document_id", hidden_ref_doc.id),
+    ] {
+        world
+            .insert_comment_link(target_doc_comment.id, column, target_id)
+            .await;
+    }
+
+    let mut callers = vec![Caller {
+        name: "owner",
+        token: world.owner.token().expect("owner token").to_string(),
+    }];
+
+    let (equal_token, equal_user) = world.member_token("s7-direct-group-equal").await;
+    world
+        .grant_user_role(equal_user, "project", shared.id, "viewer")
+        .await;
+    world
+        .grant_group_role(equal_user, "project", shared.id, "viewer")
+        .await;
+    callers.push(Caller {
+        name: "direct plus group with equal roles",
+        token: equal_token.clone(),
+    });
+
+    let (direct_high_token, direct_high_user) = world.member_token("s7-direct-high").await;
+    world
+        .grant_user_role(direct_high_user, "project", shared.id, "editor")
+        .await;
+    world
+        .grant_group_role(direct_high_user, "project", shared.id, "viewer")
+        .await;
+    callers.push(Caller {
+        name: "direct editor plus group viewer",
+        token: direct_high_token,
+    });
+
+    let (group_high_token, group_high_user) = world.member_token("s7-group-high").await;
+    world
+        .grant_user_role(group_high_user, "project", shared.id, "viewer")
+        .await;
+    world
+        .grant_group_role(group_high_user, "project", shared.id, "editor")
+        .await;
+    callers.push(Caller {
+        name: "direct viewer plus group editor",
+        token: group_high_token,
+    });
+
+    let (two_groups_token, two_groups_user) = world.member_token("s7-two-groups").await;
+    world
+        .grant_group_role(two_groups_user, "project", shared.id, "viewer")
+        .await;
+    world
+        .grant_group_role(two_groups_user, "project", shared.id, "editor")
+        .await;
+    callers.push(Caller {
+        name: "two groups",
+        token: two_groups_token,
+    });
+
+    let equal_client = world.client(&equal_token);
+    let (global_key_token, global_key_id) = world.key(&equal_client, "s7-global-key", true).await;
+    world.make_global(global_key_id).await;
+    callers.push(Caller {
+        name: "global key of repeated-grant creator",
+        token: global_key_token,
+    });
+    let (scoped_key_token, scoped_key_id) = world.key(&equal_client, "s7-scoped-key", false).await;
+    world.grant_key(scoped_key_id, "project", open.id).await;
+    world.grant_key(scoped_key_id, "project", shared.id).await;
+    callers.push(Caller {
+        name: "scoped key of repeated-grant creator",
+        token: scoped_key_token,
+    });
+
+    let owner_token = callers.first().expect("owner caller").token.clone();
+    let owner_task_backlinks = world
+        .client(&owner_token)
+        .acta()
+        .list_task_backlinks(&world.ws, &target_task.readable_id)
+        .await
+        .expect("owner task backlinks");
+    let owner_doc_backlinks = world
+        .client(&owner_token)
+        .acta()
+        .list_backlinks(&world.ws, &target_doc.slug, None, None)
+        .await
+        .expect("owner document backlinks");
+    let owner_references = world
+        .client(&owner_token)
+        .acta()
+        .list_references(&world.ws, &target_task.readable_id)
+        .await
+        .expect("owner references");
+    let owner_graph = world
+        .client(&owner_token)
+        .acta()
+        .get_task_graph(&world.ws, &target_task.readable_id, Some(1))
+        .await
+        .expect("owner graph");
+    assert!(
+        owner_graph
+            .nodes
+            .iter()
+            .any(|node| node.id == shared_ref_task.id)
+    );
+    assert!(
+        owner_graph
+            .nodes
+            .iter()
+            .any(|node| node.id == shared_ref_doc.id)
+    );
+
+    let (owner_task_feed_status, owner_task_feed) = full_feed_json(
+        &world,
+        &owner_token,
+        format!(
+            "/workspaces/{}/tasks/{}/comments?feed=full",
+            world.ws, target_task.readable_id
+        ),
+    )
+    .await;
+    assert_eq!(owner_task_feed_status, 200);
+    let (owner_doc_feed_status, owner_doc_feed) = full_feed_json(
+        &world,
+        &owner_token,
+        format!(
+            "/workspaces/{}/documents/{}/comments?feed=full",
+            world.ws, target_doc.slug
+        ),
+    )
+    .await;
+    assert_eq!(owner_doc_feed_status, 200);
+
+    for caller in &callers {
+        assert!(
+            world
+                .opens_task(&caller.token, &shared_task_source.readable_id)
+                .await,
+            "{} must open the shared project resource through combined grants",
+            caller.name
+        );
+        if caller.name != "owner" {
+            assert!(
+                !world
+                    .opens_task(&caller.token, &hidden_task_source.readable_id)
+                    .await,
+                "{} must not open the hidden source",
+                caller.name
+            );
+        }
+
+        let expected_task_backlinks: Vec<String> = {
+            let mut expected = Vec::new();
+            for item in &owner_task_backlinks.items {
+                if task_backlink_matches_get(&world, &caller.token, item).await {
+                    expected.push(task_identity(item));
+                }
+            }
+            expected
+        };
+        let actual_task_backlinks = world
+            .client(&caller.token)
+            .acta()
+            .list_task_backlinks(&world.ws, &target_task.readable_id)
+            .await
+            .expect("task backlinks must not fail for combined grants");
+        assert_eq!(
+            actual_task_backlinks
+                .items
+                .iter()
+                .map(task_identity)
+                .collect::<Vec<_>>(),
+            expected_task_backlinks,
+            "{} task backlinks must equal GET-visible sources",
+            caller.name
+        );
+
+        let expected_doc_backlinks: Vec<String> = {
+            let mut expected = Vec::new();
+            for item in &owner_doc_backlinks.items {
+                if document_backlink_matches_get(&world, &caller.token, item).await {
+                    expected.push(document_identity(item));
+                }
+            }
+            expected
+        };
+        let actual_doc_backlinks = world
+            .client(&caller.token)
+            .acta()
+            .list_backlinks(&world.ws, &target_doc.slug, None, None)
+            .await
+            .expect("document backlinks must not fail for combined grants");
+        assert_eq!(
+            actual_doc_backlinks
+                .items
+                .iter()
+                .map(document_identity)
+                .collect::<Vec<_>>(),
+            expected_doc_backlinks,
+            "{} document backlinks must equal GET-visible sources",
+            caller.name
+        );
+
+        let references = world
+            .client(&caller.token)
+            .acta()
+            .list_references(&world.ws, &target_task.readable_id)
+            .await
+            .expect("references must not fail for combined grants");
+        assert_eq!(references.len(), owner_references.len());
+        for reference in &references {
+            if let Some(task_id) = reference.target_task_id {
+                let readable_id = if task_id == shared_ref_task.id {
+                    &shared_ref_task.readable_id
+                } else {
+                    &hidden_ref_task.readable_id
+                };
+                let expected_open = world.opens_task(&caller.token, readable_id).await;
+                assert_eq!(
+                    reference.target_resolved, expected_open,
+                    "{} reference task resolution must match GET",
+                    caller.name
+                );
+            }
+            if let Some(document_id) = reference.target_document_id {
+                let slug = if document_id == shared_ref_doc.id {
+                    &shared_ref_doc.slug
+                } else {
+                    &hidden_ref_doc.slug
+                };
+                let expected_open = world.opens_document(&caller.token, slug).await;
+                assert_eq!(
+                    reference.target_resolved, expected_open,
+                    "{} reference document resolution must match GET",
+                    caller.name
+                );
+            }
+        }
+
+        let expected_graph_nodes: Vec<String> = {
+            let mut expected = Vec::new();
+            for node in &owner_graph.nodes {
+                if graph_node_matches_get(&world, &caller.token, node).await {
+                    expected.push(graph_node_identity(node));
+                }
+            }
+            expected
+        };
+        let caller_graph = world
+            .client(&caller.token)
+            .acta()
+            .get_task_graph(&world.ws, &target_task.readable_id, Some(1))
+            .await
+            .expect("graph must not fail for combined grants");
+        assert_eq!(
+            caller_graph
+                .nodes
+                .iter()
+                .map(graph_node_identity)
+                .collect::<Vec<_>>(),
+            expected_graph_nodes,
+            "{} graph nodes must equal GET-visible nodes",
+            caller.name
+        );
+
+        for (label, owner_feed, path) in [
+            (
+                "task",
+                &owner_task_feed,
+                format!(
+                    "/workspaces/{}/tasks/{}/comments?feed=full",
+                    world.ws, target_task.readable_id
+                ),
+            ),
+            (
+                "document",
+                &owner_doc_feed,
+                format!(
+                    "/workspaces/{}/documents/{}/comments?feed=full",
+                    world.ws, target_doc.slug
+                ),
+            ),
+        ] {
+            let (status, feed) = full_feed_json(&world, &caller.token, path).await;
+            assert_eq!(
+                status, 200,
+                "{} {label} comment projection must not fail for combined grants",
+                caller.name
+            );
+            let owner_links = owner_feed["items"][0]["links"]
+                .as_array()
+                .expect("owner feed links");
+            let links = feed["items"][0]["links"].as_array().expect("feed links");
+            assert_eq!(links.len(), owner_links.len());
+            for (owner_link, link) in owner_links.iter().zip(links) {
+                let target_type = owner_link["target"]["type"]
+                    .as_str()
+                    .expect("owner target type");
+                let target_id = owner_link["target"]["id"]
+                    .as_str()
+                    .expect("owner target id");
+                let opened = match target_type {
+                    "task" => {
+                        let readable_id = if target_id == shared_ref_task.id.to_string() {
+                            &shared_ref_task.readable_id
+                        } else {
+                            &hidden_ref_task.readable_id
+                        };
+                        world.opens_task(&caller.token, readable_id).await
+                    }
+                    "document" => {
+                        let slug = if target_id == shared_ref_doc.id.to_string() {
+                            &shared_ref_doc.slug
+                        } else {
+                            &hidden_ref_doc.slug
+                        };
+                        world.opens_document(&caller.token, slug).await
+                    }
+                    other => panic!("unexpected comment link type {other}"),
+                };
+                let expected_status = if opened { "available" } else { "unavailable" };
+                assert_eq!(
+                    link["target"]["status"].as_str(),
+                    Some(expected_status),
+                    "{} {label} comment link {target_type}:{target_id} must match GET",
+                    caller.name
+                );
+                if opened {
+                    assert_eq!(link["target"]["type"].as_str(), Some(target_type));
+                    assert_eq!(link["target"]["id"].as_str(), Some(target_id));
+                }
+            }
+        }
+    }
+
+    world.db.teardown().await;
+}
+
+async fn single_uuid(world: &World, sql: &str) -> Uuid {
+    let row = world
+        .db
+        .conn()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            sql.to_string(),
+        ))
+        .await
+        .expect("query link id")
+        .expect("link row");
+    row.try_get("", "id").expect("link id")
+}
+
+#[tokio::test]
+async fn cursor_on_a_hidden_source_resumes_after_it() {
+    let mut world = World::create().await;
+    let open = world
+        .project("cursor-open", "CRO", "workspace", false)
+        .await;
+    let target_task = world.task(&open, "Cursor target task", None).await;
+    let target_doc = world.document(&open, "Cursor target document", None).await;
+
+    let before_task = world.task(&open, "Cursor visible before", None).await;
+    let after_task = world.task(&open, "Cursor visible after", None).await;
+    let hidden = world
+        .project("cursor-hidden", "CRH", "private", false)
+        .await;
+    let hidden_task = world.task(&hidden, "Cursor hidden task", None).await;
+
+    let before_doc = world
+        .document(
+            &open,
+            "Cursor doc before",
+            Some(format!("See [[note:{}]]", target_doc.slug)),
+        )
+        .await;
+    let hidden_doc_source = world
+        .document(
+            &hidden,
+            "Cursor hidden doc source",
+            Some(format!("See [[note:{}]]", target_doc.slug)),
+        )
+        .await;
+    let after_doc = world
+        .document(
+            &open,
+            "Cursor doc after",
+            Some(format!("See [[note:{}]]", target_doc.slug)),
+        )
+        .await;
+
+    for source in [&before_task, &hidden_task, &after_task] {
+        create_reference_to(&world, source, "relates", Some(&target_task), None).await;
+    }
+
+    let (plain_token, _) = world.member_token("cursor-plain").await;
+    let owner_token = world.owner.token().expect("owner token").to_string();
+
+    let hidden_ref_id = single_uuid(
+        &world,
+        &format!(
+            "SELECT id FROM acta.task_references WHERE source_task_id = '{}' AND target_task_id = '{}'",
+            hidden_task.id, target_task.id
+        ),
+    )
+    .await;
+    let owner_task_page = world
+        .client(&owner_token)
+        .acta()
+        .list_task_backlinks(&world.ws, &target_task.readable_id)
+        .await
+        .expect("owner task backlinks");
+    let owner_typed: Vec<&TaskBacklinkDto> = owner_task_page
+        .items
+        .iter()
+        .filter(|item| {
+            item.kind != "wikilink"
+                && item.comment_source.is_none()
+                && item.document_source.is_none()
+        })
+        .collect();
+    let hidden_position = owner_typed
+        .iter()
+        .position(|item| item.source_task_id == hidden_task.id)
+        .expect("hidden task backlink exists");
+    assert!(hidden_position > 0 && hidden_position + 1 < owner_typed.len());
+    let expected_after_hidden: Vec<String> = owner_typed[(hidden_position + 1)..]
+        .iter()
+        .map(|item| task_identity(item))
+        .collect();
+    let cursor = atlas_api::pagination::Cursor(hidden_ref_id).encode();
+    let task_page = world
+        .task_backlinks_page(&plain_token, &target_task.readable_id, Some(&cursor), 50)
+        .await;
+    let actual_task_typed: Vec<String> = task_page
+        .items
+        .iter()
+        .filter(|item| {
+            item.kind != "wikilink"
+                && item.comment_source.is_none()
+                && item.document_source.is_none()
+        })
+        .map(task_identity)
+        .collect();
+    assert_eq!(
+        actual_task_typed, expected_after_hidden,
+        "a cursor on a hidden task reference must resume after it, not restart"
+    );
+
+    let hidden_link_id = single_uuid(
+        &world,
+        &format!(
+            "SELECT id FROM acta.document_links WHERE source_document_id = '{}' AND target_document_id = '{}'",
+            hidden_doc_source.id, target_doc.id
+        ),
+    )
+    .await;
+    let owner_doc_page = world
+        .client(&owner_token)
+        .acta()
+        .list_backlinks(&world.ws, &target_doc.slug, None, Some(50))
+        .await
+        .expect("owner document backlinks");
+    let hidden_doc_position = owner_doc_page
+        .items
+        .iter()
+        .position(|item| item.source_document_id == hidden_doc_source.id)
+        .expect("hidden document backlink exists");
+    assert!(hidden_doc_position > 0 && hidden_doc_position + 1 < owner_doc_page.items.len());
+    let expected_doc_after_hidden: Vec<String> = owner_doc_page.items[(hidden_doc_position + 1)..]
+        .iter()
+        .map(document_identity)
+        .collect();
+    let doc_cursor = atlas_api::pagination::Cursor(hidden_link_id).encode();
+    let doc_page = world
+        .client(&plain_token)
+        .acta()
+        .list_backlinks(&world.ws, &target_doc.slug, Some(&doc_cursor), Some(50))
+        .await
+        .expect("plain document backlinks after hidden cursor");
+    assert_eq!(
+        doc_page
+            .items
+            .iter()
+            .map(document_identity)
+            .collect::<Vec<_>>(),
+        expected_doc_after_hidden,
+        "a cursor on a hidden document link must resume after it, not restart"
+    );
+    assert!(
+        owner_doc_page
+            .items
+            .iter()
+            .any(|item| item.source_document_id == before_doc.id)
+    );
+    assert!(
+        owner_doc_page
+            .items
+            .iter()
+            .any(|item| item.source_document_id == after_doc.id)
+    );
 
     world.db.teardown().await;
 }

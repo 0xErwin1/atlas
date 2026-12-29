@@ -132,9 +132,24 @@ struct ConnectionState {
     /// connection's lifetime, so it is deliberately not part of the TTL-refreshed
     /// `decisions` cache below.
     read_scopes: Option<ReadScopeSet>,
-    /// Cache of per-resource authorization decisions, keyed by the resolved
-    /// resource id (board or project) with the instant the decision was made.
-    decisions: HashMap<Uuid, (bool, Instant)>,
+    /// Cache of per-resource authorization decisions, keyed by resource kind,
+    /// resource id, and deletion state with the instant the decision was made.
+    decisions: HashMap<EventDecisionKey, (bool, Instant)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum EventResourceKind {
+    Document,
+    Folder,
+    Board,
+    Project,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EventDecisionKey {
+    kind: EventResourceKind,
+    id: Uuid,
+    is_deletion: bool,
 }
 
 /// Builds the SSE event stream from the connection's broadcast receiver.
@@ -224,26 +239,50 @@ async fn authorize_event(state: &mut ConnectionState, event: &LiveEvent) -> bool
 
     // Most-specific resource first: a document- or folder-scoped event is gated
     // by its own chain, never by the coarser board/project routing.
-    let (document_id, folder_id) = event_resource_ids(event);
-    let Some(resource_id) = document_id
-        .or(folder_id)
-        .or(event.board_id)
-        .or(event.project_id)
-    else {
+    let Some(key) = event_decision_key(event) else {
         return true;
     };
 
-    if let Some((allowed, decided_at)) = state.decisions.get(&resource_id)
+    if let Some((allowed, decided_at)) = state.decisions.get(&key)
         && decided_at.elapsed() < DECISION_TTL
     {
         return *allowed;
     }
 
     let allowed = resolve_event_access(state, event).await;
-    state
-        .decisions
-        .insert(resource_id, (allowed, Instant::now()));
+    state.decisions.insert(key, (allowed, Instant::now()));
     allowed
+}
+
+fn event_decision_key(event: &LiveEvent) -> Option<EventDecisionKey> {
+    let (document_id, folder_id) = event_resource_ids(event);
+    let is_deletion = event_is_deletion(event);
+    if let Some(id) = document_id {
+        return Some(EventDecisionKey {
+            kind: EventResourceKind::Document,
+            id,
+            is_deletion,
+        });
+    }
+    if let Some(id) = folder_id {
+        return Some(EventDecisionKey {
+            kind: EventResourceKind::Folder,
+            id,
+            is_deletion,
+        });
+    }
+    if let Some(id) = event.board_id {
+        return Some(EventDecisionKey {
+            kind: EventResourceKind::Board,
+            id,
+            is_deletion,
+        });
+    }
+    event.project_id.map(|id| EventDecisionKey {
+        kind: EventResourceKind::Project,
+        id,
+        is_deletion,
+    })
 }
 
 /// The capability family that gates an event's `event_type` for API-key
