@@ -111,20 +111,29 @@ pub(crate) async fn question_actor(
             }
             .find_by_id(creator_user_id)
             .await
-            .map_err(ApiError::Domain)?;
+            .map_err(|error| {
+                tracing::error!(%error, "the creator of an api key could not be loaded");
+                ApiError::AuthorizationUnavailable
+            })?;
             let limit = match creator {
-                Some(user) if user.disabled_at.is_none() => LimitingPrincipal::Active {
+                // A personal key acts as its creator, who cannot narrow it.
+                Some(user)
+                    if user.disabled_at.is_none() && PrincipalId::from(user.id) == principal =>
+                {
+                    None
+                }
+                Some(user) if user.disabled_at.is_none() => Some(LimitingPrincipal::Active {
                     principal: PrincipalId::from(user.id),
                     is_root: user.is_root,
-                },
-                Some(_) | None => LimitingPrincipal::Inactive,
+                }),
+                Some(_) | None => Some(LimitingPrincipal::Inactive),
             };
 
             Ok(ActorContext {
                 principal,
                 is_root: false,
                 ceiling,
-                limit: Some(limit),
+                limit,
             })
         }
     }

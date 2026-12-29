@@ -750,3 +750,77 @@ async fn a_system_admin_creator_gets_only_its_own_grants() {
 
     db.teardown().await;
 }
+
+/// A creator row that cannot be read is an unavailable evaluation, never an
+/// internal error.
+#[tokio::test]
+async fn a_failed_creator_lookup_is_unavailable_not_an_internal_error() {
+    let db = support::TestDb::create().await.expect("TestDb::create");
+    let server = support::TestServer::spawn(&db).await;
+    let (key_client, key_principal, creator) =
+        api_key_client(&server, &db, Capability::ALL.to_vec()).await;
+    let group = seed_group(&db, "creator-lookup").await;
+    let anchor = seed_grant(&db, PrincipalId::new(), &group_ref(group), &[GROUP_READ]).await;
+    let target = format!("custos::grant::{anchor}");
+    for principal in [key_principal, PrincipalId::from(creator.id)] {
+        seed_grant(&db, principal, &target, &[GRANT_READ]).await;
+    }
+    // Key authentication never reads this column; the creator lookup does.
+    db.conn()
+        .execute_unprepared("ALTER TABLE custos.users RENAME COLUMN email TO email_x")
+        .await
+        .expect("break the creator lookup");
+
+    let single = key_client
+        .custos()
+        .authorize(&question(GRANT_READ, &target))
+        .await
+        .expect_err("refused");
+    let batch = key_client
+        .custos()
+        .authorize_batch(&AuthorizeBatchRequest {
+            action: GRANT_READ.to_string(),
+            targets: vec![target],
+        })
+        .await
+        .expect_err("refused");
+    assert_eq!(problem_of(single).status, 503);
+    assert_eq!(problem_of(batch).status, 503);
+
+    db.teardown().await;
+}
+
+/// The limit is the key's creator, not the agent's owner.
+#[tokio::test]
+async fn the_limit_follows_the_creator_not_the_agent_owner() {
+    let db = support::TestDb::create().await.expect("TestDb::create");
+    let server = support::TestServer::spawn(&db).await;
+    let (key_client, key_principal, creator) =
+        api_key_client(&server, &db, Capability::ALL.to_vec()).await;
+    let (_client, owner) = support::login_user(&server, &db, "agent-owner").await;
+    db.conn()
+        .execute_unprepared(&format!(
+            "UPDATE custos.principals SET owner_user_id = '{}' WHERE id = '{}'",
+            owner.id.0, key_principal.0
+        ))
+        .await
+        .expect("reassign owner");
+    let group = seed_group(&db, "owner-vs-creator").await;
+    let anchor = seed_grant(&db, PrincipalId::new(), &group_ref(group), &[GROUP_READ]).await;
+    let target = format!("custos::grant::{anchor}");
+    for principal in [key_principal, PrincipalId::from(owner.id)] {
+        seed_grant(&db, principal, &target, &[GRANT_READ]).await;
+    }
+    assert_eq!(
+        decide(&key_client, GRANT_READ, &target).await,
+        AuthorizeDecision::NotFound
+    );
+
+    seed_grant(&db, PrincipalId::from(creator.id), &target, &[GRANT_READ]).await;
+    assert_eq!(
+        decide(&key_client, GRANT_READ, &target).await,
+        AuthorizeDecision::Allow
+    );
+
+    db.teardown().await;
+}
