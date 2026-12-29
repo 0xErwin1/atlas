@@ -20,9 +20,10 @@
 //! folder walk many times over and spending seconds compiling the plan.
 
 use atlas_acta::provider::MAX_CHAIN_DEPTH;
-use atlas_core::ids::{SelectorSegment, Specificity};
+use atlas_core::ids::{ResourcePath, ResourceSelector, SelectorSegment, Specificity};
 use atlas_core::visibility::{ListVisibility, VisibilityGrant, VisibilityTarget};
 use sea_orm::Value;
+use sea_orm::sea_query::ArrayType;
 
 /// A WHERE condition and the values its placeholders bind, numbered from
 /// the `first_bind` the caller passed.
@@ -110,16 +111,37 @@ fn rules_condition(
     binder: &mut Binder,
 ) -> String {
     let winner = winning_allow_sql(grants, binder);
-    let blocked: Vec<String> = denies
+    let path = format!("{PATH_ALIAS}.path");
+    let mut deny_sets = DenySets::default();
+    for target in denies
         .iter()
         .filter(|target| target.product() == ACTA_PRODUCT)
-        .map(|target| format!("{} IS NOT NULL", level_sql(target, binder)))
-        .collect();
+    {
+        deny_sets.push(target);
+    }
+
+    let mut blocked: Vec<String> = Vec::new();
+    if !deny_sets.refs.is_empty() {
+        let refs = binder.bind(string_array_value(&deny_sets.refs));
+        blocked.push(format!("COALESCE(({path}) && {refs}::text[], FALSE)"));
+    }
+    if !deny_sets.path_starts.is_empty() {
+        blocked.push(path_block_sql(&deny_sets, binder, &path));
+    }
+    if !deny_sets.selector.is_empty() {
+        blocked.push(selector_block_sql(&deny_sets.selector, binder, &path));
+    }
 
     if blocked.is_empty() {
         winner
     } else {
-        format!("NOT ({}) AND {winner}", blocked.join(" OR "))
+        let blocked = blocked
+            .iter()
+            .map(|condition| format!("({condition})"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+
+        format!("NOT ({blocked}) AND {winner}")
     }
 }
 
@@ -163,7 +185,13 @@ impl Binder {
 /// Whether the grants at the nearest covering level and strongest tier
 /// include an allow. A grant's tier is its rank among the distinct
 /// specificities of the rules, so equal specificities share a rank.
+/// Targets are matched set-wise from bound arrays so the SQL shape stays
+/// independent of the grant count.
 fn winning_allow_sql(grants: &[&VisibilityGrant], binder: &mut Binder) -> String {
+    if grants.is_empty() {
+        return "FALSE".to_string();
+    }
+
     let mut tiers: Vec<Specificity> = grants
         .iter()
         .map(|grant| grant.target.specificity())
@@ -171,87 +199,281 @@ fn winning_allow_sql(grants: &[&VisibilityGrant], binder: &mut Binder) -> String
     tiers.sort();
     tiers.dedup();
 
-    let rows: Vec<String> = grants
-        .iter()
-        .map(|grant| {
-            let level = level_sql(&grant.target, binder);
-            let tier = tiers
-                .iter()
-                .position(|tier| *tier == grant.target.specificity())
-                .unwrap_or_default();
-            let tier = binder.bind(i32::try_from(tier).unwrap_or(i32::MAX));
-            let allow = binder.bind(grant.allow);
+    let mut sets = RuleSets::default();
+    for grant in grants {
+        let tier = tiers
+            .iter()
+            .position(|tier| *tier == grant.target.specificity())
+            .map_or(0, |index| i32::try_from(index).unwrap_or(i32::MAX));
+        sets.push_grant(grant, tier);
+    }
 
-            format!("({level}, {tier}::int, {allow}::bool)")
-        })
-        .collect();
+    let path = format!("{PATH_ALIAS}.path");
+    let mut branches: Vec<String> = Vec::new();
+    if !sets.ref_segments.is_empty() {
+        branches.push(ref_grant_sql(&sets, binder, &path));
+    }
+    if !sets.path_starts.is_empty() {
+        branches.push(path_grant_sql(&sets, binder, &path));
+    }
+    if !sets.selector.is_empty() {
+        branches.push(selector_grant_sql(&sets, binder, &path));
+    }
+    if branches.is_empty() {
+        return "FALSE".to_string();
+    }
 
     format!(
         "COALESCE((SELECT bool_or(ranked.allow) FROM (\
              SELECT rule.allow, rank() OVER (ORDER BY rule.level, rule.tier DESC) AS place \
-             FROM (VALUES {rows}) AS rule(level, tier, allow) \
-             WHERE rule.level IS NOT NULL\
+             FROM ({matches}) rule\
          ) ranked WHERE ranked.place = 1), FALSE)",
-        rows = rows.join(", "),
+        matches = branches.join(" UNION ALL "),
     )
 }
 
-/// The chain level of the nearest node of the row's path that `target`
-/// covers, as a `bigint` that is NULL when it covers none. Level 0 is the
-/// row itself. The caller has checked the target's product.
-fn level_sql(target: &VisibilityTarget, binder: &mut Binder) -> String {
-    let path = format!("{PATH_ALIAS}.path");
-    let length = format!("cardinality({path})::bigint");
+#[derive(Default)]
+struct SelectorSets {
+    explicit: Vec<i32>,
+    open: Vec<bool>,
+    check_rules: Vec<i32>,
+    check_positions: Vec<i32>,
+    check_literals: Vec<String>,
+}
 
-    match target {
-        VisibilityTarget::Ref(reference) => {
-            let segment = binder.bind(format!("{}::{}", reference.kind(), reference.id()));
+impl SelectorSets {
+    fn is_empty(&self) -> bool {
+        self.explicit.is_empty()
+    }
 
-            format!(
-                "(SELECT {length} - max(node.ordinal) \
-                  FROM unnest({path}) WITH ORDINALITY AS node(element, ordinal) \
-                  WHERE node.element = {segment})"
-            )
-        }
-        VisibilityTarget::Path(exact) => {
-            let segments: Vec<String> = exact.segments().map(ToString::to_string).collect();
-            let depth = segments.len();
-            let matched = prefix_matches(&path, segments.into_iter().map(Some), binder);
+    fn push(&mut self, selector: &ResourceSelector) {
+        let explicit = i32::try_from(selector.segments().len()).unwrap_or(i32::MAX);
+        let rule = i32::try_from(self.explicit.len() + 1).unwrap_or(i32::MAX);
+        self.explicit.push(explicit);
+        self.open.push(selector.is_open_ended());
 
-            format!("(CASE WHEN {length} >= {depth} {matched} THEN {length} - {depth} END)")
-        }
-        VisibilityTarget::Selector(selector) => {
-            let segments = selector.segments().iter().map(|segment| match segment {
-                SelectorSegment::Literal(literal) => Some(literal.to_string()),
-                SelectorSegment::Any => None,
-            });
-            let explicit = selector.segments().len();
-            let matched = prefix_matches(&path, segments, binder);
-
-            if selector.is_open_ended() {
-                let shortest = explicit.max(1);
-                format!("(CASE WHEN {length} >= {shortest} {matched} THEN 0::bigint END)")
-            } else {
-                format!(
-                    "(CASE WHEN {length} >= {explicit} {matched} THEN {length} - {explicit} END)"
-                )
+        for (position, segment) in selector.segments().iter().enumerate() {
+            if let SelectorSegment::Literal(literal) = segment {
+                self.check_rules.push(rule);
+                self.check_positions
+                    .push(i32::try_from(position + 1).unwrap_or(i32::MAX));
+                self.check_literals.push(literal.to_string());
             }
         }
     }
 }
 
-/// `AND path[i] = $n` for every literal segment, 1-based; a wildcard
-/// matches any element.
-fn prefix_matches(
-    path: &str,
-    segments: impl Iterator<Item = Option<String>>,
-    binder: &mut Binder,
-) -> String {
-    segments
-        .enumerate()
-        .filter_map(|(index, segment)| segment.map(|text| (index + 1, text)))
-        .map(|(position, text)| format!(" AND {path}[{position}] = {}", binder.bind(text)))
-        .collect()
+#[derive(Default)]
+struct RuleSets {
+    ref_segments: Vec<String>,
+    ref_tiers: Vec<i32>,
+    ref_allows: Vec<bool>,
+    path_segments: Vec<String>,
+    path_starts: Vec<i32>,
+    path_depths: Vec<i32>,
+    path_tiers: Vec<i32>,
+    path_allows: Vec<bool>,
+    selector: SelectorSets,
+    selector_tiers: Vec<i32>,
+    selector_allows: Vec<bool>,
+}
+
+impl RuleSets {
+    fn push_grant(&mut self, grant: &VisibilityGrant, tier: i32) {
+        match &grant.target {
+            VisibilityTarget::Ref(reference) => {
+                self.ref_segments
+                    .push(format!("{}::{}", reference.kind(), reference.id()));
+                self.ref_tiers.push(tier);
+                self.ref_allows.push(grant.allow);
+            }
+            VisibilityTarget::Path(exact) => {
+                push_path_exact(
+                    &mut self.path_segments,
+                    &mut self.path_starts,
+                    &mut self.path_depths,
+                    exact,
+                );
+                self.path_tiers.push(tier);
+                self.path_allows.push(grant.allow);
+            }
+            VisibilityTarget::Selector(selector) => {
+                self.selector.push(selector);
+                self.selector_tiers.push(tier);
+                self.selector_allows.push(grant.allow);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct DenySets {
+    refs: Vec<String>,
+    path_segments: Vec<String>,
+    path_starts: Vec<i32>,
+    path_depths: Vec<i32>,
+    selector: SelectorSets,
+}
+
+impl DenySets {
+    fn push(&mut self, target: &VisibilityTarget) {
+        match target {
+            VisibilityTarget::Ref(reference) => {
+                self.refs
+                    .push(format!("{}::{}", reference.kind(), reference.id()));
+            }
+            VisibilityTarget::Path(exact) => {
+                push_path_exact(
+                    &mut self.path_segments,
+                    &mut self.path_starts,
+                    &mut self.path_depths,
+                    exact,
+                );
+            }
+            VisibilityTarget::Selector(selector) => self.selector.push(selector),
+        }
+    }
+}
+
+fn push_path_exact(
+    segments: &mut Vec<String>,
+    starts: &mut Vec<i32>,
+    depths: &mut Vec<i32>,
+    exact: &ResourcePath,
+) {
+    let parts: Vec<String> = exact.segments().map(ToString::to_string).collect();
+    starts.push(i32::try_from(segments.len() + 1).unwrap_or(i32::MAX));
+    depths.push(i32::try_from(parts.len()).unwrap_or(i32::MAX));
+    segments.extend(parts);
+}
+
+fn ref_grant_sql(sets: &RuleSets, binder: &mut Binder, path: &str) -> String {
+    let segments = binder.bind(string_array_value(&sets.ref_segments));
+    let tiers = binder.bind(int_array_value(&sets.ref_tiers));
+    let allows = binder.bind(bool_array_value(&sets.ref_allows));
+
+    format!(
+        "SELECT cardinality({path}) - node.ordinal AS level, rule.tier, rule.allow \
+         FROM unnest({segments}::text[], {tiers}::int[], {allows}::bool[]) AS rule(segment, tier, allow) \
+         JOIN unnest({path}) WITH ORDINALITY AS node(element, ordinal) \
+           ON node.element = rule.segment"
+    )
+}
+
+fn path_grant_sql(sets: &RuleSets, binder: &mut Binder, path: &str) -> String {
+    let segments = binder.bind(string_array_value(&sets.path_segments));
+    let starts = binder.bind(int_array_value(&sets.path_starts));
+    let depths = binder.bind(int_array_value(&sets.path_depths));
+    let tiers = binder.bind(int_array_value(&sets.path_tiers));
+    let allows = binder.bind(bool_array_value(&sets.path_allows));
+
+    format!(
+        "SELECT cardinality({path}) - rule.depth AS level, rule.tier, rule.allow \
+         FROM unnest({starts}::int[], {depths}::int[], {tiers}::int[], {allows}::bool[]) \
+              AS rule(start, depth, tier, allow) \
+         WHERE cardinality({path}) >= rule.depth \
+           AND ({path})[1:rule.depth] = ({segments})[rule.start : rule.start + rule.depth - 1]"
+    )
+}
+
+fn selector_grant_sql(sets: &RuleSets, binder: &mut Binder, path: &str) -> String {
+    let explicit = binder.bind(int_array_value(&sets.selector.explicit));
+    let open = binder.bind(bool_array_value(&sets.selector.open));
+    let tiers = binder.bind(int_array_value(&sets.selector_tiers));
+    let allows = binder.bind(bool_array_value(&sets.selector_allows));
+    let check_rules = binder.bind(int_array_value(&sets.selector.check_rules));
+    let check_positions = binder.bind(int_array_value(&sets.selector.check_positions));
+    let check_literals = binder.bind(string_array_value(&sets.selector.check_literals));
+
+    format!(
+        "SELECT CASE WHEN rule.open THEN 0 ELSE cardinality({path}) - rule.explicit END AS level, \
+                rule.tier, rule.allow \
+         FROM (\
+             SELECT s.idx, s.explicit, s.open, s.tier, s.allow, \
+                    bool_and(COALESCE(({path})[rule_check.pos] = rule_check.literal, TRUE)) AS matched \
+             FROM unnest({explicit}::int[], {open}::bool[], {tiers}::int[], {allows}::bool[]) \
+                  WITH ORDINALITY AS s(explicit, open, tier, allow, idx) \
+             LEFT JOIN unnest({check_rules}::int[], {check_positions}::int[], {check_literals}::text[]) \
+                  AS rule_check(rule_idx, pos, literal) ON rule_check.rule_idx = s.idx \
+             GROUP BY s.idx, s.explicit, s.open, s.tier, s.allow\
+         ) rule \
+         WHERE rule.matched \
+           AND cardinality({path}) >= \
+               CASE WHEN rule.open THEN greatest(rule.explicit, 1) ELSE rule.explicit END"
+    )
+}
+
+fn path_block_sql(sets: &DenySets, binder: &mut Binder, path: &str) -> String {
+    let segments = binder.bind(string_array_value(&sets.path_segments));
+    let starts = binder.bind(int_array_value(&sets.path_starts));
+    let depths = binder.bind(int_array_value(&sets.path_depths));
+
+    format!(
+        "EXISTS (SELECT 1 \
+          FROM unnest({starts}::int[], {depths}::int[]) AS rule(start, depth) \
+          WHERE cardinality({path}) >= rule.depth \
+            AND ({path})[1:rule.depth] = ({segments})[rule.start : rule.start + rule.depth - 1])"
+    )
+}
+
+fn selector_block_sql(selectors: &SelectorSets, binder: &mut Binder, path: &str) -> String {
+    let explicit = binder.bind(int_array_value(&selectors.explicit));
+    let open = binder.bind(bool_array_value(&selectors.open));
+    let check_rules = binder.bind(int_array_value(&selectors.check_rules));
+    let check_positions = binder.bind(int_array_value(&selectors.check_positions));
+    let check_literals = binder.bind(string_array_value(&selectors.check_literals));
+
+    format!(
+        "EXISTS (SELECT 1 \
+          FROM (\
+              SELECT s.idx, s.explicit, s.open, \
+                     bool_and(COALESCE(({path})[rule_check.pos] = rule_check.literal, TRUE)) AS matched \
+              FROM unnest({explicit}::int[], {open}::bool[]) \
+                   WITH ORDINALITY AS s(explicit, open, idx) \
+              LEFT JOIN unnest({check_rules}::int[], {check_positions}::int[], {check_literals}::text[]) \
+                   AS rule_check(rule_idx, pos, literal) ON rule_check.rule_idx = s.idx \
+              GROUP BY s.idx, s.explicit, s.open\
+          ) rule \
+          WHERE rule.matched \
+            AND cardinality({path}) >= \
+                CASE WHEN rule.open THEN greatest(rule.explicit, 1) ELSE rule.explicit END)"
+    )
+}
+
+fn string_array_value(values: &[String]) -> Value {
+    Value::Array(
+        ArrayType::String,
+        Some(Box::new(
+            values
+                .iter()
+                .map(|value| Value::String(Some(value.clone())))
+                .collect(),
+        )),
+    )
+}
+
+fn int_array_value(values: &[i32]) -> Value {
+    Value::Array(
+        ArrayType::Int,
+        Some(Box::new(
+            values
+                .iter()
+                .map(|value| Value::Int(Some(*value)))
+                .collect(),
+        )),
+    )
+}
+
+fn bool_array_value(values: &[bool]) -> Value {
+    Value::Array(
+        ArrayType::Bool,
+        Some(Box::new(
+            values
+                .iter()
+                .map(|value| Value::Bool(Some(*value)))
+                .collect(),
+        )),
+    )
 }
 
 /// The Acta resource kinds whose lists the V2 visibility predicate filters.
@@ -674,14 +896,47 @@ mod tests {
         VisibilityTarget::Ref(raw.parse().unwrap())
     }
 
-    fn texts(binds: &[Value]) -> Vec<String> {
-        binds
-            .iter()
-            .filter_map(|value| match value {
-                Value::String(Some(text)) => Some(text.to_string()),
-                _ => None,
-            })
-            .collect()
+    fn bind(binds: &[Value], index: usize) -> &Value {
+        binds.get(index).expect("bind exists")
+    }
+
+    fn strings(value: &Value) -> Vec<String> {
+        match value {
+            Value::Array(ArrayType::String, Some(values)) => values
+                .iter()
+                .map(|value| match value {
+                    Value::String(Some(text)) => text.clone(),
+                    other => panic!("expected string element, got {other:?}"),
+                })
+                .collect(),
+            other => panic!("expected string array, got {other:?}"),
+        }
+    }
+
+    fn ints(value: &Value) -> Vec<i32> {
+        match value {
+            Value::Array(ArrayType::Int, Some(values)) => values
+                .iter()
+                .map(|value| match value {
+                    Value::Int(Some(number)) => *number,
+                    other => panic!("expected int element, got {other:?}"),
+                })
+                .collect(),
+            other => panic!("expected int array, got {other:?}"),
+        }
+    }
+
+    fn bools(value: &Value) -> Vec<bool> {
+        match value {
+            Value::Array(ArrayType::Bool, Some(values)) => values
+                .iter()
+                .map(|value| match value {
+                    Value::Bool(Some(flag)) => *flag,
+                    other => panic!("expected bool element, got {other:?}"),
+                })
+                .collect(),
+            other => panic!("expected bool array, got {other:?}"),
+        }
     }
 
     #[test]
@@ -717,13 +972,15 @@ mod tests {
 
         let fragment = predicate_to_sql(&rules, VisibleKind::Document, "d", 4);
 
+        assert_eq!(fragment.binds.len(), 3);
         assert_eq!(
-            texts(&fragment.binds),
+            strings(bind(&fragment.binds, 0)),
             ["workspace::0190c3a4-5b6e-7f80-9a1b-2c3d4e5f6a7b"]
         );
-        assert_eq!(fragment.binds.len(), 3);
-        assert!(fragment.where_clause.contains("$4"));
-        assert!(fragment.where_clause.contains("$6"));
+        assert_eq!(ints(bind(&fragment.binds, 1)), [0]);
+        assert_eq!(bools(bind(&fragment.binds, 2)), [true]);
+        assert!(fragment.where_clause.contains("$4::text[]"));
+        assert!(fragment.where_clause.contains("$6::bool[]"));
         assert!(!fragment.where_clause.contains("$7"));
         assert!(!fragment.where_clause.contains("$3"));
         assert!(fragment.where_clause.contains("d.folder_id"));
@@ -750,18 +1007,23 @@ mod tests {
         assert_ne!(fragment.where_clause, "FALSE");
         assert!(fragment.where_clause.contains("OFFSET 0"));
         assert!(fragment.where_clause.contains("$4"));
-        assert!(fragment.where_clause.contains("$7"));
-        assert!(fragment.where_clause.contains("$8"));
+        assert!(fragment.where_clause.contains("$12"));
+        assert!(!fragment.where_clause.contains("$13"));
+        assert_eq!(fragment.binds.len(), 9);
         assert_eq!(
-            texts(&fragment.binds),
+            strings(bind(&fragment.binds, 0)),
+            ["workspace::0190c3a4-5b6e-7f80-9a1b-2c3d4e5f6a7b"]
+        );
+        assert_eq!(
+            strings(bind(&fragment.binds, 3)),
             [
                 "workspace::0190c3a4-5b6e-7f80-9a1b-2c3d4e5f6a7b",
-                "workspace::0190c3a4-5b6e-7f80-9a1b-2c3d4e5f6a7b",
                 "folder::f1",
-                "folder::f2",
             ]
         );
-        assert_eq!(fragment.binds.len(), 8);
+        assert_eq!(ints(bind(&fragment.binds, 4)), [1]);
+        assert_eq!(ints(bind(&fragment.binds, 5)), [2]);
+        assert_eq!(strings(bind(&fragment.binds, 8)), ["folder::f2"]);
     }
 
     #[test]
@@ -784,16 +1046,32 @@ mod tests {
 
         let fragment = predicate_to_sql(&rules, VisibleKind::Folder, "f", 1);
 
+        assert_eq!(fragment.binds.len(), 13);
         assert_eq!(
-            texts(&fragment.binds),
+            strings(bind(&fragment.binds, 0)),
             [
                 "workspace::0190c3a4-5b6e-7f80-9a1b-2c3d4e5f6a7b",
                 "project::p1",
-                "workspace::0190c3a4-5b6e-7f80-9a1b-2c3d4e5f6a7b",
-                "folder::f1",
-                "folder::f2",
             ]
         );
+        assert_eq!(ints(bind(&fragment.binds, 1)), [1]);
+        assert_eq!(ints(bind(&fragment.binds, 2)), [2]);
+        assert_eq!(ints(bind(&fragment.binds, 3)), [1]);
+        assert_eq!(bools(bind(&fragment.binds, 4)), [true]);
+        assert_eq!(ints(bind(&fragment.binds, 5)), [3]);
+        assert_eq!(bools(bind(&fragment.binds, 6)), [true]);
+        assert_eq!(ints(bind(&fragment.binds, 7)), [0]);
+        assert_eq!(bools(bind(&fragment.binds, 8)), [false]);
+        assert_eq!(ints(bind(&fragment.binds, 9)), [1, 1]);
+        assert_eq!(ints(bind(&fragment.binds, 10)), [1, 3]);
+        assert_eq!(
+            strings(bind(&fragment.binds, 11)),
+            [
+                "workspace::0190c3a4-5b6e-7f80-9a1b-2c3d4e5f6a7b",
+                "folder::f1",
+            ]
+        );
+        assert_eq!(strings(bind(&fragment.binds, 12)), ["folder::f2"]);
         assert!(fragment.where_clause.contains("NOT ("));
         assert!(!fragment.where_clause.contains("folder::f"));
     }
