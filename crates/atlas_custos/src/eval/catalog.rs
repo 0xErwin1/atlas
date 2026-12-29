@@ -86,8 +86,30 @@ pub struct RoleRef {
     pub version: u32,
 }
 
+/// The product whose workspace membership roles carry the sharing exception.
+pub const ACTA_PRODUCT: &str = "acta";
+
+/// The reserved owner membership role of product `acta`.
+pub const WORKSPACE_OWNER_ROLE: &str = "acta:workspace-owner";
+
+/// The reserved admin membership role of product `acta`.
+pub const WORKSPACE_ADMIN_ROLE: &str = "acta:workspace-admin";
+
+/// The exactly seven Custos actions the reserved workspace membership roles
+/// may hold: the Custos actions Acta's built-in `admin@1` declares.
+pub const SHARING_CUSTOS_ACTIONS: [&str; 7] = [
+    "custos::grant::create",
+    "custos::grant::delete",
+    "custos::group::create",
+    "custos::group::update",
+    "custos::group::delete",
+    "custos::group::add_member",
+    "custos::group::remove_member",
+];
+
 /// A custom role validated by [`Catalog::custom_role`]: non-empty, one
-/// product, catalog actions only and never a Custos action.
+/// product, catalog actions only and no Custos action outside the narrow
+/// workspace-membership sharing exception.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomRole {
     actions: ActionSet,
@@ -312,18 +334,22 @@ impl Catalog {
         }
     }
 
-    /// Validates a custom role: non-empty, one product, never a Custos
-    /// action, and every action declared in the catalog.
+    /// Validates a custom role: non-empty, one product, every action declared
+    /// in the catalog, and no Custos action except the seven
+    /// [`SHARING_CUSTOS_ACTIONS`] on the reserved `acta` workspace owner and
+    /// admin roles.
     pub fn custom_role(
         &self,
+        product: &str,
+        name: &str,
         actions: impl IntoIterator<Item = ActionId>,
     ) -> Result<CustomRole, CatalogError> {
         let actions = ActionSet::new(actions).map_err(mixed_products)?;
+        let sharing_role = is_sharing_role(product, name);
 
-        if let Some(action) = actions
-            .iter()
-            .find(|action| action.product() == CUSTOS_PRODUCT)
-        {
+        if let Some(action) = actions.iter().find(|action| {
+            action.product() == CUSTOS_PRODUCT && !(sharing_role && is_sharing_action(action))
+        }) {
             return Err(CatalogError::CustosActionInCustomRole {
                 action: action.clone(),
             });
@@ -436,6 +462,20 @@ impl Catalog {
             }
         }
     }
+}
+
+/// Whether `product`/`name` is one of the two reserved workspace membership
+/// roles the sharing exception covers.
+pub fn is_sharing_role(product: &str, name: &str) -> bool {
+    product == ACTA_PRODUCT && matches!(name, WORKSPACE_OWNER_ROLE | WORKSPACE_ADMIN_ROLE)
+}
+
+fn is_sharing_action(action: &ActionId) -> bool {
+    action.product() == CUSTOS_PRODUCT
+        && SHARING_CUSTOS_ACTIONS.iter().any(|raw| {
+            raw.parse::<ActionId>()
+                .is_ok_and(|sharing| sharing == *action)
+        })
 }
 
 fn single_subject(

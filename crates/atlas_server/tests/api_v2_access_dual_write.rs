@@ -15,10 +15,13 @@
 
 mod support;
 
+use atlas_api::dtos::authorization::{AuthorityDto, CreateGrantV2Request, SubjectDto, TargetDto};
+use atlas_api::dtos::folders::CreateFolderRequest;
+use atlas_api::dtos::groups::CreateGroupRequest;
 use atlas_api::dtos::{
     ApiKeyScope, CreateAgentApiKeyRequest, CreateAgentRequest, CreateGrantRequest,
     CreatePersonalApiKeyRequest, CreateProjectRequest, CreateUserRequest, GrantPrincipal,
-    UpdateProjectRequest,
+    UpdateProjectRequest, boards_tasks::CreateBoardRequest, documents::CreateDocumentRequest,
 };
 use atlas_server::authz::v2_access::{ADMIN_ROLE_NAME, OWNER_ROLE_NAME, WOULD_REFUSE_TOTAL};
 use std::sync::Arc;
@@ -26,8 +29,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use atlas_core::capabilities::{CapabilityError, ProviderCatalog, ResourceFacts, ResourceProvider};
-use atlas_core::ids::{PrincipalSetId, ResourceRef};
+use atlas_core::ids::{ActionId, PrincipalSetId, ResourceRef};
 use atlas_custos::authorize::{AuthorizationService, AuthorizationSettings, ProviderSet};
+use atlas_custos::capability::Capability;
 use atlas_custos::eval::DenyMode;
 use atlas_custos_postgres::repos::authorize::{PgAuthorizationFactsStore, PgGroupMembershipSource};
 use atlas_server::authz::v2_service::{TokioSleeper, validation_catalog};
@@ -228,10 +232,17 @@ async fn creating_a_workspace_writes_owner_metadata_role_grant_and_projection() 
     let role = owner_role(&db)
         .await
         .expect("owner role created on first use");
-    assert!(
-        role.actions
-            .iter()
-            .all(|action| action.starts_with("acta::"))
+    let mut custos_actions: Vec<&str> = role
+        .actions
+        .iter()
+        .filter(|action| action.starts_with("custos::"))
+        .map(String::as_str)
+        .collect();
+    custos_actions.sort();
+    assert_eq!(
+        custos_actions,
+        expected_sharing_actions(),
+        "the owner role holds exactly the seven sharing actions"
     );
     for expected in ["acta::workspace::transfer", "acta::workspace::delete"] {
         assert!(
@@ -318,12 +329,17 @@ async fn membership_writes_replace_the_role_grant_and_the_projection() {
     let admin = admin_role(&db)
         .await
         .expect("admin role created on first use");
-    assert!(
-        admin
-            .actions
-            .iter()
-            .all(|action| action.starts_with("acta::")),
-        "the admin membership role carries no Custos action"
+    let mut custos_actions: Vec<&str> = admin
+        .actions
+        .iter()
+        .filter(|action| action.starts_with("custos::"))
+        .map(String::as_str)
+        .collect();
+    custos_actions.sort();
+    assert_eq!(
+        custos_actions,
+        expected_sharing_actions(),
+        "the admin membership role holds exactly the seven sharing actions"
     );
     assert!(
         !admin
@@ -1079,6 +1095,162 @@ async fn an_agent_key_grant_is_mirrored_on_the_agent_principal() {
     db.teardown().await;
 }
 
+const SHARING_CUSTOS_ACTIONS: [&str; 7] = [
+    "custos::grant::create",
+    "custos::grant::delete",
+    "custos::group::create",
+    "custos::group::update",
+    "custos::group::delete",
+    "custos::group::add_member",
+    "custos::group::remove_member",
+];
+
+fn expected_sharing_actions() -> Vec<&'static str> {
+    let mut actions = SHARING_CUSTOS_ACTIONS.to_vec();
+    actions.sort();
+    actions
+}
+
+fn role_custos_actions(role: &RoleRow) -> Vec<&str> {
+    let mut actions: Vec<&str> = role
+        .actions
+        .iter()
+        .filter(|action| action.starts_with("custos::"))
+        .map(String::as_str)
+        .collect();
+    actions.sort();
+    actions
+}
+
+const GROUP_ACTIONS: [&str; 5] = [
+    "custos::group::create",
+    "custos::group::update",
+    "custos::group::delete",
+    "custos::group::add_member",
+    "custos::group::remove_member",
+];
+
+fn v2_builtin_grant(target: &str, role: &str) -> CreateGrantV2Request {
+    CreateGrantV2Request {
+        subject: SubjectDto::Principal {
+            id: uuid::Uuid::now_v7(),
+        },
+        target: TargetDto::Ref {
+            value: target.to_string(),
+        },
+        authority: AuthorityDto::Builtin {
+            name: role.to_string(),
+            version: 1,
+        },
+    }
+}
+
+fn v2_actions_grant(target: &str, actions: &[&str]) -> CreateGrantV2Request {
+    CreateGrantV2Request {
+        subject: SubjectDto::Principal {
+            id: uuid::Uuid::now_v7(),
+        },
+        target: TargetDto::Ref {
+            value: target.to_string(),
+        },
+        authority: AuthorityDto::Actions {
+            actions: actions.iter().map(|raw| (*raw).to_string()).collect(),
+        },
+    }
+}
+
+async fn grant_all_scopes(db: &TestDb, key_id: uuid::Uuid) {
+    let scopes: Vec<String> = Capability::ALL
+        .iter()
+        .map(|capability| capability.as_str().to_string())
+        .collect();
+    db.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE custos.api_keys SET scopes = $1 WHERE id = $2",
+            [scopes.into(), key_id.into()],
+        ))
+        .await
+        .expect("update key scopes");
+}
+
+async fn set_role_actions(db: &TestDb, role_id: uuid::Uuid, actions: Vec<String>) {
+    db.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE custos.roles SET actions = $1 WHERE id = $2",
+            [actions.into(), role_id.into()],
+        ))
+        .await
+        .expect("update role actions");
+}
+
+fn assert_role_has_sharing_actions(role: &RoleRow, context: &str) {
+    assert_eq!(
+        role_custos_actions(role),
+        expected_sharing_actions(),
+        "{context}"
+    );
+}
+
+fn acta_only_actions(role: &RoleRow) -> Vec<String> {
+    role.actions
+        .iter()
+        .filter(|action| action.starts_with("acta::"))
+        .cloned()
+        .collect()
+}
+
+/// A role row written before the sharing exception (no Custos action) gets the
+/// seven sharing actions on first use, both when an owner shares through the
+/// V2 grants route and when a membership write finds the role by name.
+#[tokio::test]
+async fn original_membership_role_rows_gain_the_seven_sharing_actions_on_first_use() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (client, _) = login_user(&server, &db, "legacy-owner").await;
+    let ws = client
+        .acta()
+        .create_workspace("Legacy Rows")
+        .await
+        .expect("create workspace");
+    let owner = owner_role(&db).await.expect("owner role");
+    set_role_actions(&db, owner.id, acta_only_actions(&owner)).await;
+
+    let created = client
+        .custos()
+        .create_grant_v2(v2_builtin_grant(&workspace_target(ws.id), "viewer"))
+        .await
+        .expect("an owner can share after the role is upgraded on first use");
+    assert_eq!(created.product, "acta");
+    assert_role_has_sharing_actions(
+        &owner_role(&db).await.expect("owner role"),
+        "the legacy owner row gained the seven actions",
+    );
+
+    let (_, first_admin) = login_user(&server, &db, "legacy-admin-one").await;
+    client
+        .acta()
+        .add_member(&ws.slug, first_admin.id.0, "admin")
+        .await
+        .expect("add admin");
+    let admin = admin_role(&db).await.expect("admin role");
+    set_role_actions(&db, admin.id, acta_only_actions(&admin)).await;
+
+    let (_, second_admin) = login_user(&server, &db, "legacy-admin-two").await;
+    client
+        .acta()
+        .add_member(&ws.slug, second_admin.id.0, "admin")
+        .await
+        .expect("add second admin");
+    assert_role_has_sharing_actions(
+        &admin_role(&db).await.expect("admin role"),
+        "the legacy admin row gained the seven actions",
+    );
+
+    db.teardown().await;
+}
+
 struct HangingProvider;
 
 #[async_trait]
@@ -1184,6 +1356,411 @@ async fn a_hanging_delegation_check_does_not_delay_the_write() {
         rendered.contains(&unavailable),
         "the timed-out check is counted as unavailable, got:\n{rendered}"
     );
+
+    db.teardown().await;
+}
+
+fn forbidden_status(err: atlas_client::ClientError) -> u16 {
+    match err {
+        atlas_client::ClientError::Api(problem) => problem.status,
+        other => panic!("expected an API problem, got {other:?}"),
+    }
+}
+
+fn expect_forbidden(
+    result: Result<atlas_api::dtos::authorization::GrantV2Dto, atlas_client::ClientError>,
+) -> u16 {
+    forbidden_status(result.expect_err("the request must be refused"))
+}
+
+/// Owners and admins can share the workspace and its children through the V2
+/// grants route with the roles they hold; the same route still refuses a
+/// plain member, an editor asking beyond its authority, a key, another
+/// workspace and a role above the actor's own.
+#[tokio::test]
+async fn owners_and_admins_share_through_v2_grants_within_their_authority() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, _) = login_user(&server, &db, "v2-share-owner").await;
+    let ws = owner
+        .acta()
+        .create_workspace("V2 Sharing")
+        .await
+        .expect("create workspace");
+    let project = owner
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "V2 Share Project".to_string(),
+                slug: "v2-share-project".to_string(),
+                task_prefix: "VSP".to_string(),
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("create project");
+    let folder = owner
+        .acta()
+        .create_folder(
+            &ws.slug,
+            &project.slug,
+            CreateFolderRequest {
+                name: "Shared Folder".to_string(),
+                parent_folder_id: None,
+            },
+        )
+        .await
+        .expect("create folder");
+    let document = owner
+        .acta()
+        .create_document(
+            &ws.slug,
+            &project.slug,
+            CreateDocumentRequest {
+                title: "Shared Document".to_string(),
+                folder_id: Some(folder.id),
+                content: None,
+            },
+        )
+        .await
+        .expect("create document");
+    let board = owner
+        .acta()
+        .create_board(
+            &ws.slug,
+            &project.slug,
+            CreateBoardRequest {
+                name: "Shared Board".to_string(),
+                folder_id: Some(folder.id),
+            },
+        )
+        .await
+        .expect("create board");
+    let (admin, admin_user) = login_user(&server, &db, "v2-share-admin").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, admin_user.id.0, "admin")
+        .await
+        .expect("add admin member");
+
+    let targets = [
+        workspace_target(ws.id),
+        project_target(project.id),
+        format!("acta::folder::{}", folder.id),
+        format!("acta::document::{}", document.id),
+        format!("acta::board::{}", board.id),
+    ];
+    for client in [&owner, &admin] {
+        for target in &targets {
+            for role in ["viewer", "editor", "admin"] {
+                client
+                    .custos()
+                    .create_grant_v2(v2_builtin_grant(target, role))
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("sharing {target} with {role} failed: {error:?}")
+                    });
+            }
+        }
+    }
+
+    let shared = owner
+        .custos()
+        .create_grant_v2(v2_builtin_grant(&workspace_target(ws.id), "editor"))
+        .await
+        .expect("owner share to revoke");
+    admin
+        .custos()
+        .delete_grant_v2(shared.id)
+        .await
+        .expect("an admin can revoke a grant on the workspace");
+
+    let (member_client, member) = login_user(&server, &db, "v2-share-member").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, member.id.0, "member")
+        .await
+        .expect("add member");
+    assert_eq!(
+        expect_forbidden(
+            member_client
+                .custos()
+                .create_grant_v2(v2_builtin_grant(&workspace_target(ws.id), "admin"))
+                .await
+        ),
+        403
+    );
+
+    let (editor_client, editor) = login_user(&server, &db, "v2-share-editor").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, editor.id.0, "member")
+        .await
+        .expect("add editor member");
+    owner
+        .custos()
+        .create_workspace_grant(&ws.slug, user_grant_req(editor.id.0, "editor"))
+        .await
+        .expect("share editor role");
+    assert_eq!(
+        expect_forbidden(
+            editor_client
+                .custos()
+                .create_grant_v2(v2_builtin_grant(&workspace_target(ws.id), "admin"))
+                .await
+        ),
+        403
+    );
+
+    let (other, _) = login_user(&server, &db, "v2-share-other").await;
+    let other_ws = other
+        .acta()
+        .create_workspace("V2 Other")
+        .await
+        .expect("other workspace");
+    for client in [&owner, &admin] {
+        assert_eq!(
+            expect_forbidden(
+                client
+                    .custos()
+                    .create_grant_v2(v2_builtin_grant(&workspace_target(other_ws.id), "admin"))
+                    .await
+            ),
+            403
+        );
+    }
+
+    let group_a = owner
+        .custos()
+        .create_group(
+            &ws.slug,
+            CreateGroupRequest {
+                name: "Workspace A Group".to_string(),
+            },
+        )
+        .await
+        .expect("group in workspace A");
+    let group_b = other
+        .custos()
+        .create_group(
+            &other_ws.slug,
+            CreateGroupRequest {
+                name: "Workspace B Group".to_string(),
+            },
+        )
+        .await
+        .expect("group in workspace B");
+    for target in [
+        format!("custos::group::{}", group_b.id),
+        format!("custos::group::{}", group_a.id),
+        "custos::platform::atlas".to_string(),
+    ] {
+        for client in [&owner, &admin] {
+            assert_eq!(
+                expect_forbidden(
+                    client
+                        .custos()
+                        .create_grant_v2(v2_actions_grant(&target, &GROUP_ACTIONS))
+                        .await
+                ),
+                403,
+                "no group authority on {target}"
+            );
+        }
+    }
+
+    let owner_role_id = owner_role(&db).await.expect("owner role").id;
+    assert_eq!(
+        expect_forbidden(
+            admin
+                .custos()
+                .create_grant_v2(CreateGrantV2Request {
+                    subject: SubjectDto::Principal {
+                        id: uuid::Uuid::now_v7(),
+                    },
+                    target: TargetDto::Ref {
+                        value: workspace_target(ws.id),
+                    },
+                    authority: AuthorityDto::Custom {
+                        role_id: owner_role_id,
+                    },
+                })
+                .await
+        ),
+        403
+    );
+
+    let personal = owner
+        .custos()
+        .create_personal_api_key(CreatePersonalApiKeyRequest {
+            name: "v2-share-personal".to_string(),
+            r#type: None,
+            expires_at: None,
+            initial_grant: None,
+            scopes: None,
+        })
+        .await
+        .expect("personal key");
+    grant_all_scopes(&db, personal.id).await;
+    let personal_client =
+        atlas_client::AtlasClient::new(server.base_url().to_string()).with_token(personal.secret);
+    assert_eq!(
+        expect_forbidden(
+            personal_client
+                .custos()
+                .create_grant_v2(v2_builtin_grant(&workspace_target(ws.id), "viewer"))
+                .await
+        ),
+        403
+    );
+
+    let agent = owner
+        .custos()
+        .create_agent(CreateAgentRequest {
+            display_name: "v2-share-agent".to_string(),
+        })
+        .await
+        .expect("agent");
+    let agent_key = owner
+        .custos()
+        .create_agent_api_key(CreateAgentApiKeyRequest {
+            agent_id: agent.id,
+            name: "v2-share-agent-key".to_string(),
+            r#type: None,
+            expires_at: None,
+            initial_grant: None,
+            scopes: None,
+        })
+        .await
+        .expect("agent key");
+    grant_all_scopes(&db, agent_key.id).await;
+    let agent_client =
+        atlas_client::AtlasClient::new(server.base_url().to_string()).with_token(agent_key.secret);
+    assert_eq!(
+        expect_forbidden(
+            agent_client
+                .custos()
+                .create_grant_v2(v2_builtin_grant(&workspace_target(ws.id), "viewer"))
+                .await
+        ),
+        403
+    );
+
+    db.teardown().await;
+}
+
+#[test]
+fn api_key_ceilings_lack_every_sharing_action() {
+    let ceiling = atlas_server::authz::v2_ceiling::api_key_ceiling(&Capability::ALL);
+
+    for raw in SHARING_CUSTOS_ACTIONS {
+        let action: ActionId = raw.parse().expect("valid action id");
+        assert!(!ceiling.permits(&action), "a key must lack {raw}");
+    }
+}
+
+/// The audit-only delegation check no longer counts an owner or admin sharing
+/// within its own authority as a would-be refusal.
+#[tokio::test]
+async fn legitimate_shares_by_owners_and_admins_are_not_counted_as_would_refuse() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let server = TestServer::spawn_with_state(state).await;
+    let (owner, _) = login_user(&server, &db, "metric-share-owner").await;
+    let ws = owner
+        .acta()
+        .create_workspace("Metric Sharing")
+        .await
+        .expect("create workspace");
+    let project = owner
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "Metric Project".to_string(),
+                slug: "metric-project".to_string(),
+                task_prefix: "MTR".to_string(),
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("create project");
+    let (_, sharee) = login_user(&server, &db, "metric-sharee").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, sharee.id.0, "member")
+        .await
+        .expect("add sharee member");
+    let (admin, admin_user) = login_user(&server, &db, "metric-admin").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, admin_user.id.0, "admin")
+        .await
+        .expect("add admin");
+
+    owner
+        .custos()
+        .create_workspace_grant(&ws.slug, user_grant_req(sharee.id.0, "viewer"))
+        .await
+        .expect("owner workspace share");
+    owner
+        .custos()
+        .create_project_grant(
+            &ws.slug,
+            &project.slug,
+            user_grant_req(sharee.id.0, "editor"),
+        )
+        .await
+        .expect("owner project share");
+    admin
+        .custos()
+        .create_workspace_grant(&ws.slug, user_grant_req(sharee.id.0, "viewer"))
+        .await
+        .expect("admin workspace share");
+    admin
+        .custos()
+        .create_project_grant(
+            &ws.slug,
+            &project.slug,
+            user_grant_req(sharee.id.0, "editor"),
+        )
+        .await
+        .expect("admin project share");
+    owner
+        .custos()
+        .create_workspace_grant(&ws.slug, user_grant_req(sharee.id.0, "admin"))
+        .await
+        .expect("owner admin-role workspace share");
+    admin
+        .custos()
+        .create_project_grant(
+            &ws.slug,
+            &project.slug,
+            user_grant_req(sharee.id.0, "admin"),
+        )
+        .await
+        .expect("admin admin-role project share");
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let rendered = metrics.render();
+    for operation in ["create_workspace_grant", "create_project_grant"] {
+        for reason in ["missing_grant_create", "beyond_authority"] {
+            let counted =
+                format!("{WOULD_REFUSE_TOTAL}{{operation=\"{operation}\",reason=\"{reason}\"}}");
+            assert!(
+                !rendered.contains(&counted),
+                "legitimate sharing must not be counted: {counted}\n{rendered}"
+            );
+        }
+    }
 
     db.teardown().await;
 }

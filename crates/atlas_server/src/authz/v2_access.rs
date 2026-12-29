@@ -48,7 +48,7 @@ use atlas_custos::entities::authorization::{
 };
 use atlas_custos::entities::permissions::ResourceRole;
 use atlas_custos::entities::principals::PrincipalKind;
-use atlas_custos::eval::{DelegationRefused, can_delegate};
+use atlas_custos::eval::{DelegationRefused, SHARING_CUSTOS_ACTIONS, can_delegate};
 use atlas_custos::ids::PrincipalId;
 use atlas_custos::ports::principals::PrincipalRepo;
 use atlas_custos_postgres::repos::authorization::{PgGrantV2Repo, PgRoleRepo};
@@ -71,13 +71,14 @@ use crate::{
 pub const MEMBERSHIP_ROLE_PREFIX: &str = "acta:workspace-";
 
 /// The custom role every workspace owner is granted on the workspace
-/// (Custos D1): admin@1's Acta actions plus transfer and delete.
-pub const OWNER_ROLE_NAME: &str = "acta:workspace-owner";
+/// (Custos D1): admin@1's Acta actions, the seven sharing Custos actions,
+/// transfer and delete.
+pub use atlas_custos::eval::{
+    WORKSPACE_ADMIN_ROLE as ADMIN_ROLE_NAME, WORKSPACE_OWNER_ROLE as OWNER_ROLE_NAME,
+};
 
-/// The custom role every workspace admin is granted on the workspace:
-/// admin@1's Acta actions. A custom role rather than `admin@1`, so an admin
-/// membership and a built-in share on the workspace never share a row.
-pub const ADMIN_ROLE_NAME: &str = "acta:workspace-admin";
+/// The owner-only Acta actions of `acta:workspace-owner`.
+const OWNER_ONLY_ACTIONS: [&str; 2] = ["acta::workspace::transfer", "acta::workspace::delete"];
 
 /// Counter of V2 delegation checks that would have refused a V1-valid
 /// write, labelled `operation` and `reason`.
@@ -134,24 +135,98 @@ pub fn visibility_authority(visibility: &Visibility) -> Option<GrantAuthority> {
     }
 }
 
-/// The actions of `acta:workspace-admin`: admin@1's Acta actions (never
-/// Custos actions, GRANT-5), sorted and deduplicated.
-pub fn admin_role_actions(registry: &Registry) -> Result<Vec<ActionId>, ApiError> {
+/// The original pre-exception actions of `acta:workspace-admin`: admin@1's
+/// Acta actions only, sorted and deduplicated.
+fn legacy_admin_role_actions(registry: &Registry) -> Result<Vec<ActionId>, ApiError> {
     Ok(admin_acta_actions(registry)?.into_iter().collect())
 }
 
-/// The actions of `acta:workspace-owner`: admin@1's Acta actions (never
-/// Custos actions, GRANT-5) plus `workspace::transfer` and
+/// The actions of `acta:workspace-admin`: admin@1's Acta actions plus the
+/// seven sharing Custos actions, sorted and deduplicated.
+pub fn admin_role_actions(registry: &Registry) -> Result<Vec<ActionId>, ApiError> {
+    let mut actions = admin_acta_actions(registry)?;
+    insert_actions(&mut actions, &SHARING_CUSTOS_ACTIONS)?;
+
+    Ok(actions.into_iter().collect())
+}
+
+/// The original pre-exception actions of `acta:workspace-owner`: admin@1's
+/// Acta actions plus `workspace::transfer` and `workspace::delete`, sorted
+/// and deduplicated.
+fn legacy_owner_role_actions(registry: &Registry) -> Result<Vec<ActionId>, ApiError> {
+    let mut actions = admin_acta_actions(registry)?;
+    insert_actions(&mut actions, &OWNER_ONLY_ACTIONS)?;
+
+    Ok(actions.into_iter().collect())
+}
+
+/// The actions of `acta:workspace-owner`: admin@1's Acta actions plus the
+/// seven sharing Custos actions, `workspace::transfer` and
 /// `workspace::delete`, sorted and deduplicated.
 pub fn owner_role_actions(registry: &Registry) -> Result<Vec<ActionId>, ApiError> {
     let mut actions = admin_acta_actions(registry)?;
-    for extra in ["acta::workspace::transfer", "acta::workspace::delete"] {
+    insert_actions(&mut actions, &OWNER_ONLY_ACTIONS)?;
+    insert_actions(&mut actions, &SHARING_CUSTOS_ACTIONS)?;
+
+    Ok(actions.into_iter().collect())
+}
+
+fn insert_actions(actions: &mut BTreeSet<ActionId>, extras: &[&str]) -> Result<(), ApiError> {
+    for extra in extras {
         actions.insert(extra.parse().map_err(|_| ApiError::Internal {
             message: format!("`{extra}` is not a valid action id"),
         })?);
     }
 
-    Ok(actions.into_iter().collect())
+    Ok(())
+}
+
+async fn upgrade_role_if_legacy<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+    legacy: &[ActionId],
+    upgraded: Vec<ActionId>,
+) -> Result<(), ApiError> {
+    let Some(role) = PgRoleRepo::find_by_name_in(conn, PRODUCT, name)
+        .await
+        .map_err(ApiError::Domain)?
+    else {
+        return Ok(());
+    };
+
+    if role.actions.as_slice() == legacy {
+        PgRoleRepo::update_in(conn, role.id, None, Some(upgraded))
+            .await
+            .map_err(ApiError::Domain)?;
+    }
+
+    Ok(())
+}
+
+/// Brings role rows written before the seven-action sharing exception up to
+/// date on first use. Only a row whose actions are exactly the ones that were
+/// written then is upgraded; any other row with a similar or reserved name is
+/// left as it is.
+pub async fn upgrade_membership_roles<C: ConnectionTrait>(
+    conn: &C,
+    registry: &Registry,
+) -> Result<(), ApiError> {
+    for (name, legacy, upgraded) in [
+        (
+            ADMIN_ROLE_NAME,
+            legacy_admin_role_actions(registry)?,
+            admin_role_actions(registry)?,
+        ),
+        (
+            OWNER_ROLE_NAME,
+            legacy_owner_role_actions(registry)?,
+            owner_role_actions(registry)?,
+        ),
+    ] {
+        upgrade_role_if_legacy(conn, name, &legacy, upgraded).await?;
+    }
+
+    Ok(())
 }
 
 fn admin_acta_actions(registry: &Registry) -> Result<BTreeSet<ActionId>, ApiError> {
@@ -275,22 +350,16 @@ async fn membership_authority<C: ConnectionTrait>(
 ) -> Result<Option<GrantAuthority>, ApiError> {
     let role = match role {
         MemberRole::Owner => {
-            membership_role(
-                conn,
-                OWNER_ROLE_NAME,
-                owner_role_actions(registry)?,
-                created_by,
-            )
-            .await?
+            let legacy = legacy_owner_role_actions(registry)?;
+            let upgraded = owner_role_actions(registry)?;
+            upgrade_role_if_legacy(conn, OWNER_ROLE_NAME, &legacy, upgraded.clone()).await?;
+            membership_role(conn, OWNER_ROLE_NAME, upgraded, created_by).await?
         }
         MemberRole::Admin => {
-            membership_role(
-                conn,
-                ADMIN_ROLE_NAME,
-                admin_role_actions(registry)?,
-                created_by,
-            )
-            .await?
+            let legacy = legacy_admin_role_actions(registry)?;
+            let upgraded = admin_role_actions(registry)?;
+            upgrade_role_if_legacy(conn, ADMIN_ROLE_NAME, &legacy, upgraded.clone()).await?;
+            membership_role(conn, ADMIN_ROLE_NAME, upgraded, created_by).await?
         }
         MemberRole::Member => return Ok(None),
     };
@@ -622,6 +691,7 @@ async fn would_refuse(
     })
     .await?;
 
+    upgrade_membership_roles(&*state.db, &state.registry).await?;
     let effective = state
         .authorization
         .effective_actions(&actor, target)
@@ -729,16 +799,43 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn the_owner_role_is_admin_plus_transfer_and_delete_without_custos_actions() {
-        let registry = atlas_core::registry::build(crate::reg5::reg5_component_entries(
+    const SHARING_ACTIONS: [&str; 7] = [
+        "custos::grant::create",
+        "custos::grant::delete",
+        "custos::group::create",
+        "custos::group::update",
+        "custos::group::delete",
+        "custos::group::add_member",
+        "custos::group::remove_member",
+    ];
+
+    fn expected_sharing_actions() -> BTreeSet<ActionId> {
+        SHARING_ACTIONS
+            .iter()
+            .map(|raw| raw.parse().expect("valid sharing action"))
+            .collect()
+    }
+
+    fn custos_actions(actions: &[ActionId]) -> BTreeSet<ActionId> {
+        actions
+            .iter()
+            .filter(|action| action.product() == "custos")
+            .cloned()
+            .collect()
+    }
+
+    fn registry() -> Registry {
+        atlas_core::registry::build(crate::reg5::reg5_component_entries(
             crate::reg5::StorageBackend::Filesystem,
         ))
-        .expect("REG-5 entries build");
+        .expect("REG-5 entries build")
+    }
 
-        let actions = owner_role_actions(&registry).expect("owner role actions");
+    #[test]
+    fn the_owner_role_is_admin_plus_transfer_delete_and_the_sharing_actions() {
+        let actions = owner_role_actions(&registry()).expect("owner role actions");
 
-        assert!(actions.iter().all(|action| action.product() == "acta"));
+        assert_eq!(custos_actions(&actions), expected_sharing_actions());
         for expected in [
             "acta::workspace::transfer",
             "acta::workspace::delete",
@@ -757,16 +854,12 @@ mod tests {
     }
 
     #[test]
-    fn the_admin_role_is_admin_acta_actions_without_transfer_or_delete() {
-        let registry = atlas_core::registry::build(crate::reg5::reg5_component_entries(
-            crate::reg5::StorageBackend::Filesystem,
-        ))
-        .expect("REG-5 entries build");
-
+    fn the_admin_role_is_admin_acta_actions_and_the_sharing_actions_without_transfer_or_delete() {
+        let registry = registry();
         let admin = admin_role_actions(&registry).expect("admin role actions");
         let owner = owner_role_actions(&registry).expect("owner role actions");
 
-        assert!(admin.iter().all(|action| action.product() == "acta"));
+        assert_eq!(custos_actions(&admin), expected_sharing_actions());
         assert!(
             admin
                 .iter()
@@ -779,5 +872,39 @@ mod tests {
             );
         }
         assert!(admin.iter().all(|action| owner.contains(action)));
+    }
+
+    #[test]
+    fn the_membership_roles_mirror_admin_at_ones_custos_actions() {
+        let registry = registry();
+        let acta = ComponentId::new("acta")
+            .ok()
+            .and_then(|id| registry.get(&id))
+            .expect("acta component");
+        let admin_at_one_custos: BTreeSet<ActionId> = acta
+            .authorization
+            .role_definitions_v2
+            .iter()
+            .find(|role| role.name == "admin" && role.version == 1)
+            .expect("acta declares admin@1")
+            .actions
+            .iter()
+            .filter(|action| action.product() == "custos")
+            .cloned()
+            .collect();
+
+        assert_eq!(
+            admin_at_one_custos,
+            expected_sharing_actions(),
+            "update the membership sharing exception when admin@1 changes"
+        );
+        assert_eq!(
+            custos_actions(&admin_role_actions(&registry).expect("admin role actions")),
+            admin_at_one_custos
+        );
+        assert_eq!(
+            custos_actions(&owner_role_actions(&registry).expect("owner role actions")),
+            admin_at_one_custos
+        );
     }
 }

@@ -32,8 +32,9 @@
 //!   declares V2 resource kinds: Custos and Acta do, so their targets,
 //!   actions and Acta's versioned built-in roles validate here, while a
 //!   product without a published catalog answers 422. Custom roles may
-//!   never carry Custos actions (GRANT-5), so the only usable authority on
-//!   a Custos target is an explicit action set.
+//!   never carry Custos actions (GRANT-5) except the seven sharing actions
+//!   on the two reserved workspace membership roles, so elsewhere the only
+//!   usable authority on a Custos target is an explicit action set.
 //! - **Every mutation writes its audit row in the same transaction** as the
 //!   row it changes (CUSTOS-DB-1).
 
@@ -74,7 +75,7 @@ use atlas_custos_postgres::repos::security_audit::PgSecurityAuditRepo;
 
 use crate::{
     auth::middleware::Principal as AuthPrincipal,
-    authz::v2_access::MEMBERSHIP_ROLE_PREFIX,
+    authz::v2_access::{MEMBERSHIP_ROLE_PREFIX, upgrade_membership_roles},
     authz::v2_caller::{Caller, actor_of, caller, unavailable},
     authz::v2_service::{product_specs, resolve_grant_actions, validation_catalog},
     config::DenyModeConfig,
@@ -278,16 +279,22 @@ impl Validation {
     }
 
     /// A custom role of `product`: the product has published its catalog,
-    /// every action is declared there, none is a Custos action, and they all
-    /// belong to `product`.
-    fn validate_custom_role(&self, product: &str, actions: &[ActionId]) -> Result<(), ApiError> {
+    /// every action is declared there, none is a Custos action outside the
+    /// reserved workspace-membership exception, and they all belong to
+    /// `product`.
+    fn validate_custom_role(
+        &self,
+        product: &str,
+        name: &str,
+        actions: &[ActionId],
+    ) -> Result<(), ApiError> {
         if !self.published.contains(product) {
             return Err(Self::not_published(product));
         }
 
         let role = self
             .catalog
-            .custom_role(actions.iter().cloned())
+            .custom_role(product, name, actions.iter().cloned())
             .map_err(Self::catalog_error)?;
 
         match role.actions().product() {
@@ -700,6 +707,7 @@ async fn authorize_creation(
         .await?);
     };
 
+    upgrade_membership_roles(&*state.db, &state.registry).await?;
     let effective = state
         .authorization
         .effective_actions(actor, target)
@@ -752,6 +760,7 @@ async fn authorize_revocation(
         .await?);
     };
 
+    upgrade_membership_roles(&*state.db, &state.registry).await?;
     let effective = state
         .authorization
         .effective_actions(actor, target)
@@ -803,6 +812,7 @@ pub(crate) async fn list_roles(
     Query(query): Query<ProductQuery>,
 ) -> Result<Json<Vec<RoleDto>>, ApiError> {
     platform_admin(&state, principal).await?;
+    upgrade_membership_roles(&*state.db, &state.registry).await?;
 
     let roles = PgRoleRepo::list_by_product_in(&*state.db, &query.product)
         .await
@@ -834,7 +844,7 @@ pub(crate) async fn create_role(
 
     let name = role_name(&body.name)?;
     let actions = parse_actions(&body.actions)?;
-    Validation::new(&state.registry)?.validate_custom_role(&body.product, &actions)?;
+    Validation::new(&state.registry)?.validate_custom_role(&body.product, &name, &actions)?;
 
     let txn = begin(&state).await?;
     let role = PgRoleRepo::create_in(
@@ -893,13 +903,17 @@ pub(crate) async fn update_role(
         .map_err(ApiError::Domain)?
         .ok_or(ApiError::NotFound)?;
 
-    let name = body.name.as_deref().map(role_name).transpose()?;
-    if name.is_some() && is_membership_role(&existing.name) {
+    if is_membership_role(&existing.name) {
         return Err(reserved_role_name());
     }
+    let name = body.name.as_deref().map(role_name).transpose()?;
     let actions = body.actions.as_deref().map(parse_actions).transpose()?;
     if let Some(actions) = &actions {
-        Validation::new(&state.registry)?.validate_custom_role(&existing.product, actions)?;
+        Validation::new(&state.registry)?.validate_custom_role(
+            &existing.product,
+            &existing.name,
+            actions,
+        )?;
     }
 
     let txn = begin(&state).await?;
@@ -948,6 +962,9 @@ pub(crate) async fn delete_role(
         .await
         .map_err(ApiError::Domain)?
         .ok_or(ApiError::NotFound)?;
+    if is_membership_role(&role.name) {
+        return Err(reserved_role_name());
+    }
     if !PgRoleRepo::delete_in(&txn, role_id)
         .await
         .map_err(ApiError::Domain)?

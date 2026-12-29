@@ -24,6 +24,15 @@ use chrono::Utc;
 use support::{CUSTOS_READ, READ, UPDATE, action, actions, catalog};
 
 const GRANT_CREATE: &str = "custos::grant::create";
+const SHARING_ACTIONS: [&str; 7] = [
+    "custos::grant::create",
+    "custos::grant::delete",
+    "custos::group::create",
+    "custos::group::update",
+    "custos::group::delete",
+    "custos::group::add_member",
+    "custos::group::remove_member",
+];
 
 fn subjects() -> Vec<SubjectRecord> {
     vec![
@@ -61,10 +70,14 @@ fn stored_grant(
 }
 
 fn stored_role(granted: &[&str]) -> CustomRole {
+    stored_role_named("acta", "reviewer", granted)
+}
+
+fn stored_role_named(product: &str, name: &str, granted: &[&str]) -> CustomRole {
     CustomRole {
         id: RoleId::new(),
-        product: "acta".to_string(),
-        name: "reviewer".to_string(),
+        product: product.to_string(),
+        name: name.to_string(),
         actions: granted.iter().map(|raw| action(raw)).collect(),
         created_by: PrincipalId::new(),
         created_at: Utc::now(),
@@ -251,6 +264,88 @@ fn a_custom_role_authority_without_its_row_or_with_custos_actions_is_rejected() 
             action: action(GRANT_CREATE)
         })
     );
+}
+
+#[test]
+fn the_reserved_workspace_roles_may_carry_the_seven_sharing_actions() {
+    let catalog = catalog();
+
+    for name in ["acta:workspace-owner", "acta:workspace-admin"] {
+        let mut granted = vec![READ];
+        granted.extend(SHARING_ACTIONS);
+        let role = stored_role_named("acta", name, &granted);
+        let record = stored_grant(
+            subjects().remove(0),
+            TargetRecord::Ref("acta::workspace::w1".parse().unwrap()),
+            GrantAuthority::CustomRole(role.id),
+        );
+
+        let spec = grant_spec(&record, &catalog, std::slice::from_ref(&role))
+            .unwrap_or_else(|error| panic!("{name} must resolve: {error}"));
+        let grant = catalog.resolve_grant(spec).unwrap();
+
+        for sharing in SHARING_ACTIONS {
+            assert!(
+                grant.actions().contains(&action(sharing)),
+                "{name}: {sharing}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_exception_is_narrow_to_the_two_reserved_names_and_seven_actions() {
+    let catalog = catalog();
+    let cases = [
+        ("acta", "reviewer", &[READ, GRANT_CREATE][..], GRANT_CREATE),
+        (
+            "acta",
+            "reviewer",
+            &[READ, "custos::group::add_member"][..],
+            "custos::group::add_member",
+        ),
+        (
+            "acta",
+            "acta:workspace-anything",
+            &[READ, GRANT_CREATE][..],
+            GRANT_CREATE,
+        ),
+        (
+            "acta",
+            "acta:workspace-owner",
+            &[GRANT_CREATE, "custos::platform::administer"][..],
+            "custos::platform::administer",
+        ),
+        (
+            "acta",
+            "acta:workspace-admin",
+            &[GRANT_CREATE, "custos::grant::read"][..],
+            "custos::grant::read",
+        ),
+        (
+            "virtus",
+            "acta:workspace-owner",
+            &[READ, GRANT_CREATE][..],
+            GRANT_CREATE,
+        ),
+    ];
+
+    for (product, name, actions, offending) in cases {
+        let role = stored_role_named(product, name, actions);
+        let record = stored_grant(
+            subjects().remove(0),
+            TargetRecord::Ref("acta::workspace::w1".parse().unwrap()),
+            GrantAuthority::CustomRole(role.id),
+        );
+
+        assert_eq!(
+            grant_spec(&record, &catalog, std::slice::from_ref(&role)),
+            Err(CatalogError::CustosActionInCustomRole {
+                action: action(offending),
+            }),
+            "{product}/{name}"
+        );
+    }
 }
 
 #[test]
