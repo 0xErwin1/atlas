@@ -317,11 +317,7 @@ async fn acta_target_scope(
             let root = path.root();
 
             if path.product() == ACTA_PRODUCT && root.kind() == "workspace" {
-                let id = root
-                    .id()
-                    .parse::<uuid::Uuid>()
-                    .map_err(|_| invalid("the Acta target workspace id is not a canonical UUID"))?;
-                let workspace = WorkspaceId(id);
+                let workspace = canonical_workspace(root.id())?;
                 ensure_workspace_live(state, workspace).await?;
                 return Ok(ActaTargetScope::Confined(workspace));
             }
@@ -332,11 +328,7 @@ async fn acta_target_scope(
             if let Some(SelectorSegment::Literal(segment)) = selector.segments().first()
                 && segment.kind() == "workspace"
             {
-                let id = segment
-                    .id()
-                    .parse::<uuid::Uuid>()
-                    .map_err(|_| invalid("the Acta target workspace id is not a canonical UUID"))?;
-                let workspace = WorkspaceId(id);
+                let workspace = canonical_workspace(segment.id())?;
                 ensure_workspace_live(state, workspace).await?;
                 return Ok(ActaTargetScope::Confined(workspace));
             }
@@ -344,6 +336,14 @@ async fn acta_target_scope(
             Ok(ActaTargetScope::Spanning)
         }
     }
+}
+
+/// The workspace a path or selector names. Another spelling of the id would be
+/// stored as a target that matches nothing.
+fn canonical_workspace(id: &str) -> Result<WorkspaceId, ApiError> {
+    atlas_core::ids::canonical_uuid(id)
+        .map(WorkspaceId)
+        .ok_or_else(|| invalid("the Acta target workspace id is not a canonical UUID"))
 }
 
 async fn acta_resource_facts(
