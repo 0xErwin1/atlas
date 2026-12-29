@@ -32,18 +32,33 @@ use atlas_core::capabilities::{ResourceExistence, ResourceProvider};
 use atlas_core::ids::ResourceRef;
 use atlas_core::registry::Authorization;
 use atlas_core::visibility::ListVisibility;
-use atlas_custos::entities::identity::NewUser;
-use atlas_custos_postgres::repos::identity::{PgUserRepo, UserRepo};
+use atlas_custos::entities::identity::{ApiKeyType, NewApiKey, NewUser};
+use atlas_custos_postgres::repos::identity::{ApiKeyRepo, PgApiKeyRepo, PgUserRepo, UserRepo};
 use atlas_test_db::TestDb;
 use sea_orm::{ConnectionTrait, DatabaseBackend, FromQueryResult, Statement};
 use uuid::Uuid;
 
-const KINDS: [(VisibleKind, &str, &str); 5] = [
+const KINDS: [(VisibleKind, &str, &str); 12] = [
+    (VisibleKind::Workspace, "workspaces", "workspace"),
     (VisibleKind::Project, "projects", "project"),
     (VisibleKind::Folder, "folders", "folder"),
     (VisibleKind::Document, "documents", "document"),
     (VisibleKind::Board, "boards", "board"),
     (VisibleKind::Task, "tasks", "task"),
+    (VisibleKind::Attachment, "attachments", "attachment"),
+    (VisibleKind::SavedSearch, "saved_searches", "saved_search"),
+    (VisibleKind::TaskView, "task_views", "task_view"),
+    (VisibleKind::Webhook, "webhook_subscriptions", "webhook"),
+    (
+        VisibleKind::AutomationRule,
+        "automation_rules",
+        "automation_rule",
+    ),
+    (
+        VisibleKind::IntegrationConfig,
+        "integration_configs",
+        "integration_config",
+    ),
 ];
 
 /// Folders in the deep chain, reaching past the 64-node path bound both
@@ -106,9 +121,17 @@ fn folder_row(id: Uuid, ws: Uuid, project: Option<Uuid>, parent: Option<Uuid>, u
 }
 
 /// A document, a board with one column, a task and its subtask under
-/// `folder` (or at the project root when `folder` is `None`).
+/// `folder` (or at the project root when `folder` is `None`), with comments
+/// and attachments on each of them.
 fn contents(ws: Uuid, project: Uuid, folder: Option<Uuid>, u: Uuid, prefix: &str) -> String {
     let (document, board, column, task, subtask) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    let (doc_comment, task_comment, doc_attachment, task_attachment, comment_attachment) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -131,7 +154,25 @@ fn contents(ws: Uuid, project: Uuid, folder: Option<Uuid>, u: Uuid, prefix: &str
          VALUES ('{task}', '{ws}', '{project}', '{board}', '{column}', NULL, '{prefix}-1', 'Task', \
                  'a0', '{u}', now(), now()), \
                 ('{subtask}', '{ws}', '{project}', '{board}', '{column}', '{task}', '{prefix}-2', \
-                 'Subtask', 'a1', '{u}', now(), now())"
+                 'Subtask', 'a1', '{u}', now(), now()); \
+         INSERT INTO acta.comments (id, workspace_id, document_id, body, created_by_user_id, \
+             created_at, updated_at) \
+         VALUES ('{doc_comment}', '{ws}', '{document}', 'Doc comment', '{u}', now(), now()); \
+         INSERT INTO acta.comments (id, workspace_id, task_id, body, created_by_user_id, \
+             created_at, updated_at) \
+         VALUES ('{task_comment}', '{ws}', '{task}', 'Task comment', '{u}', now(), now()); \
+         INSERT INTO acta.attachments (id, workspace_id, document_id, file_name, content_type, \
+             size_bytes, sha256, created_by_user_id, created_at, updated_at) \
+         VALUES ('{doc_attachment}', '{ws}', '{document}', 'doc.txt', 'text/plain', 1, \
+                 '{prefix}-doc', '{u}', now(), now()); \
+         INSERT INTO acta.attachments (id, workspace_id, task_id, file_name, content_type, \
+             size_bytes, sha256, created_by_user_id, created_at, updated_at) \
+         VALUES ('{task_attachment}', '{ws}', '{task}', 'task.txt', 'text/plain', 1, \
+                 '{prefix}-task', '{u}', now(), now()); \
+         INSERT INTO acta.attachments (id, workspace_id, comment_id, file_name, content_type, \
+             size_bytes, sha256, created_by_user_id, created_at, updated_at) \
+         VALUES ('{comment_attachment}', '{ws}', '{task_comment}', 'comment.txt', 'text/plain', 1, \
+                 '{prefix}-comment', '{u}', now(), now())"
     )
 }
 
@@ -186,6 +227,51 @@ async fn seed(db: &TestDb) -> Seeded {
     for (folder, prefix) in placements {
         exec(db, contents(ws, project, folder, u, prefix)).await;
     }
+
+    let integration_key = PgApiKeyRepo {
+        conn: db.conn().clone(),
+    }
+    .create_for_user(
+        atlas_core::principal::UserId(u),
+        NewApiKey {
+            name: "path-parity-integration".to_string(),
+            token_hash: "path-parity-integration-hash".to_string(),
+            type_: ApiKeyType::Integration,
+            expires_at: None,
+            scopes: Vec::new(),
+        },
+    )
+    .await
+    .expect("seed integration key")
+    .id
+    .0;
+
+    exec(
+        db,
+        format!(
+            "INSERT INTO acta.saved_searches (id, workspace_id, name, query, owner_user_id) \
+             VALUES ('{}', '{ws}', 'Search', 'q', '{u}'); \
+             INSERT INTO acta.task_views (id, workspace_id, name, owner_user_id) \
+             VALUES ('{}', '{ws}', 'View', '{u}'); \
+             INSERT INTO acta.webhook_subscriptions (id, workspace_id, target_url, event_types, \
+                 scope_type, encrypted_secret, secret_nonce, created_by_user_id) \
+             VALUES ('{}', '{ws}', 'https://example.invalid/hook', ARRAY['task.created'], \
+                 'workspace', '\\x00', '\\x00', '{u}'); \
+             INSERT INTO acta.automation_rules (id, workspace_id, name, is_active, trigger_event_type, \
+                 action_type, action_params, created_by_user_id, created_at, updated_at) \
+             VALUES ('{}', '{ws}', 'Rule', true, 'external.github.push', 'create_task', \
+                 '{{}}'::jsonb, '{u}', now(), now()); \
+             INSERT INTO acta.integration_configs (id, workspace_id, integration, encrypted_secret, \
+                 secret_nonce, integration_api_key_id, created_by_user_id) \
+             VALUES ('{}', '{ws}', 'github', '\\x00', '\\x00', '{integration_key}', '{u}')",
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        ),
+    )
+    .await;
 
     Seeded {
         owner: u,

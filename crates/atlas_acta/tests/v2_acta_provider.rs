@@ -18,7 +18,7 @@ use atlas_core::capabilities::{
     CapabilityError, ResourceExistence, ResourceFacts, ResourceProvider, RoleDefinition,
 };
 use atlas_core::error::DomainError;
-use atlas_core::ids::{ResourcePath, ResourceRef};
+use atlas_core::ids::{PrincipalId, PrincipalSetId, ResourcePath, ResourceRef};
 use atlas_core::registry::{Authorization, RoleDeclaration};
 use uuid::Uuid;
 
@@ -533,6 +533,31 @@ async fn workspace_members_are_the_members_set_as_canonical_uuid_text() {
             "{set}"
         );
     }
+}
+
+#[tokio::test]
+async fn member_of_sets_answers_declared_workspace_sets_in_input_order() {
+    let mut store = FakeStore::default();
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    let member = Uuid::now_v7();
+    let actor = PrincipalId::new(&member.hyphenated().to_string()).unwrap();
+    store.members.insert(first, vec![member]);
+    store.members.insert(second, Vec::new());
+    let provider = provider(store);
+    let sets: Vec<PrincipalSetId> = [
+        format!("acta::workspace::{first}::members"),
+        format!("acta::workspace::{second}::members"),
+        format!("acta::workspace::{}::members", Uuid::now_v7()),
+        format!("acta::workspace::{first}::guests"),
+    ]
+    .iter()
+    .map(|raw| raw.parse().unwrap())
+    .collect();
+
+    let answers = provider.member_of_sets(&actor, &sets).await.unwrap();
+
+    assert_eq!(answers, vec![true, false, false, false]);
 }
 
 #[tokio::test]

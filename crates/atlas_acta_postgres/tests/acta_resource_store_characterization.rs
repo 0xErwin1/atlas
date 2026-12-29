@@ -636,3 +636,80 @@ async fn every_path_parent_fallback_resolves_and_a_draft_only_attachment_is_miss
 
     db.teardown().await.expect("teardown");
 }
+
+#[tokio::test]
+async fn member_of_sets_answers_every_set_in_one_statement() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use atlas_core::ids::PrincipalId;
+
+    let db = TestDb::create().await.expect("TestDb::create");
+    let tree = seed_tree(&db, "provider-member-batch").await;
+    let second = Uuid::now_v7();
+    PgWorkspaceRepo {
+        conn: db.conn().clone(),
+    }
+    .create(NewWorkspace {
+        id: WorkspaceId(second),
+        name: "second".to_string(),
+        slug: "provider-member-batch-2".to_string(),
+    })
+    .await
+    .expect("seed second workspace");
+    for workspace in [tree.workspace, second] {
+        exec(
+            &db,
+            format!(
+                "INSERT INTO acta.workspace_memberships \
+                     (id, workspace_id, user_id, role, created_at, updated_at) \
+                 VALUES ('{}', '{workspace}', '{}', 'member', now(), now())",
+                Uuid::now_v7(),
+                tree.user
+            ),
+        )
+        .await;
+    }
+    PgWorkspaceRepo {
+        conn: db.conn().clone(),
+    }
+    .soft_delete(WorkspaceId(second))
+    .await
+    .expect("soft delete second workspace");
+    let unknown = Uuid::now_v7();
+    let sets: Vec<atlas_core::ids::PrincipalSetId> = [
+        format!("acta::workspace::{}::members", tree.workspace),
+        format!("acta::workspace::{second}::members"),
+        format!("acta::workspace::{unknown}::members"),
+        format!("acta::workspace::{}::guests", tree.workspace),
+    ]
+    .iter()
+    .map(|raw| raw.parse().unwrap())
+    .collect();
+    let actor = PrincipalId::new(&tree.user.hyphenated().to_string()).unwrap();
+
+    let mut measured = db.conn().clone();
+    let statements = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&statements);
+    measured.set_metric_callback(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    let provider = ActaResourceProvider::new(
+        PgActaResourceStore { conn: measured },
+        &Authorization {
+            resource_kinds: vec!["document".to_string()],
+            actions: Vec::new(),
+            role_definitions: Vec::new(),
+            role_definitions_v2: Vec::new(),
+            principal_sets: vec![MEMBERS_SET.to_string()],
+            provider: true,
+        },
+    );
+
+    let answers = provider.member_of_sets(&actor, &sets).await.unwrap();
+
+    assert_eq!(answers, vec![true, false, false, false]);
+    assert_eq!(statements.load(Ordering::SeqCst), 1);
+
+    db.teardown().await.expect("teardown");
+}
