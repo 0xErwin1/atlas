@@ -49,6 +49,7 @@ struct GrantRow {
     id: uuid::Uuid,
     subject_kind: String,
     subject_principal_id: Option<uuid::Uuid>,
+    subject_group_id: Option<uuid::Uuid>,
     subject_principal_set: Option<String>,
     authority_kind: String,
     role_name: Option<String>,
@@ -80,8 +81,8 @@ struct OwnerRow {
 async fn grants_on(db: &TestDb, target: &str) -> Vec<GrantRow> {
     GrantRow::find_by_statement(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "SELECT id, subject_kind, subject_principal_id, subject_principal_set, authority_kind, \
-         role_name, role_version, role_id, created_by \
+        "SELECT id, subject_kind, subject_principal_id, subject_group_id, subject_principal_set, \
+         authority_kind, role_name, role_version, role_id, created_by \
          FROM custos.grants_v2 WHERE target = $1 ORDER BY created_at ASC, id ASC",
         [target.into()],
     ))
@@ -1150,6 +1151,19 @@ fn v2_builtin_grant(target: &str, role: &str) -> CreateGrantV2Request {
     }
 }
 
+fn v2_builtin_grant_to(target: &str, subject: uuid::Uuid, role: &str) -> CreateGrantV2Request {
+    CreateGrantV2Request {
+        subject: SubjectDto::Principal { id: subject },
+        target: TargetDto::Ref {
+            value: target.to_string(),
+        },
+        authority: AuthorityDto::Builtin {
+            name: role.to_string(),
+            version: 1,
+        },
+    }
+}
+
 fn v2_actions_grant(target: &str, actions: &[&str]) -> CreateGrantV2Request {
     CreateGrantV2Request {
         subject: SubjectDto::Principal {
@@ -1214,7 +1228,7 @@ fn acta_only_actions(role: &RoleRow) -> Vec<String> {
 async fn original_membership_role_rows_are_upgraded_by_startup_not_by_routes() {
     let db = TestDb::create().await.expect("TestDb::create");
     let server = TestServer::spawn(&db).await;
-    let (client, _) = login_user(&server, &db, "legacy-owner").await;
+    let (client, owner_user) = login_user(&server, &db, "legacy-owner").await;
     let ws = client
         .acta()
         .create_workspace("Legacy Rows")
@@ -1291,7 +1305,11 @@ async fn original_membership_role_rows_are_upgraded_by_startup_not_by_routes() {
 
     client
         .custos()
-        .create_grant_v2(v2_builtin_grant(&workspace_target(ws.id), "viewer"))
+        .create_grant_v2(v2_builtin_grant_to(
+            &workspace_target(ws.id),
+            owner_user.id.0,
+            "viewer",
+        ))
         .await
         .expect("after startup the owner can share");
 
@@ -1368,7 +1386,11 @@ async fn a_reserved_role_with_an_eighth_custos_action_fails_closed_for_its_holde
 
     admin_client
         .custos()
-        .create_grant_v2(v2_builtin_grant(&workspace_target(ws.id), "viewer"))
+        .create_grant_v2(v2_builtin_grant_to(
+            &workspace_target(ws.id),
+            admin.id.0,
+            "viewer",
+        ))
         .await
         .expect("the admin's V2 sharing still works");
 
@@ -1571,10 +1593,11 @@ async fn membership_role_grants_are_refused_on_create_and_revoke_for_every_calle
         })
         .await
         .expect("an ordinary custom role with a similar name is created");
+    let member_subject = SubjectDto::Principal { id: member.id.0 };
     let ordinary_grant = platform_admin
         .custos()
         .create_grant_v2(CreateGrantV2Request {
-            subject: reserved_subject,
+            subject: member_subject.clone(),
             target: TargetDto::Ref {
                 value: target.clone(),
             },
@@ -1592,7 +1615,7 @@ async fn membership_role_grants_are_refused_on_create_and_revoke_for_every_calle
 
     let share = platform_admin
         .custos()
-        .create_grant_v2(v2_builtin_grant(&target, "viewer"))
+        .create_grant_v2(v2_builtin_grant_to(&target, member.id.0, "viewer"))
         .await
         .expect("a built-in workspace share still works");
     platform_admin
@@ -1863,6 +1886,12 @@ async fn owners_and_admins_share_through_v2_grants_within_their_authority() {
         .add_member(&ws.slug, admin_user.id.0, "admin")
         .await
         .expect("add admin member");
+    let (_, recipient) = login_user(&server, &db, "v2-share-recipient").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, recipient.id.0, "member")
+        .await
+        .expect("add recipient member");
 
     let targets = [
         workspace_target(ws.id),
@@ -1876,7 +1905,7 @@ async fn owners_and_admins_share_through_v2_grants_within_their_authority() {
             for role in ["viewer", "editor", "admin"] {
                 client
                     .custos()
-                    .create_grant_v2(v2_builtin_grant(target, role))
+                    .create_grant_v2(v2_builtin_grant_to(target, recipient.id.0, role))
                     .await
                     .unwrap_or_else(|error| {
                         panic!("sharing {target} with {role} failed: {error:?}")
@@ -1887,7 +1916,11 @@ async fn owners_and_admins_share_through_v2_grants_within_their_authority() {
 
     let shared = owner
         .custos()
-        .create_grant_v2(v2_builtin_grant(&workspace_target(ws.id), "editor"))
+        .create_grant_v2(v2_builtin_grant_to(
+            &workspace_target(ws.id),
+            recipient.id.0,
+            "editor",
+        ))
         .await
         .expect("owner share to revoke");
     admin
@@ -2753,6 +2786,1277 @@ async fn an_unauthorized_membership_role_grant_is_an_audited_403() {
         );
     }
     assert_eq!(grants_on(&db, &target).await, before);
+
+    db.teardown().await;
+}
+
+fn recipient_grant_request(
+    target: &str,
+    subject: SubjectDto,
+    authority: AuthorityDto,
+) -> CreateGrantV2Request {
+    CreateGrantV2Request {
+        subject,
+        target: TargetDto::Ref {
+            value: target.to_string(),
+        },
+        authority,
+    }
+}
+
+fn grant_request_for_target(
+    target: TargetDto,
+    subject: SubjectDto,
+    authority: AuthorityDto,
+) -> CreateGrantV2Request {
+    CreateGrantV2Request {
+        subject,
+        target,
+        authority,
+    }
+}
+
+fn group_grant_req(group_id: uuid::Uuid, role: &str) -> CreateGrantRequest {
+    CreateGrantRequest {
+        principal: GrantPrincipal {
+            r#type: "group".to_string(),
+            id: group_id,
+        },
+        role: role.to_string(),
+    }
+}
+
+fn assert_grant_refused(
+    result: Result<atlas_api::dtos::authorization::GrantV2Dto, atlas_client::ClientError>,
+    status: u16,
+    expected_detail: &str,
+    context: &str,
+) {
+    let problem = problem_of(result.expect_err(context));
+    assert_eq!(problem.status, status, "{context}: {problem:?}");
+    let detail = problem.detail.unwrap_or_default();
+    assert!(
+        detail.contains(expected_detail),
+        "{context}: expected `{expected_detail}` in `{detail}`"
+    );
+}
+
+async fn recipient_targets(
+    owner: &atlas_client::AtlasClient,
+    ws_id: uuid::Uuid,
+    ws_slug: &str,
+    project_slug: &str,
+) -> Vec<String> {
+    let project = owner
+        .acta()
+        .create_project(
+            ws_slug,
+            CreateProjectRequest {
+                name: "Recipient Project".to_string(),
+                slug: project_slug.to_string(),
+                task_prefix: "RCP".to_string(),
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("create project");
+    let document = owner
+        .acta()
+        .create_document(
+            ws_slug,
+            project_slug,
+            CreateDocumentRequest {
+                title: "Recipient Document".to_string(),
+                folder_id: None,
+                content: None,
+            },
+        )
+        .await
+        .expect("create document");
+    let board = owner
+        .acta()
+        .create_board(
+            ws_slug,
+            project_slug,
+            CreateBoardRequest {
+                name: "Recipient Board".to_string(),
+                folder_id: None,
+            },
+        )
+        .await
+        .expect("create board");
+
+    vec![
+        workspace_target(ws_id),
+        project_target(project.id),
+        format!("acta::document::{}", document.id),
+        format!("acta::board::{}", board.id),
+    ]
+}
+
+fn agent_admin_message() -> &'static str {
+    "Agents and scripts cannot be granted the Admin role."
+}
+
+#[tokio::test]
+async fn acta_grants_refuse_admin_for_agents_by_every_authority_and_caller() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, _) = login_user(&server, &db, "agent-admin-owner").await;
+    let ws = owner
+        .acta()
+        .create_workspace("Agent Admin Recipients")
+        .await
+        .expect("create workspace");
+    let targets = recipient_targets(&owner, ws.id, &ws.slug, "agent-admin-proj").await;
+    let (admin_client, admin_user) = login_user(&server, &db, "agent-admin-admin").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, admin_user.id.0, "admin")
+        .await
+        .expect("add admin");
+    let (platform_admin, _) = support::login_system_admin(&server, &db).await;
+    let (agent_id, agent_key_id) = agent_key(&owner, "recipient-agent-admin").await;
+    let admin_role = platform_admin
+        .custos()
+        .create_role(CreateRoleRequest {
+            product: "acta".to_string(),
+            name: "recipient-admin-role".to_string(),
+            actions: vec![
+                "acta::document::read".to_string(),
+                "acta::workspace::update".to_string(),
+            ],
+        })
+        .await
+        .expect("create admin-like custom role");
+    let viewer_role = platform_admin
+        .custos()
+        .create_role(CreateRoleRequest {
+            product: "acta".to_string(),
+            name: "recipient-viewer-role".to_string(),
+            actions: vec!["acta::document::read".to_string()],
+        })
+        .await
+        .expect("create viewer-like custom role");
+    let agent_subject = SubjectDto::Principal { id: agent_id };
+
+    for (caller, caller_name) in [
+        (&owner, "owner"),
+        (&admin_client, "admin"),
+        (&platform_admin, "platform admin"),
+    ] {
+        for target in &targets {
+            for (authority_name, authority) in [
+                (
+                    "built-in admin",
+                    AuthorityDto::Builtin {
+                        name: "admin".to_string(),
+                        version: 1,
+                    },
+                ),
+                (
+                    "admin custom role",
+                    AuthorityDto::Custom {
+                        role_id: admin_role.id,
+                    },
+                ),
+                (
+                    "explicit admin action",
+                    AuthorityDto::Actions {
+                        actions: vec!["acta::workspace::update".to_string()],
+                    },
+                ),
+            ] {
+                let context = format!("{caller_name} {authority_name} to agent on {target}");
+                assert_grant_refused(
+                    caller
+                        .custos()
+                        .create_grant_v2(recipient_grant_request(
+                            target,
+                            agent_subject.clone(),
+                            authority,
+                        ))
+                        .await,
+                    403,
+                    agent_admin_message(),
+                    &context,
+                );
+            }
+            for (role_name, authority) in [
+                (
+                    "built-in viewer",
+                    AuthorityDto::Builtin {
+                        name: "viewer".to_string(),
+                        version: 1,
+                    },
+                ),
+                (
+                    "built-in editor",
+                    AuthorityDto::Builtin {
+                        name: "editor".to_string(),
+                        version: 1,
+                    },
+                ),
+                (
+                    "viewer custom role",
+                    AuthorityDto::Custom {
+                        role_id: viewer_role.id,
+                    },
+                ),
+                (
+                    "explicit viewer action",
+                    AuthorityDto::Actions {
+                        actions: vec!["acta::document::read".to_string()],
+                    },
+                ),
+            ] {
+                let context = format!("{caller_name} {role_name} to agent on {target}");
+                caller
+                    .custos()
+                    .create_grant_v2(recipient_grant_request(
+                        target,
+                        agent_subject.clone(),
+                        authority,
+                    ))
+                    .await
+                    .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+            }
+        }
+    }
+
+    for (role, expected_status) in [("admin", 403), ("viewer", 201), ("editor", 201)] {
+        let result = owner
+            .custos()
+            .create_workspace_grant(&ws.slug, key_grant_req(agent_key_id, role))
+            .await;
+        match (result, expected_status) {
+            (Err(error), 403) => {
+                let problem = problem_of(error);
+                assert_eq!(problem.status, 403);
+                assert_eq!(
+                    problem.detail.unwrap_or_default(),
+                    agent_admin_message(),
+                    "V1 and V2 refuse admin for the same agent"
+                );
+            }
+            (Ok(_), 201) => {}
+            (other, _) => panic!("V1 {role} to agent answered unexpectedly: {other:?}"),
+        }
+    }
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn acta_grants_check_recipient_workspace_membership_for_every_caller_and_target() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, _) = login_user(&server, &db, "recipient-scope-owner").await;
+    let ws = owner
+        .acta()
+        .create_workspace("Recipient Scope")
+        .await
+        .expect("create workspace");
+    let targets = recipient_targets(&owner, ws.id, &ws.slug, "recipient-scope-proj").await;
+    let (admin_client, admin_user) = login_user(&server, &db, "recipient-scope-admin").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, admin_user.id.0, "admin")
+        .await
+        .expect("add admin");
+    let (platform_admin, _) = support::login_system_admin(&server, &db).await;
+
+    let (_, outsider) = login_user(&server, &db, "recipient-outsider").await;
+    let (_, member) = login_user(&server, &db, "recipient-member").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, member.id.0, "member")
+        .await
+        .expect("add member");
+    let (_, disabled) = login_user(&server, &db, "recipient-disabled").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, disabled.id.0, "member")
+        .await
+        .expect("add disabled-to-be member");
+    platform_admin
+        .custos()
+        .disable_user(disabled.id.0)
+        .await
+        .expect("disable member");
+
+    let own_group = owner
+        .custos()
+        .create_group(
+            &ws.slug,
+            CreateGroupRequest {
+                name: "Recipient Own Group".to_string(),
+            },
+        )
+        .await
+        .expect("create own group");
+    let (other, _) = login_user(&server, &db, "recipient-other-owner").await;
+    let other_ws = other
+        .acta()
+        .create_workspace("Recipient Other")
+        .await
+        .expect("create other workspace");
+    let foreign_group = other
+        .custos()
+        .create_group(
+            &other_ws.slug,
+            CreateGroupRequest {
+                name: "Recipient Foreign Group".to_string(),
+            },
+        )
+        .await
+        .expect("create foreign group");
+    let own_set = format!("acta::workspace::{}::members", ws.id);
+    let foreign_set = format!("acta::workspace::{}::members", other_ws.id);
+    let viewer_authority = || AuthorityDto::Builtin {
+        name: "viewer".to_string(),
+        version: 1,
+    };
+
+    for (caller, caller_name) in [
+        (&owner, "owner"),
+        (&admin_client, "admin"),
+        (&platform_admin, "platform admin"),
+    ] {
+        for target in &targets {
+            let refused_cases = [
+                (
+                    SubjectDto::Principal { id: outsider.id.0 },
+                    "user is not a member of this workspace",
+                    "non-member user",
+                ),
+                (
+                    SubjectDto::Group {
+                        id: foreign_group.id,
+                    },
+                    "group not found in this workspace or has been deleted",
+                    "foreign group",
+                ),
+                (
+                    SubjectDto::PrincipalSet {
+                        id: foreign_set.clone(),
+                    },
+                    "target workspace's members",
+                    "foreign members set",
+                ),
+            ];
+            for (subject, detail, label) in refused_cases {
+                let context = format!("{caller_name} {label} on {target}");
+                assert_grant_refused(
+                    caller
+                        .custos()
+                        .create_grant_v2(recipient_grant_request(
+                            target,
+                            subject,
+                            viewer_authority(),
+                        ))
+                        .await,
+                    422,
+                    detail,
+                    &context,
+                );
+            }
+            let allowed_cases = [
+                (SubjectDto::Principal { id: member.id.0 }, "member user"),
+                (
+                    SubjectDto::Principal { id: disabled.id.0 },
+                    "disabled member user",
+                ),
+                (SubjectDto::Group { id: own_group.id }, "own group"),
+                (
+                    SubjectDto::PrincipalSet {
+                        id: own_set.clone(),
+                    },
+                    "own members set",
+                ),
+            ];
+            for (subject, label) in allowed_cases {
+                let context = format!("{caller_name} {label} on {target}");
+                caller
+                    .custos()
+                    .create_grant_v2(recipient_grant_request(target, subject, viewer_authority()))
+                    .await
+                    .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+            }
+        }
+    }
+
+    for target in &targets {
+        let rows = grants_on(&db, target).await;
+        assert!(
+            rows.iter()
+                .all(|row| row.subject_principal_id != Some(outsider.id.0)),
+            "no refused non-member grant persisted on {target}: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.subject_group_id != Some(foreign_group.id)),
+            "no refused foreign group grant persisted on {target}: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.subject_principal_set.as_deref() != Some(foreign_set.as_str())),
+            "no refused foreign members set grant persisted on {target}: {rows:?}"
+        );
+    }
+
+    let v1_cases: Vec<(&str, CreateGrantRequest, Option<&str>)> = vec![
+        (
+            "non-member user",
+            user_grant_req(outsider.id.0, "viewer"),
+            Some("user is not a member of this workspace"),
+        ),
+        ("member user", user_grant_req(member.id.0, "viewer"), None),
+        (
+            "disabled member user",
+            user_grant_req(disabled.id.0, "viewer"),
+            None,
+        ),
+        ("own group", group_grant_req(own_group.id, "viewer"), None),
+        (
+            "foreign group",
+            group_grant_req(foreign_group.id, "viewer"),
+            Some("group not found in this workspace or has been deleted"),
+        ),
+    ];
+    for (label, request, expected_detail) in &v1_cases {
+        let workspace_result = owner
+            .custos()
+            .create_workspace_grant(&ws.slug, request.clone())
+            .await;
+        let project_result = owner
+            .custos()
+            .create_project_grant(&ws.slug, "recipient-scope-proj", request.clone())
+            .await;
+        for (route, result) in [("workspace", workspace_result), ("project", project_result)] {
+            match expected_detail {
+                Some(detail) => {
+                    let problem = problem_of(result.expect_err(label));
+                    assert_eq!(problem.status, 422, "V1 {route} {label}");
+                    assert_eq!(
+                        problem.detail.unwrap_or_default(),
+                        *detail,
+                        "V1 {route} {label}"
+                    );
+                }
+                None => {
+                    result.unwrap_or_else(|error| panic!("V1 {route} {label}: {error:?}"));
+                }
+            }
+        }
+    }
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn acta_confined_path_and_selector_grants_apply_the_workspace_recipient_rules() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, _) = login_user(&server, &db, "s8-confined-owner").await;
+    let ws = owner
+        .acta()
+        .create_workspace("S8 Confined")
+        .await
+        .expect("create workspace");
+    let project = owner
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "S8 Project".to_string(),
+                slug: "s8-confined-proj".to_string(),
+                task_prefix: "S8C".to_string(),
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("create project");
+    let (platform_admin, _) = support::login_system_admin(&server, &db).await;
+    let (_, member) = login_user(&server, &db, "s8-confined-member").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, member.id.0, "member")
+        .await
+        .expect("add member");
+    let (_, outsider) = login_user(&server, &db, "s8-confined-outsider").await;
+    let (agent_id, _) = agent_key(&owner, "s8-confined-agent").await;
+    let own_group = owner
+        .custos()
+        .create_group(
+            &ws.slug,
+            CreateGroupRequest {
+                name: "S8 Own Group".to_string(),
+            },
+        )
+        .await
+        .expect("create own group");
+    let (other, _) = login_user(&server, &db, "s8-confined-other").await;
+    let other_ws = other
+        .acta()
+        .create_workspace("S8 Other")
+        .await
+        .expect("create other workspace");
+    let foreign_group = other
+        .custos()
+        .create_group(
+            &other_ws.slug,
+            CreateGroupRequest {
+                name: "S8 Foreign Group".to_string(),
+            },
+        )
+        .await
+        .expect("create foreign group");
+    let own_set = format!("acta::workspace::{}::members", ws.id);
+    let foreign_set = format!("acta::workspace::{}::members", other_ws.id);
+    let confined_targets = [
+        (
+            "workspace selector",
+            format!("acta::workspace::{}/**", ws.id),
+            TargetDto::Selector {
+                value: format!("acta::workspace::{}/**", ws.id),
+            },
+        ),
+        (
+            "path inside the workspace",
+            format!("acta::workspace::{}/project::{}", ws.id, project.id),
+            TargetDto::Path {
+                value: format!("acta::workspace::{}/project::{}", ws.id, project.id),
+            },
+        ),
+    ];
+    let viewer = || AuthorityDto::Builtin {
+        name: "viewer".to_string(),
+        version: 1,
+    };
+    let member_subject = SubjectDto::Principal { id: member.id.0 };
+
+    for (_label, target_text, target) in &confined_targets {
+        let target_text = target_text.clone();
+        platform_admin
+            .custos()
+            .create_grant_v2(grant_request_for_target(
+                target.clone(),
+                member_subject.clone(),
+                viewer(),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("{target_text} member: {error:?}"));
+        assert_grant_refused(
+            platform_admin
+                .custos()
+                .create_grant_v2(grant_request_for_target(
+                    target.clone(),
+                    SubjectDto::Principal { id: outsider.id.0 },
+                    viewer(),
+                ))
+                .await,
+            422,
+            "user is not a member of this workspace",
+            &target_text,
+        );
+        platform_admin
+            .custos()
+            .create_grant_v2(grant_request_for_target(
+                target.clone(),
+                SubjectDto::Principal { id: agent_id },
+                AuthorityDto::Builtin {
+                    name: "editor".to_string(),
+                    version: 1,
+                },
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("{target_text} agent editor: {error:?}"));
+        assert_grant_refused(
+            platform_admin
+                .custos()
+                .create_grant_v2(grant_request_for_target(
+                    target.clone(),
+                    SubjectDto::Principal { id: agent_id },
+                    AuthorityDto::Builtin {
+                        name: "admin".to_string(),
+                        version: 1,
+                    },
+                ))
+                .await,
+            403,
+            agent_admin_message(),
+            &target_text,
+        );
+        platform_admin
+            .custos()
+            .create_grant_v2(grant_request_for_target(
+                target.clone(),
+                SubjectDto::Group { id: own_group.id },
+                viewer(),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("{target_text} own group: {error:?}"));
+        assert_grant_refused(
+            platform_admin
+                .custos()
+                .create_grant_v2(grant_request_for_target(
+                    target.clone(),
+                    SubjectDto::Group {
+                        id: foreign_group.id,
+                    },
+                    viewer(),
+                ))
+                .await,
+            422,
+            "group not found in this workspace or has been deleted",
+            &target_text,
+        );
+        platform_admin
+            .custos()
+            .create_grant_v2(grant_request_for_target(
+                target.clone(),
+                SubjectDto::PrincipalSet {
+                    id: own_set.clone(),
+                },
+                viewer(),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("{target_text} own members set: {error:?}"));
+        assert_grant_refused(
+            platform_admin
+                .custos()
+                .create_grant_v2(grant_request_for_target(
+                    target.clone(),
+                    SubjectDto::PrincipalSet {
+                        id: foreign_set.clone(),
+                    },
+                    viewer(),
+                ))
+                .await,
+            422,
+            "members principal set",
+            &target_text,
+        );
+    }
+
+    let selector_target = format!("acta::workspace::{}/**", ws.id);
+    let path_target = format!("acta::workspace::{}/project::{}", ws.id, project.id);
+    for target in [&selector_target, &path_target] {
+        let rows = grants_on(&db, target).await;
+        assert!(
+            rows.iter()
+                .all(|row| row.subject_principal_id != Some(outsider.id.0)),
+            "no confined non-member grant persisted on {target}: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.subject_group_id != Some(foreign_group.id)),
+            "no confined foreign group grant persisted on {target}: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.subject_principal_set.as_deref() != Some(foreign_set.as_str())),
+            "no confined foreign members set grant persisted on {target}: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| !(row.subject_principal_id == Some(agent_id)
+                    && row.authority_kind == "builtin"
+                    && row.role_name.as_deref() == Some("admin"))),
+            "no confined agent admin grant persisted on {target}: {rows:?}"
+        );
+    }
+
+    for (label, target) in [
+        (
+            "missing workspace selector",
+            TargetDto::Selector {
+                value: format!("acta::workspace::{}/**", uuid::Uuid::now_v7()),
+            },
+        ),
+        (
+            "missing workspace path",
+            TargetDto::Path {
+                value: format!(
+                    "acta::workspace::{}/project::{}",
+                    uuid::Uuid::now_v7(),
+                    uuid::Uuid::now_v7()
+                ),
+            },
+        ),
+    ] {
+        assert_grant_refused(
+            platform_admin
+                .custos()
+                .create_grant_v2(grant_request_for_target(
+                    target,
+                    member_subject.clone(),
+                    viewer(),
+                ))
+                .await,
+            422,
+            "workspace",
+            label,
+        );
+    }
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn acta_spanning_selectors_apply_only_the_agent_cap_and_refuse_members_sets() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, _) = login_user(&server, &db, "s8-span-owner").await;
+    let ws = owner
+        .acta()
+        .create_workspace("S8 Spanning")
+        .await
+        .expect("create workspace");
+    let (platform_admin, _) = support::login_system_admin(&server, &db).await;
+    let (_, member) = login_user(&server, &db, "s8-span-member").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, member.id.0, "member")
+        .await
+        .expect("add member");
+    let (_, outsider) = login_user(&server, &db, "s8-span-outsider").await;
+    let (agent_id, _) = agent_key(&owner, "s8-span-agent").await;
+    let own_group = owner
+        .custos()
+        .create_group(
+            &ws.slug,
+            CreateGroupRequest {
+                name: "S8 Span Own Group".to_string(),
+            },
+        )
+        .await
+        .expect("create own group");
+    let (other, _) = login_user(&server, &db, "s8-span-other").await;
+    let other_ws = other
+        .acta()
+        .create_workspace("S8 Span Other")
+        .await
+        .expect("create other workspace");
+    let foreign_group = other
+        .custos()
+        .create_group(
+            &other_ws.slug,
+            CreateGroupRequest {
+                name: "S8 Span Foreign Group".to_string(),
+            },
+        )
+        .await
+        .expect("create foreign group");
+    let own_set = format!("acta::workspace::{}::members", ws.id);
+    let spanning_targets = ["acta::**".to_string(), "acta::*".to_string()];
+    let viewer = || AuthorityDto::Builtin {
+        name: "viewer".to_string(),
+        version: 1,
+    };
+
+    for target in &spanning_targets {
+        let selector = TargetDto::Selector {
+            value: target.clone(),
+        };
+        for (label, subject) in [
+            ("member", SubjectDto::Principal { id: member.id.0 }),
+            ("non-member", SubjectDto::Principal { id: outsider.id.0 }),
+            ("own group", SubjectDto::Group { id: own_group.id }),
+            (
+                "foreign group",
+                SubjectDto::Group {
+                    id: foreign_group.id,
+                },
+            ),
+        ] {
+            platform_admin
+                .custos()
+                .create_grant_v2(grant_request_for_target(
+                    selector.clone(),
+                    subject,
+                    viewer(),
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("{target} {label}: {error:?}"));
+        }
+        platform_admin
+            .custos()
+            .create_grant_v2(grant_request_for_target(
+                selector.clone(),
+                SubjectDto::Principal { id: agent_id },
+                AuthorityDto::Builtin {
+                    name: "editor".to_string(),
+                    version: 1,
+                },
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("{target} agent editor: {error:?}"));
+        assert_grant_refused(
+            platform_admin
+                .custos()
+                .create_grant_v2(grant_request_for_target(
+                    selector.clone(),
+                    SubjectDto::Principal { id: agent_id },
+                    AuthorityDto::Builtin {
+                        name: "admin".to_string(),
+                        version: 1,
+                    },
+                ))
+                .await,
+            403,
+            agent_admin_message(),
+            target,
+        );
+        assert_grant_refused(
+            platform_admin
+                .custos()
+                .create_grant_v2(grant_request_for_target(
+                    selector,
+                    SubjectDto::PrincipalSet {
+                        id: own_set.clone(),
+                    },
+                    viewer(),
+                ))
+                .await,
+            422,
+            "spans workspaces",
+            target,
+        );
+        let rows = grants_on(&db, target).await;
+        assert!(
+            rows.iter()
+                .all(|row| row.subject_principal_set.as_deref() != Some(own_set.as_str())),
+            "no members set grant persisted on spanning target {target}: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| !(row.subject_principal_id == Some(agent_id)
+                    && row.authority_kind == "builtin"
+                    && row.role_name.as_deref() == Some("admin"))),
+            "no agent admin grant persisted on spanning target {target}: {rows:?}"
+        );
+    }
+
+    assert_grant_refused(
+        platform_admin
+            .custos()
+            .create_grant_v2(recipient_grant_request(
+                &format!("acta::document::{}", uuid::Uuid::now_v7()),
+                SubjectDto::Principal { id: member.id.0 },
+                viewer(),
+            ))
+            .await,
+        422,
+        "Acta",
+        "missing Acta ref",
+    );
+
+    let (custos_agent_id, _) = agent_key(&owner, "s8-custos-agent").await;
+    platform_admin
+        .custos()
+        .create_grant_v2(recipient_grant_request(
+            &format!("custos::group::{}", uuid::Uuid::now_v7()),
+            SubjectDto::Principal {
+                id: custos_agent_id,
+            },
+            AuthorityDto::Actions {
+                actions: vec!["custos::group::read".to_string()],
+            },
+        ))
+        .await
+        .expect("Custos targets keep accepting any principal without Acta recipient rules");
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn acta_path_and_selector_targets_stay_platform_admin_only_and_audited() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, _) = login_user(&server, &db, "s8-authz-owner").await;
+    let ws = owner
+        .acta()
+        .create_workspace("S8 Authz")
+        .await
+        .expect("create workspace");
+    let project = owner
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "S8 Authz Project".to_string(),
+                slug: "s8-authz-proj".to_string(),
+                task_prefix: "S8A".to_string(),
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("create project");
+    let (member_client, member) = login_user(&server, &db, "s8-authz-member").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, member.id.0, "member")
+        .await
+        .expect("add member");
+    let member_subject = SubjectDto::Principal { id: member.id.0 };
+    let viewer = || AuthorityDto::Builtin {
+        name: "viewer".to_string(),
+        version: 1,
+    };
+    let targets = [
+        (
+            format!("acta::workspace::{}/**", ws.id),
+            TargetDto::Selector {
+                value: format!("acta::workspace::{}/**", ws.id),
+            },
+        ),
+        (
+            format!("acta::workspace::{}/project::{}", ws.id, project.id),
+            TargetDto::Path {
+                value: format!("acta::workspace::{}/project::{}", ws.id, project.id),
+            },
+        ),
+        (
+            "acta::**".to_string(),
+            TargetDto::Selector {
+                value: "acta::**".to_string(),
+            },
+        ),
+    ];
+
+    for (_target_text, target) in &targets {
+        let audited = grant_audit_count(&db).await;
+        let refused = owner
+            .custos()
+            .create_grant_v2(grant_request_for_target(
+                target.clone(),
+                member_subject.clone(),
+                viewer(),
+            ))
+            .await
+            .expect_err("a delegate may not target a path or selector");
+        let problem = problem_of(refused);
+        assert_eq!(problem.status, 403, "{target:?}: {problem:?}");
+        assert_eq!(
+            problem.detail.unwrap_or_default(),
+            "delegated grants must name one exact resource; paths and selectors are platform-admin only",
+            "{target:?}"
+        );
+        assert_eq!(
+            grant_audit_count(&db).await,
+            audited + 1,
+            "{target:?}: the refusal writes one grant.denied row"
+        );
+
+        let audited = grant_audit_count(&db).await;
+        let refused = member_client
+            .custos()
+            .create_grant_v2(grant_request_for_target(
+                target.clone(),
+                member_subject.clone(),
+                viewer(),
+            ))
+            .await
+            .expect_err("a caller without authority may not target a path or selector");
+        let problem = problem_of(refused);
+        assert_eq!(problem.status, 403);
+        assert_eq!(
+            problem.detail.unwrap_or_default(),
+            "delegated grants must name one exact resource; paths and selectors are platform-admin only"
+        );
+        assert_eq!(
+            grant_audit_count(&db).await,
+            audited + 1,
+            "the audited refusal comes first"
+        );
+    }
+
+    for (target_text, _) in &targets {
+        assert!(
+            grants_on(&db, target_text).await.is_empty(),
+            "no refused path or selector grant was persisted on {target_text}"
+        );
+    }
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn an_unauthorized_acta_grant_is_audited_without_learning_the_recipient() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, _) = login_user(&server, &db, "recipient-unauth-owner").await;
+    let ws = owner
+        .acta()
+        .create_workspace("Recipient Unauthorized")
+        .await
+        .expect("create workspace");
+    let target = workspace_target(ws.id);
+    let (member_client, member) = login_user(&server, &db, "recipient-unauth-member").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, member.id.0, "member")
+        .await
+        .expect("add member");
+    let (_, outsider) = login_user(&server, &db, "recipient-unauth-outsider").await;
+    let (agent_id, _) = agent_key(&owner, "recipient-unauth-agent").await;
+    let before = grants_on(&db, &target).await;
+
+    for (label, subject, authority) in [
+        (
+            "non-member recipient",
+            SubjectDto::Principal { id: outsider.id.0 },
+            AuthorityDto::Builtin {
+                name: "viewer".to_string(),
+                version: 1,
+            },
+        ),
+        (
+            "agent admin recipient",
+            SubjectDto::Principal { id: agent_id },
+            AuthorityDto::Builtin {
+                name: "admin".to_string(),
+                version: 1,
+            },
+        ),
+    ] {
+        let audited = grant_audit_count(&db).await;
+        let refused = member_client
+            .custos()
+            .create_grant_v2(recipient_grant_request(&target, subject, authority))
+            .await
+            .expect_err(label);
+        let problem = problem_of(refused);
+        assert_eq!(problem.status, 403, "{label}: {problem:?}");
+        assert_eq!(
+            problem.detail.unwrap_or_default(),
+            "you may not delegate on this target",
+            "{label}: the caller's audited refusal comes first"
+        );
+        assert_eq!(
+            grant_audit_count(&db).await,
+            audited + 1,
+            "{label}: the refusal writes one grant.denied row"
+        );
+    }
+    assert_eq!(grants_on(&db, &target).await, before);
+
+    db.teardown().await;
+}
+
+/// A caller without authority learns nothing about the recipient: every kind
+/// of subject, on a live or a missing workspace, gets one audited answer.
+#[tokio::test]
+async fn an_unauthorized_acta_grant_answers_the_same_for_every_recipient_kind() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, _) = login_user(&server, &db, "same-refusal-owner").await;
+    let ws = owner
+        .acta()
+        .create_workspace("Same Refusal")
+        .await
+        .expect("create workspace");
+    let (member_client, member) = login_user(&server, &db, "same-refusal-member").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, member.id.0, "member")
+        .await
+        .expect("add member");
+    let (agent_id, _) = agent_key(&owner, "same-refusal-agent").await;
+    let group = owner
+        .custos()
+        .create_group(
+            &ws.slug,
+            CreateGroupRequest {
+                name: "Same Refusal Group".to_string(),
+            },
+        )
+        .await
+        .expect("create group");
+    let members = |workspace: uuid::Uuid| SubjectDto::PrincipalSet {
+        id: format!("acta::workspace::{workspace}::members"),
+    };
+    let subjects = [
+        SubjectDto::Principal { id: member.id.0 },
+        SubjectDto::Principal {
+            id: uuid::Uuid::now_v7(),
+        },
+        SubjectDto::Principal { id: agent_id },
+        SubjectDto::Group { id: group.id },
+        SubjectDto::Group {
+            id: uuid::Uuid::now_v7(),
+        },
+        members(ws.id),
+        members(uuid::Uuid::now_v7()),
+    ];
+
+    for target in [
+        workspace_target(ws.id),
+        workspace_target(uuid::Uuid::now_v7()),
+    ] {
+        for subject in &subjects {
+            for role in ["viewer", "admin"] {
+                let audited = grant_audit_count(&db).await;
+                let refused = member_client
+                    .custos()
+                    .create_grant_v2(recipient_grant_request(
+                        &target,
+                        subject.clone(),
+                        AuthorityDto::Builtin {
+                            name: role.to_string(),
+                            version: 1,
+                        },
+                    ))
+                    .await;
+                let problem = problem_of(refused.expect_err("no authority"));
+                assert_eq!(problem.status, 403, "{target} {subject:?} {role}");
+                assert_eq!(
+                    problem.detail.as_deref(),
+                    Some("you may not delegate on this target"),
+                    "{target} {subject:?} {role}"
+                );
+                assert_eq!(problem.hint, None, "{target} {subject:?} {role}");
+                assert_eq!(grant_audit_count(&db).await, audited + 1);
+            }
+        }
+    }
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn root_follows_the_acta_recipient_rules() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, _) = login_user(&server, &db, "root-recipient-owner").await;
+    let ws = owner
+        .acta()
+        .create_workspace("Root Recipients")
+        .await
+        .expect("create workspace");
+    let target = workspace_target(ws.id);
+    let (agent_id, _) = agent_key(&owner, "root-recipient-agent").await;
+    let deleted = owner
+        .custos()
+        .create_group(
+            &ws.slug,
+            CreateGroupRequest {
+                name: "Deleted Group".to_string(),
+            },
+        )
+        .await
+        .expect("create group");
+    owner
+        .custos()
+        .delete_group(&ws.slug, deleted.id)
+        .await
+        .expect("delete group");
+    let root = support::login_root_user(&server, &db).await;
+    let before = grants_on(&db, &target).await;
+
+    for (subject, action, status, detail) in [
+        (
+            SubjectDto::Principal {
+                id: uuid::Uuid::now_v7(),
+            },
+            "acta::document::read",
+            422,
+            "user is not a member of this workspace",
+        ),
+        (
+            SubjectDto::Group { id: deleted.id },
+            "acta::document::read",
+            422,
+            "group not found in this workspace or has been deleted",
+        ),
+        (
+            SubjectDto::Principal { id: agent_id },
+            "acta::project::update",
+            403,
+            agent_admin_message(),
+        ),
+        (
+            SubjectDto::Principal { id: agent_id },
+            "custos::grant::delete",
+            403,
+            agent_admin_message(),
+        ),
+    ] {
+        assert_grant_refused(
+            root.custos()
+                .create_grant_v2(recipient_grant_request(
+                    &target,
+                    subject,
+                    AuthorityDto::Actions {
+                        actions: vec![action.to_string()],
+                    },
+                ))
+                .await,
+            status,
+            detail,
+            action,
+        );
+    }
+    assert_eq!(grants_on(&db, &target).await, before);
+
+    db.teardown().await;
+}
+
+/// An alias of a workspace id would be stored as a grant that matches nothing.
+#[tokio::test]
+async fn a_non_canonical_workspace_id_is_refused_in_every_target_form() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, owner_user) = login_user(&server, &db, "alias-owner").await;
+    let ws = owner
+        .acta()
+        .create_workspace("Alias Target")
+        .await
+        .expect("create workspace");
+    let (platform_admin, _) = support::login_system_admin(&server, &db).await;
+
+    for id in [
+        ws.id.to_string().to_uppercase(),
+        ws.id.as_simple().to_string(),
+        format!("{{{}}}", ws.id),
+    ] {
+        for target in [
+            TargetDto::Ref {
+                value: format!("acta::workspace::{id}"),
+            },
+            TargetDto::Path {
+                value: format!("acta::workspace::{id}"),
+            },
+            TargetDto::Selector {
+                value: format!("acta::workspace::{id}/**"),
+            },
+        ] {
+            let context = format!("{target:?}");
+            assert_grant_refused(
+                platform_admin
+                    .custos()
+                    .create_grant_v2(grant_request_for_target(
+                        target,
+                        SubjectDto::Principal {
+                            id: owner_user.id.0,
+                        },
+                        AuthorityDto::Builtin {
+                            name: "viewer".to_string(),
+                            version: 1,
+                        },
+                    ))
+                    .await,
+                422,
+                "Acta target",
+                &context,
+            );
+        }
+    }
 
     db.teardown().await;
 }
