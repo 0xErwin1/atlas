@@ -32,8 +32,9 @@
 //!   declares V2 resource kinds: Custos and Acta do, so their targets,
 //!   actions and Acta's versioned built-in roles validate here, while a
 //!   product without a published catalog answers 422. Custom roles may
-//!   never carry Custos actions (GRANT-5), so the only usable authority on
-//!   a Custos target is an explicit action set.
+//!   never carry Custos actions (GRANT-5) except the seven sharing actions
+//!   on the two reserved workspace membership roles, so elsewhere the only
+//!   usable authority on a Custos target is an explicit action set.
 //! - **Every mutation writes its audit row in the same transaction** as the
 //!   row it changes (CUSTOS-DB-1).
 
@@ -66,7 +67,7 @@ use atlas_custos::entities::identity::User;
 use atlas_custos::entities::security_audit::{NewSecurityAuditEvent, SecurityAction};
 use atlas_custos::eval::{
     ActionSet, Catalog, CatalogError, Ceiling, DelegationRefused, GrantSpec, GrantTarget, Subject,
-    can_delegate,
+    can_delegate, is_sharing_role,
 };
 use atlas_custos::ids::{GroupId, PrincipalId};
 use atlas_custos_postgres::repos::authorization::{PgDenyRuleRepo, PgGrantV2Repo, PgRoleRepo};
@@ -175,6 +176,36 @@ fn reserved_role_name() -> ApiError {
     ))
 }
 
+fn reserved_membership_grant() -> ApiError {
+    ApiError::MembershipGrantReserved
+}
+
+/// Refuses a grant whose authority is a custom role stored as one of the two
+/// reserved workspace membership roles: those rows belong to the workspace
+/// members and invite routes, for every caller including platform admins.
+/// Checked after the caller's authority, so a caller without it gets the
+/// audited 403 and learns nothing about the role.
+async fn refuse_membership_authority(
+    state: &AppState,
+    authority: &GrantAuthority,
+) -> Result<(), ApiError> {
+    let GrantAuthority::CustomRole(role_id) = authority else {
+        return Ok(());
+    };
+    let Some(role) = PgRoleRepo::get_in(&*state.db, *role_id)
+        .await
+        .map_err(ApiError::Domain)?
+    else {
+        return Ok(());
+    };
+
+    if is_sharing_role(&role.product, &role.name) {
+        return Err(reserved_membership_grant());
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod role_name_tests {
     use super::role_name;
@@ -278,16 +309,22 @@ impl Validation {
     }
 
     /// A custom role of `product`: the product has published its catalog,
-    /// every action is declared there, none is a Custos action, and they all
-    /// belong to `product`.
-    fn validate_custom_role(&self, product: &str, actions: &[ActionId]) -> Result<(), ApiError> {
+    /// every action is declared there, none is a Custos action outside the
+    /// reserved workspace-membership exception, and they all belong to
+    /// `product`.
+    fn validate_custom_role(
+        &self,
+        product: &str,
+        name: &str,
+        actions: &[ActionId],
+    ) -> Result<(), ApiError> {
         if !self.published.contains(product) {
             return Err(Self::not_published(product));
         }
 
         let role = self
             .catalog
-            .custom_role(actions.iter().cloned())
+            .custom_role(product, name, actions.iter().cloned())
             .map_err(Self::catalog_error)?;
 
         match role.actions().product() {
@@ -834,7 +871,7 @@ pub(crate) async fn create_role(
 
     let name = role_name(&body.name)?;
     let actions = parse_actions(&body.actions)?;
-    Validation::new(&state.registry)?.validate_custom_role(&body.product, &actions)?;
+    Validation::new(&state.registry)?.validate_custom_role(&body.product, &name, &actions)?;
 
     let txn = begin(&state).await?;
     let role = PgRoleRepo::create_in(
@@ -893,13 +930,17 @@ pub(crate) async fn update_role(
         .map_err(ApiError::Domain)?
         .ok_or(ApiError::NotFound)?;
 
-    let name = body.name.as_deref().map(role_name).transpose()?;
-    if name.is_some() && is_membership_role(&existing.name) {
+    if is_membership_role(&existing.name) {
         return Err(reserved_role_name());
     }
+    let name = body.name.as_deref().map(role_name).transpose()?;
     let actions = body.actions.as_deref().map(parse_actions).transpose()?;
     if let Some(actions) = &actions {
-        Validation::new(&state.registry)?.validate_custom_role(&existing.product, actions)?;
+        Validation::new(&state.registry)?.validate_custom_role(
+            &existing.product,
+            &existing.name,
+            actions,
+        )?;
     }
 
     let txn = begin(&state).await?;
@@ -933,6 +974,7 @@ pub(crate) async fn update_role(
         (status = 403, description = "Caller is not a platform admin"),
         (status = 404, description = "No such role"),
         (status = 409, description = "The role is still referenced by a grant"),
+        (status = 422, description = "The role is a reserved workspace membership role"),
     )
 )]
 pub(crate) async fn delete_role(
@@ -948,6 +990,9 @@ pub(crate) async fn delete_role(
         .await
         .map_err(ApiError::Domain)?
         .ok_or(ApiError::NotFound)?;
+    if is_membership_role(&role.name) {
+        return Err(reserved_role_name());
+    }
     if !PgRoleRepo::delete_in(&txn, role_id)
         .await
         .map_err(ApiError::Domain)?
@@ -1007,8 +1052,8 @@ pub(crate) async fn list_grants_v2(
     responses(
         (status = 201, description = "Grant created", body = GrantV2Dto),
         (status = 401, description = "Unauthenticated"),
-        (status = 403, description = "Caller lacks authority to delegate on this target: no effective custos::grant::create there, an action beyond the caller's own authority, a path or selector target (platform-admin only), or an API key (no key scope carries the delegation action); platform admins and root are never refused"),
-        (status = 422, description = "Invalid subject, target or authority for the target's product"),
+        (status = 403, description = "Caller lacks authority to delegate on this target: no effective custos::grant::create there, an action beyond the caller's own authority, a path or selector target (platform-admin only), or an API key (no key scope carries the delegation action); platform admins and root are never refused for lack of authority"),
+        (status = 422, description = "Invalid subject, target or authority for the target's product, or a grant whose authority is a reserved workspace membership role"),
         (status = 503, description = "Authorization facts unavailable (urn:atlas:error:authorization-unavailable); retry shortly"),
     )
 )]
@@ -1055,6 +1100,7 @@ pub(crate) async fn create_grant_v2(
     {
         authorize_creation(&state, &caller, actor, &candidate, &granted).await?;
     }
+    refuse_membership_authority(&state, &candidate.authority).await?;
 
     let txn = begin(&state).await?;
     let grant = PgGrantV2Repo::create_in(
@@ -1092,8 +1138,9 @@ pub(crate) async fn create_grant_v2(
     responses(
         (status = 204, description = "Grant revoked"),
         (status = 401, description = "Unauthenticated"),
-        (status = 403, description = "Caller lacks authority to delegate on this target: no effective custos::grant::delete on the grant's target, or an API key; platform admins and root are never refused"),
+        (status = 403, description = "Caller lacks authority to delegate on this target: no effective custos::grant::delete on the grant's target, or an API key; platform admins and root are never refused for lack of authority"),
         (status = 404, description = "No such grant (resolved before any authority check)"),
+        (status = 422, description = "The grant's authority is a reserved workspace membership role; manage membership grants through the workspace members route"),
         (status = 503, description = "Authorization facts unavailable (urn:atlas:error:authorization-unavailable); retry shortly"),
     )
 )]
@@ -1127,6 +1174,7 @@ pub(crate) async fn delete_grant_v2(
             );
         }
     }
+    refuse_membership_authority(&state, &grant.authority).await?;
 
     let txn = begin(&state).await?;
     if !PgGrantV2Repo::delete_in(&txn, grant_id)

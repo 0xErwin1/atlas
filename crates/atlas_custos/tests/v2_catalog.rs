@@ -127,7 +127,9 @@ fn targets_with_an_unknown_product_or_kind_are_rejected() {
 fn a_custom_role_is_a_non_empty_single_product_set_of_catalog_actions() {
     let catalog = catalog();
 
-    let role = catalog.custom_role([action(READ), action(UPDATE)]).unwrap();
+    let role = catalog
+        .custom_role("acta", "reviewer", [action(READ), action(UPDATE)])
+        .unwrap();
 
     assert!(role.actions().contains(&action(READ)));
     assert!(role.actions().contains(&action(UPDATE)));
@@ -138,22 +140,25 @@ fn a_custom_role_is_a_non_empty_single_product_set_of_catalog_actions() {
 fn invalid_custom_roles_are_rejected_with_typed_errors() {
     let catalog = catalog();
 
-    assert_eq!(catalog.custom_role([]), Err(CatalogError::EmptyActions));
     assert_eq!(
-        catalog.custom_role([action(READ), action(CUSTOS_READ)]),
+        catalog.custom_role("acta", "reviewer", []),
+        Err(CatalogError::EmptyActions)
+    );
+    assert_eq!(
+        catalog.custom_role("acta", "reviewer", [action(READ), action(CUSTOS_READ)]),
         Err(CatalogError::MixedProducts {
             first: "acta".to_string(),
             second: "custos".to_string(),
         })
     );
     assert_eq!(
-        catalog.custom_role([action(CUSTOS_READ)]),
+        catalog.custom_role("acta", "reviewer", [action(CUSTOS_READ)]),
         Err(CatalogError::CustosActionInCustomRole {
             action: action(CUSTOS_READ)
         })
     );
     assert_eq!(
-        catalog.custom_role([action("acta::document::delete")]),
+        catalog.custom_role("acta", "reviewer", [action("acta::document::delete")]),
         Err(CatalogError::UnknownAction {
             action: action("acta::document::delete")
         })
@@ -178,7 +183,11 @@ fn a_grant_spec_resolves_each_authority_kind_into_an_evaluator_grant() {
         .resolve_grant(GrantSpec {
             principal: Some(principal),
             target: Some(target.clone()),
-            custom_role: Some(catalog.custom_role([action(UPDATE)]).unwrap()),
+            custom_role: Some(
+                catalog
+                    .custom_role("acta", "reviewer", [action(UPDATE)])
+                    .unwrap(),
+            ),
             ..GrantSpec::default()
         })
         .unwrap();
@@ -238,7 +247,11 @@ fn a_grant_spec_needs_exactly_one_authority() {
     two.actions = Some(actions(&[READ]));
     let mut three = spec_for(target);
     three.actions = Some(actions(&[READ]));
-    three.custom_role = Some(catalog.custom_role([action(READ)]).unwrap());
+    three.custom_role = Some(
+        catalog
+            .custom_role("acta", "reviewer", [action(READ)])
+            .unwrap(),
+    );
 
     assert_eq!(
         catalog.resolve_grant(none),
@@ -266,7 +279,11 @@ fn the_authority_product_must_equal_the_target_product() {
     let builtin = spec_for(custos_target.clone());
     let mut custom = spec_for(custos_target.clone());
     custom.builtin_role = None;
-    custom.custom_role = Some(catalog.custom_role([action(READ)]).unwrap());
+    custom.custom_role = Some(
+        catalog
+            .custom_role("acta", "reviewer", [action(READ)])
+            .unwrap(),
+    );
     let mut explicit = spec_for(custos_target);
     explicit.builtin_role = None;
     explicit.actions = Some(actions(&[READ]));
@@ -337,7 +354,9 @@ fn a_principal_set_subject_must_be_declared_by_its_product() {
 
 #[test]
 fn a_custom_role_is_rechecked_against_the_catalog_that_resolves_the_grant() {
-    let role = catalog().custom_role([action(UPDATE)]).unwrap();
+    let role = catalog()
+        .custom_role("acta", "reviewer", [action(UPDATE)])
+        .unwrap();
     let mut narrowed = acta();
     narrowed
         .actions
@@ -361,6 +380,15 @@ fn a_custom_role_is_rechecked_against_the_catalog_that_resolves_the_grant() {
 
 const GRANT_CREATE: &str = "custos::grant::create";
 const ADD_MEMBER: &str = "custos::group::add_member";
+const SHARING_ACTIONS: [&str; 7] = [
+    "custos::grant::create",
+    "custos::grant::delete",
+    "custos::group::create",
+    "custos::group::update",
+    "custos::group::delete",
+    "custos::group::add_member",
+    "custos::group::remove_member",
+];
 
 fn catalog_with_admin() -> Catalog {
     let mut product = acta();
@@ -421,10 +449,57 @@ fn explicit_actions_may_carry_delegation_actions() {
 fn custom_roles_still_reject_every_custos_action_including_delegation() {
     let catalog = catalog();
 
-    for rejected in [&[READ, GRANT_CREATE][..], &[ADD_MEMBER][..]] {
-        assert!(matches!(
-            catalog.custom_role(rejected.iter().map(|raw| action(raw))),
-            Err(CatalogError::CustosActionInCustomRole { .. })
-        ));
+    for rejected in SHARING_ACTIONS {
+        assert!(
+            matches!(
+                catalog.custom_role("acta", "reviewer", [action(rejected)]),
+                Err(CatalogError::CustosActionInCustomRole { .. })
+            ),
+            "{rejected}"
+        );
+    }
+    assert!(matches!(
+        catalog.custom_role("acta", "reviewer", [action(READ), action(GRANT_CREATE)]),
+        Err(CatalogError::CustosActionInCustomRole { .. })
+    ));
+}
+
+#[test]
+fn only_the_two_reserved_acta_roles_may_carry_the_seven_sharing_actions() {
+    let catalog = catalog();
+
+    for name in ["acta:workspace-owner", "acta:workspace-admin"] {
+        let mut granted = vec![action(READ)];
+        granted.extend(SHARING_ACTIONS.iter().map(|raw| action(raw)));
+        let role = catalog.custom_role("acta", name, granted).unwrap();
+
+        for sharing in SHARING_ACTIONS {
+            assert!(
+                role.actions().contains(&action(sharing)),
+                "{name}: {sharing}"
+            );
+        }
+    }
+
+    for (product, name, actions) in [
+        ("acta", "reviewer", &[READ, GRANT_CREATE][..]),
+        ("acta", "reviewer", &[ADD_MEMBER][..]),
+        ("acta", "acta:workspace-anything", &[READ, ADD_MEMBER][..]),
+        (
+            "acta",
+            "acta:workspace-owner",
+            &[GRANT_CREATE, "custos::grant::read"][..],
+        ),
+        ("acta", "acta:workspace-admin", &[READ, CUSTOS_READ][..]),
+        ("virtus", "acta:workspace-owner", &[READ, ADD_MEMBER][..]),
+    ] {
+        assert!(
+            matches!(
+                catalog.custom_role(product, name, actions.iter().map(|raw| action(raw))),
+                Err(CatalogError::CustosActionInCustomRole { .. })
+                    | Err(CatalogError::MixedProducts { .. })
+            ),
+            "{product}/{name} must fail closed"
+        );
     }
 }

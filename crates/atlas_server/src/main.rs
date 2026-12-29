@@ -77,6 +77,10 @@ async fn main() -> Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+    let registry = atlas_server::ops::component_registry(&cfg.modules.storage)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    atlas_server::authz::v2_access::upgrade_membership_roles_at_startup(&db, &registry).await;
+
     let port = cfg.platform.port;
 
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));

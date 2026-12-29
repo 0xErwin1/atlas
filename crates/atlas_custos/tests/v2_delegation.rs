@@ -17,12 +17,29 @@ use atlas_custos::eval::{
     EffectiveRequest, EvalError, EvalRequest, Evaluated, Existence, FactFailure, Grant,
     can_delegate, effective_actions, evaluate, visibility_filter,
 };
-use support::{Fixture, READ, UPDATE, action, actions, ceiling, deny, grant, ref_target};
+use support::{DELETE, Fixture, READ, UPDATE, action, actions, ceiling, deny, grant, ref_target};
 
 const GRANT_CREATE: &str = "custos::grant::create";
 const GRANT_DELETE: &str = "custos::grant::delete";
 const ADD_MEMBER: &str = "custos::group::add_member";
 const WORKSPACE_READ: &str = "acta::workspace::read";
+const WORKSPACE_MANAGE_MEMBERS: &str = "acta::workspace::manage_members";
+const WORKSPACE_TRANSFER: &str = "acta::workspace::transfer";
+const WORKSPACE_DELETE: &str = "acta::workspace::delete";
+const ADD_MEMBER_ACTION: &str = "custos::group::add_member";
+
+const SHARING_ACTIONS: [&str; 7] = [
+    GRANT_CREATE,
+    GRANT_DELETE,
+    "custos::group::create",
+    "custos::group::update",
+    "custos::group::delete",
+    ADD_MEMBER,
+    "custos::group::remove_member",
+];
+const ACTA_ADMIN_ACTIONS: [&str; 4] = [READ, UPDATE, DELETE, WORKSPACE_MANAGE_MEMBERS];
+const VIEWER_ROLE_ACTIONS: [&str; 1] = [READ];
+const EDITOR_ROLE_ACTIONS: [&str; 2] = [READ, UPDATE];
 
 fn workspace_request(actor: atlas_custos::ids::PrincipalId, action_raw: &str) -> EvalRequest {
     EvalRequest {
@@ -826,6 +843,211 @@ fn effective_actions_follow_existence_ancestry_and_binding_like_evaluate() {
         ),
         Err(EvalError::InconsistentFacts { .. })
     ));
+}
+
+fn owned_role_actions(owner_only: bool) -> Vec<&'static str> {
+    let mut held = ACTA_ADMIN_ACTIONS.to_vec();
+    held.extend(SHARING_ACTIONS);
+    if owner_only {
+        held.extend([WORKSPACE_TRANSFER, WORKSPACE_DELETE]);
+    }
+    held
+}
+
+fn admin_role_actions() -> Vec<&'static str> {
+    let mut held = ACTA_ADMIN_ACTIONS.to_vec();
+    held.extend(SHARING_ACTIONS);
+    held
+}
+
+const SHARING_TARGETS: [(&str, &str); 5] = [
+    ("acta::workspace::w1", "acta::workspace::w1"),
+    ("acta::project::p1", "acta::workspace::w1/project::p1"),
+    (
+        "acta::folder::f1",
+        "acta::workspace::w1/project::p1/folder::f1",
+    ),
+    (
+        "acta::document::d1",
+        "acta::workspace::w1/project::p1/folder::f1/document::d1",
+    ),
+    (
+        "acta::board::b1",
+        "acta::workspace::w1/project::p1/board::b1",
+    ),
+];
+
+fn effective_from_workspace_grant(
+    actor_actions: &[&str],
+    ceiling_value: atlas_custos::eval::Ceiling,
+    target: &str,
+    path: &str,
+) -> EffectiveActions {
+    let fixture = Fixture::new();
+    let grants = [grant(
+        fixture.alice.clone(),
+        ref_target("acta::workspace::w1"),
+        actor_actions,
+    )];
+    let facts = fixture.facts(&grants, &[]);
+    let request = EffectiveRequest {
+        actor: fixture.actor,
+        is_root: false,
+        target: target.parse().unwrap(),
+        path: Some(path.parse().unwrap()),
+        existence: Existence::Exists,
+        ceiling: ceiling_value,
+        deny_mode: DenyMode::Enforced,
+    };
+
+    effective_actions(&request, &facts).unwrap()
+}
+
+#[test]
+fn owner_and_admin_can_share_every_acta_resource_with_viewer_editor_and_admin_roles() {
+    let admin_granted = admin_role_actions();
+    let role_sets = [
+        ("viewer", VIEWER_ROLE_ACTIONS.to_vec()),
+        ("editor", EDITOR_ROLE_ACTIONS.to_vec()),
+        ("admin", admin_granted),
+    ];
+
+    for owner in [true, false] {
+        let held = owned_role_actions(owner);
+        for (target, path) in SHARING_TARGETS {
+            let effective = effective_from_workspace_grant(
+                &held,
+                atlas_custos::eval::Ceiling::Unrestricted,
+                target,
+                path,
+            );
+
+            for sharing in SHARING_ACTIONS {
+                assert!(effective.contains(&action(sharing)), "{target}: {sharing}");
+            }
+            for other_custos in [
+                "custos::grant::read",
+                "custos::group::read",
+                "custos::platform::administer",
+            ] {
+                assert!(
+                    !effective.contains(&action(other_custos)),
+                    "the exception adds no other Custos action: {other_custos}"
+                );
+            }
+
+            for (role, granted) in &role_sets {
+                assert_eq!(
+                    can_delegate(&effective, &actions(granted)),
+                    Ok(()),
+                    "owner={owner} sharing {target} with {role}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sharing_is_refused_for_a_member_an_editor_an_api_key_and_another_workspace() {
+    let viewer_role = actions(&VIEWER_ROLE_ACTIONS);
+
+    let member = effective_from_workspace_grant(
+        &VIEWER_ROLE_ACTIONS,
+        atlas_custos::eval::Ceiling::Unrestricted,
+        "acta::workspace::w1",
+        "acta::workspace::w1",
+    );
+    assert_eq!(
+        can_delegate(&member, &viewer_role),
+        Err(DelegationRefused::MissingGrantCreate)
+    );
+
+    let mut editor_held = EDITOR_ROLE_ACTIONS.to_vec();
+    editor_held.push(GRANT_CREATE);
+    let editor = effective_from_workspace_grant(
+        &editor_held,
+        atlas_custos::eval::Ceiling::Unrestricted,
+        "acta::workspace::w1",
+        "acta::workspace::w1",
+    );
+    assert!(matches!(
+        can_delegate(&editor, &actions(&admin_role_actions())),
+        Err(DelegationRefused::BeyondAuthority { .. })
+    ));
+
+    let held = owned_role_actions(true);
+    let key = effective_from_workspace_grant(
+        &held,
+        ceiling(&[READ, UPDATE]),
+        "acta::workspace::w1",
+        "acta::workspace::w1",
+    );
+    assert_eq!(
+        can_delegate(&key, &viewer_role),
+        Err(DelegationRefused::MissingGrantCreate)
+    );
+
+    let other_workspace = effective_from_workspace_grant(
+        &held,
+        atlas_custos::eval::Ceiling::Unrestricted,
+        "acta::workspace::w2",
+        "acta::workspace::w2",
+    );
+    assert_eq!(
+        can_delegate(&other_workspace, &viewer_role),
+        Err(DelegationRefused::MissingGrantCreate)
+    );
+}
+
+#[test]
+fn sharing_a_role_above_the_actor_own_authority_is_refused() {
+    let admin = effective_from_workspace_grant(
+        &owned_role_actions(false),
+        atlas_custos::eval::Ceiling::Unrestricted,
+        "acta::workspace::w1",
+        "acta::workspace::w1",
+    );
+
+    assert_eq!(
+        can_delegate(
+            &admin,
+            &actions(&[READ, UPDATE, WORKSPACE_TRANSFER, WORKSPACE_DELETE])
+        ),
+        Err(DelegationRefused::BeyondAuthority {
+            actions: vec![action(WORKSPACE_DELETE), action(WORKSPACE_TRANSFER)],
+        })
+    );
+}
+
+#[test]
+fn a_workspace_role_grant_gives_no_authority_over_custos_groups_or_platform() {
+    for owner in [true, false] {
+        let held = owned_role_actions(owner);
+        for (target, path) in [
+            ("custos::group::g1", "custos::group::g1"),
+            ("custos::group::g2", "custos::group::g2"),
+            ("custos::platform::atlas", "custos::platform::atlas"),
+        ] {
+            let effective = effective_from_workspace_grant(
+                &held,
+                atlas_custos::eval::Ceiling::Unrestricted,
+                target,
+                path,
+            );
+
+            for sharing in SHARING_ACTIONS {
+                assert!(
+                    !effective.contains(&action(sharing)),
+                    "owner={owner} must hold no {sharing} on {target}"
+                );
+            }
+            assert_eq!(
+                can_delegate(&effective, &actions(&[ADD_MEMBER_ACTION])),
+                Err(DelegationRefused::MissingGrantCreate),
+                "owner={owner} cannot delegate on {target}"
+            );
+        }
+    }
 }
 
 #[test]

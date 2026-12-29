@@ -15088,7 +15088,7 @@
             }
           },
           "403": {
-            "description": "Caller lacks authority to delegate on this target: no effective custos::grant::create there, an action beyond the caller's own authority, a path or selector target (platform-admin only), or an API key (no key scope carries the delegation action); platform admins and root are never refused",
+            "description": "Caller lacks authority to delegate on this target: no effective custos::grant::create there, an action beyond the caller's own authority, a path or selector target (platform-admin only), or an API key (no key scope carries the delegation action); platform admins and root are never refused for lack of authority",
             "headers": {
               "Idempotency-Degraded": {
                 "schema": {
@@ -15128,7 +15128,7 @@
             }
           },
           "422": {
-            "description": "Invalid subject, target or authority for the target's product",
+            "description": "Invalid subject, target or authority for the target's product, or a grant whose authority is a reserved workspace membership role",
             "headers": {
               "Idempotency-Degraded": {
                 "schema": {
@@ -15197,10 +15197,13 @@
             "description": "Unauthenticated"
           },
           "403": {
-            "description": "Caller lacks authority to delegate on this target: no effective custos::grant::delete on the grant's target, or an API key; platform admins and root are never refused"
+            "description": "Caller lacks authority to delegate on this target: no effective custos::grant::delete on the grant's target, or an API key; platform admins and root are never refused for lack of authority"
           },
           "404": {
             "description": "No such grant (resolved before any authority check)"
+          },
+          "422": {
+            "description": "The grant's authority is a reserved workspace membership role; manage membership grants through the workspace members route"
           },
           "503": {
             "description": "Authorization facts unavailable (urn:atlas:error:authorization-unavailable); retry shortly"
@@ -15895,6 +15898,9 @@
           },
           "409": {
             "description": "The role is still referenced by a grant"
+          },
+          "422": {
+            "description": "The role is a reserved workspace membership role"
           }
         },
         "security": [

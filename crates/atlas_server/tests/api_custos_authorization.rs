@@ -514,6 +514,29 @@ async fn membership_role_names_are_reserved() {
         .expect_err("a membership role cannot be renamed");
     assert_reserved(out_of);
 
+    let actions_edit = admin
+        .custos()
+        .update_role(
+            membership.id.0,
+            UpdateRoleRequest {
+                name: None,
+                actions: Some(vec![
+                    "acta::document::read".to_string(),
+                    "custos::grant::create".to_string(),
+                ]),
+            },
+        )
+        .await
+        .expect_err("a membership role's actions cannot be edited");
+    assert_reserved(actions_edit);
+
+    let deleted = admin
+        .custos()
+        .delete_role(membership.id.0)
+        .await
+        .expect_err("a membership role cannot be deleted");
+    assert_reserved(deleted);
+
     let names: Vec<String> = admin
         .custos()
         .list_roles("acta")
@@ -523,6 +546,64 @@ async fn membership_role_names_are_reserved() {
         .map(|role| role.name)
         .collect();
     assert_eq!(names, vec!["reviewer", "acta:workspace-owner"]);
+    assert!(audit_rows(&db, admin_id, "role.").await.is_empty());
+
+    db.teardown().await;
+}
+
+/// No custom role outside the two reserved workspace roles may carry a Custos
+/// action, whether created or patched, including the other delegation actions.
+#[tokio::test]
+async fn no_other_role_can_carry_a_custos_action() {
+    let db = support::TestDb::create().await.expect("TestDb::create");
+    let server = support::TestServer::spawn(&db).await;
+    let (admin, admin_id) = login_platform_admin(&server, &db).await;
+    let reviewer = seed_acta_role(&db, "reviewer").await;
+
+    for (index, forbidden) in [
+        "custos::grant::create",
+        "custos::grant::delete",
+        "custos::group::create",
+        "custos::group::update",
+        "custos::group::delete",
+        "custos::group::add_member",
+        "custos::group::remove_member",
+        "custos::grant::read",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let patched = admin
+            .custos()
+            .update_role(
+                reviewer.id.0,
+                UpdateRoleRequest {
+                    name: None,
+                    actions: Some(vec![
+                        "acta::document::read".to_string(),
+                        forbidden.to_string(),
+                    ]),
+                },
+            )
+            .await
+            .expect_err("an ordinary custom role cannot take a Custos action");
+        assert_eq!(status_of(patched), 422, "patch {forbidden}");
+
+        let created = admin
+            .custos()
+            .create_role(CreateRoleRequest {
+                product: "acta".to_string(),
+                name: format!("ordinary-{index}"),
+                actions: vec!["acta::document::read".to_string(), forbidden.to_string()],
+            })
+            .await
+            .expect_err("an ordinary custom role cannot be created with a Custos action");
+        assert_eq!(status_of(created), 422, "create {forbidden}");
+    }
+
+    let listed = admin.custos().list_roles("acta").await.expect("list roles");
+    assert_eq!(listed.len(), 1, "only the seeded role exists");
+    assert_eq!(listed[0].actions, vec!["acta::document::read"]);
     assert!(audit_rows(&db, admin_id, "role.").await.is_empty());
 
     db.teardown().await;

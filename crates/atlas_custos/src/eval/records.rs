@@ -90,7 +90,8 @@ pub fn grant_spec(
                 return Err(CatalogError::UnknownCustomRole { id: *id });
             };
 
-            let custom = catalog.custom_role(role.actions.iter().cloned())?;
+            let custom =
+                catalog.custom_role(&role.product, &role.name, role.actions.iter().cloned())?;
             let actions_product = custom.actions().product().unwrap_or_default();
 
             if actions_product != role.product {

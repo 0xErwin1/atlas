@@ -46,6 +46,9 @@ pub enum ApiError {
     InvalidInput {
         message: String,
     },
+    /// The V2 grant routes were asked to create or revoke a grant whose
+    /// authority is one of the reserved workspace membership roles.
+    MembershipGrantReserved,
     NotFound,
     Forbidden {
         message: String,
@@ -136,6 +139,18 @@ impl IntoResponse for ApiError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 ProblemDetails::new("urn:atlas:error:invalid-input", "Invalid Input", 422)
                     .with_detail(message),
+            ),
+            ApiError::MembershipGrantReserved => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ProblemDetails::new("urn:atlas:error:invalid-input", "Invalid Input", 422)
+                    .with_detail(
+                        "grants whose authority is a role reserved for workspace membership roles \
+                         are created and revoked through the workspace members route, not the grants \
+                         route",
+                    )
+                    .with_hint(
+                        "Manage workspace memberships through /api/v2/acta/workspaces/{ws}/members.",
+                    ),
             ),
             ApiError::BadRequest { message } => (
                 StatusCode::BAD_REQUEST,
