@@ -362,12 +362,10 @@ async fn viewer_cannot_update_project() {
     )
     .await;
 
-    let grant_repo = atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
     use atlas_server::authz::policy::NewPermissionGrant;
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: Some(viewer_user.id),
             api_key_id: None,
@@ -379,9 +377,9 @@ async fn viewer_cannot_update_project() {
             role: atlas_server::authz::ResourceRole::Viewer,
             created_by_user_id: Some(owner_user.id),
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("seed viewer grant");
+        },
+    )
+    .await;
 
     let result = viewer
         .acta()

@@ -1117,10 +1117,6 @@ where
             })?;
         let (resource, chain) = R::resolve(&state.db, &workspace, params).await?;
 
-        if !R::ALLOWS_ARCHIVED_WRITES && is_mutating(&parts.method) {
-            reject_archived_board(&state.db, &chain).await?;
-        }
-
         let question = required_question(state, parts)?;
         let principal = match middleware_principal.clone() {
             MiddlewarePrincipal::User(uid) => Principal::User(uid),
@@ -1131,6 +1127,9 @@ where
         })
         .ok_or(ApiError::NotFound)?;
         let enforced = enforce(state, middleware_principal, question, target).await?;
+        if !R::ALLOWS_ARCHIVED_WRITES && is_mutating(&parts.method) {
+            reject_archived_board(&state.db, &chain).await?;
+        }
         let (effective, _) = effective_authority(state, &enforced.actor, &enforced.target).await?;
         let membership = enforced_member_role(effective, None);
 

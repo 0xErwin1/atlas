@@ -803,3 +803,66 @@ async fn delete_workspace_grant_rejects_project_grant_id() {
 
     db.teardown().await;
 }
+
+/// Grant listing routes need editor or above, in both V1 and V2.
+#[tokio::test]
+async fn grant_listing_requires_editor_or_above() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, ws, _) = login_user_with_workspace(&server, &db, "listing-roles-owner").await;
+    owner
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "Listing Roles".to_string(),
+                slug: "listing-roles".to_string(),
+                task_prefix: "LST".to_string(),
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("create project");
+    let (viewer, viewer_user) = login_user(&server, &db, "listing-roles-viewer").await;
+    let (editor, editor_user) = login_user(&server, &db, "listing-roles-editor").await;
+    for (target_user, role) in [(&viewer_user, "viewer"), (&editor_user, "editor")] {
+        owner
+            .acta()
+            .add_member(&ws.slug, target_user.id.0, "member")
+            .await
+            .expect("add member");
+        owner
+            .custos()
+            .create_workspace_grant(&ws.slug, grant_req(target_user.id.0, role))
+            .await
+            .expect("grant workspace role");
+    }
+
+    for (client, is_viewer) in [(&viewer, true), (&editor, false)] {
+        let workspace_list = client
+            .custos()
+            .list_workspace_grants(&ws.slug, None, None)
+            .await;
+        let project_list = client
+            .custos()
+            .list_project_grants(&ws.slug, "listing-roles", None, None)
+            .await;
+        if is_viewer {
+            for (label, result) in [("workspace", workspace_list), ("project", project_list)] {
+                match result {
+                    Err(ClientError::Api(problem)) => assert_eq!(
+                        problem.status, 403,
+                        "viewer lists {label} grants: expected 403"
+                    ),
+                    other => panic!("viewer lists {label} grants: expected 403, got {other:?}"),
+                }
+            }
+        } else {
+            workspace_list.expect("editor lists workspace grants");
+            project_list.expect("editor lists project grants");
+        }
+    }
+
+    db.teardown().await;
+}

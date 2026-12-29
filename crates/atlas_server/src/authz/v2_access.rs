@@ -74,7 +74,8 @@ pub const MEMBERSHIP_ROLE_PREFIX: &str = "acta:workspace-";
 /// (Custos D1): admin@1's Acta actions, the seven sharing Custos actions,
 /// transfer and delete.
 pub use atlas_custos::eval::{
-    WORKSPACE_ADMIN_ROLE as ADMIN_ROLE_NAME, WORKSPACE_OWNER_ROLE as OWNER_ROLE_NAME,
+    WORKSPACE_ADMIN_ROLE as ADMIN_ROLE_NAME, WORKSPACE_MEMBER_ROLE as MEMBER_ROLE_NAME,
+    WORKSPACE_OWNER_ROLE as OWNER_ROLE_NAME,
 };
 
 /// The owner-only Acta actions of `acta:workspace-owner`.
@@ -89,7 +90,6 @@ pub const WOULD_REFUSE_TOTAL: &str = "atlas_v2_access_would_refuse_total";
 const AUDIT_TIMEOUT: Duration = Duration::from_millis(100);
 
 const PRODUCT: &str = "acta";
-const BUILTIN_VERSION: u32 = 1;
 const SOURCE_MEMBERSHIP: &str = "membership";
 
 /// `acta::workspace::<id>`.
@@ -146,15 +146,15 @@ pub fn members_grant_actions() -> Result<Vec<ActionId>, ApiError> {
 
 /// The built-in role a V1 resource role stands for.
 pub fn builtin_authority(role: ResourceRole) -> GrantAuthority {
-    let name = match role {
-        ResourceRole::Viewer => "viewer",
-        ResourceRole::Editor => "editor",
-        ResourceRole::Admin => "admin",
+    let (name, version) = match role {
+        ResourceRole::Viewer => ("viewer", 1),
+        ResourceRole::Editor => ("editor", 2),
+        ResourceRole::Admin => ("admin", 2),
     };
 
     GrantAuthority::Builtin {
         name: name.to_string(),
-        version: BUILTIN_VERSION,
+        version,
     }
 }
 
@@ -170,10 +170,20 @@ pub fn visibility_authority(visibility: &Visibility) -> Option<GrantAuthority> {
     }
 }
 
-/// The original pre-exception actions of `acta:workspace-admin`: admin@1's
-/// Acta actions only, sorted and deduplicated.
-fn legacy_admin_role_actions(registry: &Registry) -> Result<Vec<ActionId>, ApiError> {
-    Ok(admin_acta_actions(registry)?.into_iter().collect())
+/// The pre-exception actions of `acta:workspace-admin`: the Acta actions of
+/// each admin role version ever written into the row, sorted and deduplicated.
+fn legacy_admin_role_actions(registry: &Registry) -> Result<Vec<Vec<ActionId>>, ApiError> {
+    let mut variants = Vec::new();
+    for version in [Some(1), None] {
+        let actions = builtin_acta_actions(registry, "admin", version)?
+            .into_iter()
+            .collect();
+        if !variants.contains(&actions) {
+            variants.push(actions);
+        }
+    }
+
+    Ok(variants)
 }
 
 /// The actions of `acta:workspace-admin`: admin@1's Acta actions plus the
@@ -188,11 +198,18 @@ pub fn admin_role_actions(registry: &Registry) -> Result<Vec<ActionId>, ApiError
 /// The original pre-exception actions of `acta:workspace-owner`: admin@1's
 /// Acta actions plus `workspace::transfer` and `workspace::delete`, sorted
 /// and deduplicated.
-fn legacy_owner_role_actions(registry: &Registry) -> Result<Vec<ActionId>, ApiError> {
-    let mut actions = admin_acta_actions(registry)?;
-    insert_actions(&mut actions, &OWNER_ONLY_ACTIONS)?;
+fn legacy_owner_role_actions(registry: &Registry) -> Result<Vec<Vec<ActionId>>, ApiError> {
+    let mut variants = Vec::new();
+    for version in [Some(1), None] {
+        let mut actions = builtin_acta_actions(registry, "admin", version)?;
+        insert_actions(&mut actions, &OWNER_ONLY_ACTIONS)?;
+        let actions: Vec<ActionId> = actions.into_iter().collect();
+        if !variants.contains(&actions) {
+            variants.push(actions);
+        }
+    }
 
-    Ok(actions.into_iter().collect())
+    Ok(variants)
 }
 
 /// The actions of `acta:workspace-owner`: admin@1's Acta actions plus the
@@ -219,7 +236,7 @@ fn insert_actions(actions: &mut BTreeSet<ActionId>, extras: &[&str]) -> Result<(
 async fn upgrade_role_if_legacy<C: ConnectionTrait>(
     conn: &C,
     name: &str,
-    legacy: &[ActionId],
+    legacy: &[Vec<ActionId>],
     upgraded: Vec<ActionId>,
 ) -> Result<(), ApiError> {
     let Some(role) = PgRoleRepo::find_by_name_for_update_in(conn, PRODUCT, name)
@@ -229,7 +246,10 @@ async fn upgrade_role_if_legacy<C: ConnectionTrait>(
         return Ok(());
     };
 
-    if role.actions.as_slice() == legacy {
+    if role.actions == upgraded {
+        return Ok(());
+    }
+    if legacy.iter().any(|set| role.actions.as_slice() == set) {
         PgRoleRepo::update_in(conn, role.id, None, Some(upgraded))
             .await
             .map_err(ApiError::Domain)?;
@@ -245,7 +265,7 @@ async fn upgrade_role_if_legacy<C: ConnectionTrait>(
     Ok(())
 }
 
-/// Brings both membership role rows up to date at startup, in one transaction.
+/// Brings the membership role rows up to date at startup, in one transaction.
 /// They are locked `FOR UPDATE`, so concurrent server starts settle on
 /// the same result, and a row whose actions are exactly the pre-exception set
 /// is upgraded once; any other reserved-name row is left as it is and logged.
@@ -268,6 +288,11 @@ pub async fn upgrade_membership_roles(
             legacy_owner_role_actions(registry)?,
             owner_role_actions(registry)?,
         ),
+        (
+            MEMBER_ROLE_NAME,
+            vec![members_grant_actions()?],
+            members_grant_actions()?,
+        ),
     ] {
         upgrade_role_if_legacy(&txn, name, &legacy, upgraded).await?;
     }
@@ -286,23 +311,31 @@ pub async fn upgrade_membership_roles_at_startup(conn: &DatabaseConnection, regi
 }
 
 fn admin_acta_actions(registry: &Registry) -> Result<BTreeSet<ActionId>, ApiError> {
+    builtin_acta_actions(registry, "admin", None)
+}
+
+fn builtin_acta_actions(
+    registry: &Registry,
+    role_name: &str,
+    version: Option<u32>,
+) -> Result<BTreeSet<ActionId>, ApiError> {
     let acta = ComponentId::new(PRODUCT)
         .ok()
         .and_then(|id| registry.get(&id))
         .ok_or_else(|| ApiError::Internal {
             message: "the registry declares no acta component".into(),
         })?;
-    let admin = acta
+    let role = acta
         .authorization
         .role_definitions_v2
         .iter()
-        .filter(|role| role.name == "admin")
+        .filter(|role| role.name == role_name && version.is_none_or(|v| role.version == v))
         .max_by_key(|role| role.version)
         .ok_or_else(|| ApiError::Internal {
-            message: "acta declares no versioned admin role".into(),
+            message: format!("acta declares no versioned {role_name} role"),
         })?;
 
-    Ok(admin
+    Ok(role
         .actions
         .iter()
         .filter(|action| action.product() == PRODUCT)
@@ -423,7 +456,7 @@ async fn membership_authority<C: ConnectionTrait>(
 /// yet has no grant to revoke.
 async fn membership_role_ids<C: ConnectionTrait>(conn: &C) -> Result<Vec<RoleId>, ApiError> {
     let mut ids = Vec::new();
-    for name in [OWNER_ROLE_NAME, ADMIN_ROLE_NAME] {
+    for name in [OWNER_ROLE_NAME, ADMIN_ROLE_NAME, MEMBER_ROLE_NAME] {
         if let Some(role) = PgRoleRepo::find_by_name_in(conn, PRODUCT, name)
             .await
             .map_err(ApiError::Domain)?
@@ -481,7 +514,8 @@ async fn revoke_grants<C: ConnectionTrait>(
 }
 
 /// Whether `authority` is one of the membership roles (`membership_roles`,
-/// the ids of `acta:workspace-owner` and `acta:workspace-admin`). Only those
+/// the ids of `acta:workspace-owner`, `acta:workspace-admin` and
+/// `acta:workspace-member`). Only those
 /// are touched by membership writes; built-in grants made through the share
 /// routes on the workspace stay.
 fn is_membership_authority(authority: &GrantAuthority, membership_roles: &[RoleId]) -> bool {
@@ -643,7 +677,9 @@ pub async fn workspace_members_grant_written<C: ConnectionTrait>(
 ) -> Result<GrantRecord, ApiError> {
     let subject = SubjectRecord::PrincipalSet(members_set(workspace)?);
     let target = workspace_ref(workspace)?;
-    let authority = GrantAuthority::Actions(members_grant_actions()?);
+    let role =
+        membership_role(conn, MEMBER_ROLE_NAME, members_grant_actions()?, created_by).await?;
+    let authority = GrantAuthority::CustomRole(role.id);
 
     if let Some(existing) =
         PgGrantV2Repo::find_matching_in(conn, &subject, &TargetRecord::Ref(target.clone()))
@@ -656,35 +692,6 @@ pub async fn workspace_members_grant_written<C: ConnectionTrait>(
     }
 
     create_grant(conn, subject, target, authority, created_by).await
-}
-
-/// Whether `grant` is a workspace's own internal `members` base grant, never
-/// an ordinary share.
-pub fn is_workspace_members_grant(grant: &GrantRecord) -> bool {
-    let SubjectRecord::PrincipalSet(set) = &grant.subject else {
-        return false;
-    };
-    let TargetRecord::Ref(target) = &grant.target else {
-        return false;
-    };
-    let GrantAuthority::Actions(actions) = &grant.authority else {
-        return false;
-    };
-    let scope = set.scope();
-    if scope.product() != PRODUCT
-        || scope.kind() != "workspace"
-        || set.set() != "members"
-        || target != scope
-    {
-        return false;
-    }
-    let Ok(expected) = members_grant_actions() else {
-        return false;
-    };
-    let granted: BTreeSet<&ActionId> = actions.iter().collect();
-    let expected: BTreeSet<&ActionId> = expected.iter().collect();
-
-    granted == expected
 }
 
 /// After a project's visibility was written: the `members` set of the
@@ -833,20 +840,21 @@ mod tests {
     fn membership_role_names_share_the_reserved_prefix() {
         assert!(OWNER_ROLE_NAME.starts_with(MEMBERSHIP_ROLE_PREFIX));
         assert!(ADMIN_ROLE_NAME.starts_with(MEMBERSHIP_ROLE_PREFIX));
+        assert!(MEMBER_ROLE_NAME.starts_with(MEMBERSHIP_ROLE_PREFIX));
     }
 
     #[test]
-    fn resource_roles_map_to_version_one_builtins() {
-        for (role, name) in [
-            (ResourceRole::Viewer, "viewer"),
-            (ResourceRole::Editor, "editor"),
-            (ResourceRole::Admin, "admin"),
+    fn resource_roles_map_to_the_current_builtin_versions() {
+        for (role, name, version) in [
+            (ResourceRole::Viewer, "viewer", 1),
+            (ResourceRole::Editor, "editor", 2),
+            (ResourceRole::Admin, "admin", 2),
         ] {
             assert_eq!(
                 builtin_authority(role),
                 GrantAuthority::Builtin {
                     name: name.to_string(),
-                    version: 1
+                    version
                 }
             );
         }

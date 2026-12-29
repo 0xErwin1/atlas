@@ -1078,7 +1078,7 @@ async fn grant_creation_rejects_invalid_targets_and_authorities_with_422() {
                 target: acta_ref("d1"),
                 authority: AuthorityDto::Builtin {
                     name: "editor".to_string(),
-                    version: 2,
+                    version: 99,
                 },
                 ..base.clone()
             },
@@ -1157,15 +1157,25 @@ async fn grant_creation_rejects_invalid_targets_and_authorities_with_422() {
             .is_empty(),
         "no invalid grant was persisted for custos"
     );
+    let listed = admin
+        .custos()
+        .list_grants_v2("acta")
+        .await
+        .expect("list grants");
+    assert!(listed.iter().any(|grant| grant.id == on_acta.id));
+    assert!(listed.iter().any(|grant| grant.id == builtin_on_acta.id));
+    let expected = if matches!(
+        support::test_enforce_mode(),
+        atlas_server::config::EnforcementMode::On
+    ) {
+        4
+    } else {
+        3
+    };
     assert_eq!(
-        admin
-            .custos()
-            .list_grants_v2("acta")
-            .await
-            .expect("list grants")
-            .len(),
-        2,
-        "only the two accepted acta grants were persisted"
+        listed.len(),
+        expected,
+        "the two accepted acta grants, the seeded members base grant, and (when enforced) the seeded owner grant were persisted"
     );
 
     db.teardown().await;

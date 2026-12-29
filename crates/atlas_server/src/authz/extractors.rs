@@ -29,6 +29,33 @@ use atlas_acta_postgres::repos::identity::{
 };
 use atlas_custos_postgres::repos::identity::{PgApiKeyRepo, PgUserRepo};
 
+/// The caller's V1 workspace membership role, if any. V2 effective actions
+/// decide access under enforcement; this only feeds the handler-facing role
+/// field and distinguishes a plain member from a grant-only caller.
+async fn v1_member_role(
+    state: &AppState,
+    workspace: &Workspace,
+    principal: &Principal,
+) -> Result<Option<MemberRole>, ApiError> {
+    let Principal::User(user_id) = principal else {
+        return Ok(None);
+    };
+    let ctx = atlas_acta::actor::WorkspaceCtx::new(
+        workspace.id,
+        atlas_acta::actor::Actor::User(atlas_acta::actor::UserAttributionId(user_id.0)),
+    );
+
+    PgMembershipRepo {
+        conn: (*state.db).clone(),
+    }
+    .find(&ctx, *user_id)
+    .await
+    .map_err(|e| ApiError::Internal {
+        message: e.to_string(),
+    })
+    .map(|membership| membership.map(|membership| membership.role))
+}
+
 /// Proof that the request's principal is an authenticated, non-disabled workspace member.
 ///
 /// Extracts the workspace from the `{ws}` path segment and verifies the principal
@@ -101,24 +128,7 @@ impl WorkspaceMember {
             Principal::ApiKey(_) => None,
         };
 
-        let v1_membership = match &principal {
-            Principal::User(user_id) => {
-                let ctx = atlas_acta::actor::WorkspaceCtx::new(
-                    workspace.id,
-                    atlas_acta::actor::Actor::User(atlas_acta::actor::UserAttributionId(user_id.0)),
-                );
-                PgMembershipRepo {
-                    conn: (*state.db).clone(),
-                }
-                .find(&ctx, *user_id)
-                .await
-                .map_err(|e| ApiError::Internal {
-                    message: e.to_string(),
-                })?
-                .map(|membership| membership.role)
-            }
-            Principal::ApiKey(_) => None,
-        };
+        let v1_membership = v1_member_role(state, &workspace, &principal).await?;
         let question = required_question(state, parts)?;
         let target = resolve_target(&question.declared, &params, &workspace, || None)
             .ok_or(ApiError::NotFound)?;
@@ -327,24 +337,7 @@ impl WorkspaceAccess {
             Principal::User(uid) => atlas_core::principal::Principal::User(*uid),
             Principal::ApiKey(kid) => atlas_core::principal::Principal::ApiKey(*kid),
         };
-        let v1_membership = match &principal {
-            Principal::User(user_id) => {
-                let ctx = atlas_acta::actor::WorkspaceCtx::new(
-                    workspace.id,
-                    atlas_acta::actor::Actor::User(atlas_acta::actor::UserAttributionId(user_id.0)),
-                );
-                PgMembershipRepo {
-                    conn: (*state.db).clone(),
-                }
-                .find(&ctx, *user_id)
-                .await
-                .map_err(|e| ApiError::Internal {
-                    message: e.to_string(),
-                })?
-                .map(|membership| membership.role)
-            }
-            Principal::ApiKey(_) => None,
-        };
+        let v1_membership = v1_member_role(state, &workspace, &principal).await?;
         let membership = enforced_member_role(role, v1_membership);
         let bypass = enforced.actor.is_root;
         let read_scopes = match &principal {

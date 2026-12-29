@@ -7,8 +7,9 @@
 //! the V2 vocabulary through the explicit table below: each plural V1
 //! family/action stands for the singular V2 actions of the kind it names.
 //! `grants:read` translates to the Acta workspace and project grant-listing
-//! actions its V1 routes now ask. No capability maps to
-//! `custos::grant::create`, so a key can never delegate (GRANT-4, S7).
+//! actions its V1 routes now ask, and keeps the Custos grant read action it
+//! always stood for. No capability maps to `custos::grant::create`, so a key
+//! can never delegate (GRANT-4, S7).
 
 use atlas_core::ids::ActionId;
 use atlas_custos::capability::{Capability, CapabilityAction, CapabilityFamily};
@@ -23,7 +24,19 @@ pub fn session_ceiling() -> Ceiling {
 /// The ceiling of an API key with `scopes`: exactly the V2 actions the
 /// scopes translate to, which never include `custos::grant::create`.
 pub fn api_key_ceiling(scopes: &[Capability]) -> Ceiling {
-    Ceiling::Restricted(scopes.iter().flat_map(v2_actions_for).collect())
+    Ceiling::Restricted(
+        scopes
+            .iter()
+            .flat_map(|capability| {
+                v2_actions_for(capability).into_iter().chain(
+                    legacy_key_actions(capability)
+                        .iter()
+                        .copied()
+                        .filter_map(|raw| raw.parse::<ActionId>().ok()),
+                )
+            })
+            .collect(),
+    )
 }
 
 /// The ceiling of an API key with `scopes`, intersected with the actions
@@ -37,10 +50,27 @@ pub fn capped_api_key_ceiling(
     Ceiling::Restricted(
         scopes
             .iter()
-            .flat_map(v2_actions_for)
-            .filter(|action| editor_cap.contains(action))
+            .flat_map(|capability| {
+                v2_actions_for(capability).into_iter().chain(
+                    legacy_key_actions(capability)
+                        .iter()
+                        .copied()
+                        .filter_map(|raw| raw.parse::<ActionId>().ok()),
+                )
+            })
+            .filter(|action| action.product() != "acta" || editor_cap.contains(action))
             .collect(),
     )
+}
+
+/// Actions a V1 scope stands for outside the route-declaration table: the
+/// Custos grant read action `grants:read` already carried before grant
+/// listings moved to Acta actions.
+fn legacy_key_actions(capability: &Capability) -> &'static [&'static str] {
+    match (capability.family, capability.action) {
+        (CapabilityFamily::Grants, CapabilityAction::Read) => &["custos::grant::read"],
+        _ => &[],
+    }
 }
 
 /// The V2 actions one V1 capability stands for. The table is deliberately

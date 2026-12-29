@@ -824,3 +824,144 @@ async fn the_limit_follows_the_creator_not_the_agent_owner() {
 
     db.teardown().await;
 }
+
+async fn seed_builtin_grant(
+    db: &support::TestDb,
+    principal: PrincipalId,
+    target: &str,
+    name: &str,
+    version: u32,
+) -> uuid::Uuid {
+    PgGrantV2Repo {
+        conn: db.conn().clone(),
+    }
+    .create(NewGrantRecord {
+        id: GrantId::new(),
+        subject: SubjectRecord::Principal(principal),
+        target: TargetRecord::Ref(target.parse().expect("valid target ref")),
+        authority: GrantAuthority::Builtin {
+            name: name.to_string(),
+            version,
+        },
+        created_by: PrincipalId::new(),
+    })
+    .await
+    .expect("seed builtin grant")
+    .id
+    .0
+}
+
+/// A database written by the previous release carries grants of
+/// `viewer@1` and `editor@1`; the current catalog keeps those definitions
+/// available so the server boots and still authorizes them.
+#[tokio::test]
+async fn older_builtin_role_versions_still_start_and_authorize() {
+    use atlas_api::dtos::LoginRequest;
+    use atlas_server::auth::password;
+    use atlas_server::persistence::repos::{NewUser, UserRepo};
+
+    let db = support::TestDb::create().await.expect("TestDb::create");
+    let hash = password::hash("TestPassword1!".to_string())
+        .await
+        .expect("hash");
+    let user = db
+        .user_repo()
+        .create(NewUser {
+            username: "old-builtin-user".to_string(),
+            display_name: "Old Builtin User".to_string(),
+            email: None,
+            password_hash: Some(hash),
+            is_root: false,
+            is_system_admin: false,
+        })
+        .await
+        .expect("create user");
+    support::activate_user_in_db(&db, user.id.0).await;
+    let (ws, _) = support::seed_workspace(&db, "old-builtin-editor-owner").await;
+    let (viewer_ws, _) = support::seed_workspace(&db, "old-builtin-viewer-owner").await;
+    let editor_target = format!("acta::workspace::{}", ws.id.0);
+    let viewer_target = format!("acta::workspace::{}", viewer_ws.id.0);
+    seed_builtin_grant(&db, PrincipalId::from(user.id), &editor_target, "editor", 1).await;
+    seed_builtin_grant(&db, PrincipalId::from(user.id), &viewer_target, "viewer", 1).await;
+
+    // Boot: a fresh state publishes the current catalog against the rows above.
+    let server = support::TestServer::spawn(&db).await;
+    let mut client = AtlasClient::new(server.base_url().to_string());
+    client
+        .login(LoginRequest {
+            username: "old-builtin-user".to_string(),
+            password: "TestPassword1!".to_string(),
+            reason: None,
+        })
+        .await
+        .expect("login");
+
+    assert_eq!(
+        decide(&client, "acta::workspace::read", &editor_target).await,
+        AuthorizeDecision::Allow,
+        "the stored editor@1 grant keeps its old action"
+    );
+    assert_eq!(
+        decide(&client, "acta::project::create", &editor_target).await,
+        AuthorizeDecision::Deny,
+        "a new editor@2 action is not silently added to editor@1"
+    );
+    assert_eq!(
+        decide(&client, "acta::workspace::read", &viewer_target).await,
+        AuthorizeDecision::Allow,
+        "the stored viewer@1 grant keeps authorizing"
+    );
+
+    // Startup's role maintenance runs on the old database without failing.
+    let registry = atlas_core::registry::build(atlas_server::reg5::reg5_component_entries(
+        atlas_server::reg5::StorageBackend::Filesystem,
+    ))
+    .expect("registry");
+    atlas_server::authz::v2_access::upgrade_membership_roles(db.conn(), &registry)
+        .await
+        .expect("startup role upgrade on the old database");
+    assert_eq!(
+        decide(&client, "acta::workspace::read", &editor_target).await,
+        AuthorizeDecision::Allow
+    );
+
+    db.teardown().await;
+}
+
+/// An API-key evaluation whose registry has no Acta editor role fails closed
+/// as 503, never as an empty cap that merely narrows the result.
+#[tokio::test]
+async fn a_missing_editor_role_is_503_for_an_api_key_caller() {
+    use atlas_core::registry::build;
+    use atlas_server::reg5::{StorageBackend, reg5_component_entries};
+
+    let db = support::TestDb::create().await.expect("TestDb::create");
+    let mut entries = reg5_component_entries(StorageBackend::Filesystem);
+    for entry in &mut entries {
+        if entry.identity.stable_id.as_str() == "acta" {
+            entry
+                .authorization
+                .role_definitions_v2
+                .retain(|role| role.name != "editor");
+        }
+    }
+    let registry = build(entries).expect("registry without editor");
+    let mut state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    state.registry = Arc::new(registry);
+    let server = support::TestServer::spawn_with_state(state).await;
+    let (key_client, _principal, _creator) =
+        api_key_client(&server, &db, Capability::ALL.to_vec()).await;
+    let group = seed_group(&db, "missing-editor").await;
+
+    let result = key_client
+        .custos()
+        .authorize(&question(GROUP_READ, &group_ref(group)))
+        .await;
+    let problem = problem_of(result.expect_err("missing editor cap is unavailable"));
+    assert_eq!(problem.status, 503);
+    assert_eq!(problem.r#type, "urn:atlas:error:authorization-unavailable");
+
+    db.teardown().await;
+}

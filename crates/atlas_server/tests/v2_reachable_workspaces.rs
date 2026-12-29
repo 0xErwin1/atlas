@@ -1898,11 +1898,11 @@ async fn v1_parity_names_the_api_key_differences() {
     add_member(&db, ws, creator, "member").await;
     let cases = [
         (
-            "global_agent_loses_creator_membership",
+            "global_agent_keeps_creator_membership",
             ApiKeyKind::Agent,
             true,
             vec![ws],
-            vec![],
+            vec![ws],
         ),
         (
             "agent_without_grants",
