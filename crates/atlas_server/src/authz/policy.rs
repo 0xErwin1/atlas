@@ -20,6 +20,7 @@ use atlas_acta::entities::identity::MemberRole;
 use atlas_acta::permissions::ResourceRef;
 use atlas_acta::permissions::Visibility;
 use atlas_core::principal::Principal;
+use atlas_custos::eval::ActionSet;
 
 pub use atlas_custos::entities::permissions::{
     NewPermissionGrant, PermissionGrant, PermissionGrantId, ResourceRole,
@@ -136,6 +137,19 @@ pub fn authorize_grant_target(
     role_in_play: ResourceRole,
 ) -> Result<(), ShareDenied> {
     if matches!(target, Principal::ApiKey(_)) && role_in_play == ResourceRole::Admin {
+        return Err(ShareDenied::AgentCannotBeAdmin);
+    }
+
+    Ok(())
+}
+
+/// Enforces the agent editor cap for a V2 grant authority: an agent may only
+/// receive actions its editor cap permits.
+pub fn authorize_agent_grant(
+    granted: &ActionSet,
+    editor_cap: &ActionSet,
+) -> Result<(), ShareDenied> {
+    if granted.iter().any(|action| !editor_cap.contains(action)) {
         return Err(ShareDenied::AgentCannotBeAdmin);
     }
 

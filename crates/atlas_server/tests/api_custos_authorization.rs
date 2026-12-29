@@ -942,12 +942,19 @@ async fn grant_creation_rejects_invalid_targets_and_authorities_with_422() {
     let server = support::TestServer::spawn(&db).await;
     let (admin, _) = login_platform_admin(&server, &db).await;
     let acta_role = seed_acta_role(&db, "reviewer").await;
+    let (acta_workspace, acta_member) = support::seed_workspace(&db, "catalog-acta-target").await;
+    let acta_target = TargetDto::Ref {
+        value: format!("acta::workspace::{}", acta_workspace.id.0),
+    };
+    let acta_member_subject = SubjectDto::Principal {
+        id: acta_member.id.0,
+    };
 
     let on_acta = admin
         .custos()
         .create_grant_v2(CreateGrantV2Request {
-            subject: principal_subject(),
-            target: acta_ref("d1"),
+            subject: acta_member_subject.clone(),
+            target: acta_target.clone(),
             authority: AuthorityDto::Actions {
                 actions: vec!["acta::document::read".to_string()],
             },
@@ -959,8 +966,8 @@ async fn grant_creation_rejects_invalid_targets_and_authorities_with_422() {
     let builtin_on_acta = admin
         .custos()
         .create_grant_v2(CreateGrantV2Request {
-            subject: principal_subject(),
-            target: acta_ref("d1"),
+            subject: acta_member_subject,
+            target: acta_target,
             authority: AuthorityDto::Builtin {
                 name: "editor".to_string(),
                 version: 1,
