@@ -107,6 +107,36 @@ pub trait ResourceProvider: Send + Sync {
     /// deny addressed to the set then does not reach the actor.
     async fn members_of(&self, set: &PrincipalSetId) -> Result<Vec<PrincipalId>, CapabilityError>;
 
+    /// For every set in `sets`, whether `actor` is a member, in input order.
+    /// Identities are compared as canonical lowercase hyphenated UUID text,
+    /// as Custos does. An unknown set is not a failure and answers `false`;
+    /// a backend failure or timeout stays an error so the caller can fail
+    /// closed. The default resolves each set through [`Self::members_of`];
+    /// providers that can answer all sets together override it.
+    async fn member_of_sets(
+        &self,
+        actor: &PrincipalId,
+        sets: &[PrincipalSetId],
+    ) -> Result<Vec<bool>, CapabilityError> {
+        let mut member_of = Vec::with_capacity(sets.len());
+
+        for set in sets {
+            match self.members_of(set).await {
+                Ok(members) => {
+                    member_of.push(
+                        members
+                            .iter()
+                            .any(|member| member.as_str() == actor.as_str()),
+                    );
+                }
+                Err(CapabilityError::NotFound { .. }) => member_of.push(false),
+                Err(error) => return Err(error),
+            }
+        }
+
+        Ok(member_of)
+    }
+
     /// Describes this provider's supported resource kinds, actions, role
     /// definitions, and principal set names.
     async fn catalog(&self) -> Result<ProviderCatalog, CapabilityError>;

@@ -640,8 +640,8 @@ async fn v2_search_under_all_matches_the_v1_search_that_sees_everything() {
 /// A folder whose chain never reaches a root folder (a cycle) or whose path
 /// has more than 64 nodes (chain folder 62 sits under the workspace, the
 /// project and 63 folders) has no path: rule predicates hide it, as Acta's
-/// provider reports it missing. `All` still lists it, since the
-/// V1 liveness it shares does not require a root.
+/// provider reports it missing. `All` still lists it, since the V2 liveness
+/// does not require a root.
 #[tokio::test]
 async fn a_folder_without_a_reachable_root_is_hidden_under_rules() {
     let db = TestDb::create().await.expect("TestDb::create");
@@ -690,4 +690,171 @@ async fn a_folder_without_a_reachable_root_is_hidden_under_rules() {
     }
 
     db.teardown().await.expect("teardown");
+}
+
+/// A folder moved under a root folder of another project takes that path's
+/// project for every row below it: deleting the row's own project keeps the
+/// rows while the path's project is live, and deleting the path's project
+/// hides them even while the row's own project is live. Every V2 list and
+/// search follows the path, as the provider does.
+#[tokio::test]
+async fn v2_lists_follow_the_path_project_when_a_folder_moves_across_projects() {
+    for (slug, delete_old_project) in [("moved-old", true), ("moved-new", false)] {
+        let db = TestDb::create().await.expect("TestDb::create");
+        let owner = PgUserRepo {
+            conn: db.conn().clone(),
+        }
+        .create(NewUser {
+            username: slug.to_string(),
+            display_name: slug.to_string(),
+            email: None,
+            password_hash: None,
+            is_root: false,
+            is_system_admin: false,
+        })
+        .await
+        .expect("seed user")
+        .id
+        .0;
+        let workspace = seed_workspace(&db, slug).await;
+        let (old_project, new_project) = (Uuid::now_v7(), Uuid::now_v7());
+        let (old_folder, new_folder) = (Uuid::now_v7(), Uuid::now_v7());
+        let (board, column, task) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+
+        exec(
+            &db,
+            format!(
+                "INSERT INTO acta.projects (id, workspace_id, name, slug, task_prefix, next_task_number, \
+                     visibility, created_by_user_id, created_at, updated_at) \
+                 VALUES ('{old_project}', '{workspace}', 'Old', 'old-{slug}', 'OL', 1, 'workspace', \
+                     '{owner}', now(), now()), \
+                        ('{new_project}', '{workspace}', 'New', 'new-{slug}', 'NE', 1, 'workspace', \
+                     '{owner}', now(), now()); \
+                 INSERT INTO acta.folders (id, workspace_id, project_id, parent_folder_id, name, \
+                     created_by_user_id, created_at, updated_at) \
+                 VALUES ('{old_folder}', '{workspace}', '{old_project}', NULL, 'Old folder', \
+                     '{owner}', now(), now()), \
+                        ('{new_folder}', '{workspace}', '{new_project}', NULL, 'New folder', \
+                     '{owner}', now(), now()); \
+                 UPDATE acta.folders SET parent_folder_id = '{new_folder}' WHERE id = '{old_folder}'; \
+                 INSERT INTO acta.boards (id, workspace_id, project_id, folder_id, name, \
+                     created_by_user_id, created_at, updated_at) \
+                 VALUES ('{board}', '{workspace}', '{old_project}', '{old_folder}', 'Board', \
+                     '{owner}', now(), now()); \
+                 INSERT INTO acta.board_columns (id, workspace_id, board_id, name, position_key, \
+                     created_by_user_id, created_at, updated_at) \
+                 VALUES ('{column}', '{workspace}', '{board}', 'Todo', 'a0', '{owner}', now(), now()); \
+                 INSERT INTO acta.tasks (id, workspace_id, project_id, board_id, column_id, \
+                     parent_task_id, readable_id, title, position_key, created_by_user_id, \
+                     created_at, updated_at) \
+                 VALUES ('{task}', '{workspace}', '{old_project}', '{board}', '{column}', NULL, \
+                     'MV-1', 'Task', 'a0', '{owner}', now(), now())"
+            ),
+        )
+        .await;
+        let document = create_document(
+            &db,
+            owner,
+            workspace,
+            Some(old_project),
+            Some(old_folder),
+            "Moved doc",
+        )
+        .await;
+        let deleted = if delete_old_project {
+            old_project
+        } else {
+            new_project
+        };
+        exec(
+            &db,
+            format!("UPDATE acta.projects SET deleted_at = now() WHERE id = '{deleted}'"),
+        )
+        .await;
+
+        let ctx = WorkspaceCtx::new(
+            WorkspaceId(workspace),
+            Actor::User(UserAttributionId(owner)),
+        );
+        let page = Page {
+            after_id: None,
+            limit: 50,
+        };
+        let lists = PgVisibleListRepo {
+            conn: db.conn().clone(),
+        };
+        let folders: Vec<Uuid> = lists
+            .list_folders_v2(&ctx, &ListVisibility::All, None, page)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id.0)
+            .collect();
+        let documents: Vec<Uuid> = PgDocumentRepo::new(db.conn().clone(), 50)
+            .list_visible_v2_with_folder_presence(
+                &ctx,
+                &ListVisibility::All,
+                None,
+                FolderPresence::Any,
+                None,
+                50,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id.0)
+            .collect();
+        let boards: Vec<Uuid> = lists
+            .list_boards_v2(&ctx, &ListVisibility::All, None, page)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id.0)
+            .collect();
+        let tasks: Vec<Uuid> = lists
+            .list_tasks_v2(&ctx, &ListVisibility::All, None, page)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id.0)
+            .collect();
+        let search_query = SearchQuery {
+            text: String::new(),
+            filters: Vec::new(),
+            sort: SearchSort::UpdatedDesc,
+            type_filter: TypeSet::default(),
+            warnings: Vec::new(),
+            prefix: false,
+        };
+        let hits: Vec<Uuid> = PgSearchRepo::new(db.conn().clone())
+            .search_v2(
+                &ctx,
+                &search_query,
+                100,
+                None,
+                &ListVisibility::All,
+                &ListVisibility::All,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect();
+
+        for (label, listed) in [
+            ("folder", folders.contains(&old_folder)),
+            ("document", documents.contains(&document)),
+            ("board", boards.contains(&board)),
+            ("task", tasks.contains(&task)),
+            ("search document", hits.contains(&document)),
+            ("search task", hits.contains(&task)),
+        ] {
+            assert_eq!(
+                listed, delete_old_project,
+                "{slug}: {label} follows the path project"
+            );
+        }
+
+        db.teardown().await.expect("teardown");
+    }
 }

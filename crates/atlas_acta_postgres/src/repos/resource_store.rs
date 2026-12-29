@@ -3,10 +3,13 @@
 //! `members` set. Path assembly and chain liveness stay in
 //! `atlas_acta::provider`.
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use atlas_acta::provider::{ActaKind, ActaNode, ActaResourceStore};
 use atlas_core::error::DomainError;
 use atlas_postgres::db_err;
+use sea_orm::sea_query::ArrayType;
 use sea_orm::{DatabaseBackend, DatabaseConnection, FromQueryResult, Statement, Value};
 use uuid::Uuid;
 
@@ -176,5 +179,39 @@ impl ActaResourceStore for PgActaResourceStore {
         .map_err(db_err)?;
 
         Ok(Some(members.into_iter().map(|row| row.id).collect()))
+    }
+
+    /// One query for every workspace and user pair: only a live workspace
+    /// with a membership row matches.
+    async fn workspaces_with_member(
+        &self,
+        workspaces: &[Uuid],
+        user: Uuid,
+    ) -> Result<HashSet<Uuid>, DomainError> {
+        if workspaces.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let workspace_array = Value::Array(
+            ArrayType::Uuid,
+            Some(Box::new(
+                workspaces.iter().map(|id| Value::Uuid(Some(*id))).collect(),
+            )),
+        );
+        let rows = IdRow::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT DISTINCT membership.workspace_id AS id \
+             FROM acta.workspace_memberships membership \
+             JOIN acta.workspaces live_workspace ON live_workspace.id = membership.workspace_id \
+             WHERE membership.user_id = $1 \
+               AND membership.workspace_id = ANY($2) \
+               AND live_workspace.deleted_at IS NULL",
+            [user.into(), workspace_array],
+        ))
+        .all(&self.conn)
+        .await
+        .map_err(db_err)?;
+
+        Ok(rows.into_iter().map(|row| row.id).collect())
     }
 }

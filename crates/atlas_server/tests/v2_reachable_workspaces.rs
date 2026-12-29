@@ -1611,3 +1611,213 @@ async fn reachable_workspaces_executes_a_fixed_number_of_statements() {
         "statements must not grow with the number of workspaces"
     );
 }
+
+async fn assert_listed_iff_readable(
+    db: &TestDb,
+    state: &AppState,
+    name: &str,
+    kind: &str,
+    id: Uuid,
+) {
+    let guest = seed_user(db, name, false, false).await;
+    let target = format!("acta::{kind}::{id}");
+    grant(
+        db,
+        SubjectRecord::Principal(PrincipalId::from(UserId(guest))),
+        ref_target(&target),
+        builtin("viewer"),
+    )
+    .await;
+    let actor = ActorContext {
+        principal: PrincipalId::from(UserId(guest)),
+        is_root: false,
+        ceiling: Ceiling::Unrestricted,
+        limit: None,
+    };
+    let resource: ResourceRef = target.parse().expect("resource ref");
+    let decision = AuthorizationService::authorize(
+        &state.authorization,
+        &actor,
+        &action(&format!("acta::{kind}::read")),
+        &resource,
+    )
+    .await
+    .expect("authorize")
+    .decision;
+    let listed = !reachable(state, Principal::User(UserId(guest)))
+        .await
+        .is_empty();
+    assert_eq!(listed, decision == Decision::Allowed, "{name}: {kind}");
+}
+
+#[tokio::test]
+async fn a_folder_moved_across_projects_is_listed_only_while_readable() {
+    for (slug, delete_old) in [("drift-old", true), ("drift-new", false)] {
+        let db = TestDb::create().await.expect("TestDb::create");
+        let state = AppState::for_test(db.conn().clone()).await.expect("state");
+        let owner = seed_user(&db, "drift-owner", false, false).await;
+        let ws = seed_workspace(&db, slug).await;
+        let old = seed_resources(&db, ws, owner, "OL").await;
+        let new = seed_resources(&db, ws, owner, "NE").await;
+        let attachment = insert_attachment(&db, ws, Some(old.document), None, owner).await;
+        let gone = if delete_old { old.project } else { new.project };
+        exec(
+            &db,
+            format!(
+                "UPDATE acta.folders SET parent_folder_id = '{}' WHERE id = '{}'; \
+                 UPDATE acta.projects SET deleted_at = now() WHERE id = '{gone}'",
+                new.folder, old.folder
+            ),
+        )
+        .await;
+        for (kind, id) in [
+            ("folder", old.folder),
+            ("document", old.document),
+            ("board", old.board),
+            ("task", old.task),
+            ("attachment", attachment),
+        ] {
+            assert_listed_iff_readable(&db, &state, &format!("{slug}-{kind}"), kind, id).await;
+        }
+        db.teardown().await;
+    }
+}
+
+#[tokio::test]
+async fn an_attachment_under_a_document_without_a_path_lists_nothing() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let state = AppState::for_test(db.conn().clone()).await.expect("state");
+    let owner = seed_user(&db, "deep-owner", false, false).await;
+    let ws = seed_workspace(&db, "deep").await;
+    let r = seed_resources(&db, ws, owner, "DE").await;
+    let mut parent = r.folder;
+    for _ in 0..69 {
+        let id = Uuid::now_v7();
+        exec(
+            &db,
+            format!(
+                "INSERT INTO acta.folders (id, workspace_id, project_id, parent_folder_id, name, \
+                     created_by_user_id, created_at, updated_at) \
+                 VALUES ('{id}', '{ws}', '{}', '{parent}', 'F', '{owner}', now(), now())",
+                r.project
+            ),
+        )
+        .await;
+        parent = id;
+    }
+    let document = insert_document(&db, ws, Some(r.project), Some(parent), owner, false).await;
+    let attachment = insert_attachment(&db, ws, Some(document), None, owner).await;
+    assert_listed_iff_readable(&db, &state, "deep-doc", "document", document).await;
+    assert_listed_iff_readable(&db, &state, "deep-att", "attachment", attachment).await;
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn members_visibility_grants_do_not_add_statements_per_workspace() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let mut measured = db.conn().clone();
+    let statements = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&statements);
+    measured.set_metric_callback(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    let state = AppState::for_test(measured).await.expect("state");
+    let user = seed_user(&db, "set-user", false, false).await;
+    let owner = seed_user(&db, "set-owner", false, false).await;
+    let mut counts = Vec::new();
+    for index in 0..6 {
+        let ws = seed_workspace(&db, &format!("set-{index}")).await;
+        add_member(&db, ws, user, "member").await;
+        let r = seed_resources(&db, ws, owner, &format!("S{index}")).await;
+        let set = format!("acta::workspace::{ws}::members")
+            .parse()
+            .expect("members set");
+        grant(
+            &db,
+            SubjectRecord::PrincipalSet(set),
+            ref_target(&format!("acta::project::{}", r.project)),
+            builtin("viewer"),
+        )
+        .await;
+        statements.store(0, Ordering::SeqCst);
+        assert_eq!(
+            reachable(&state, Principal::User(UserId(user))).await.len(),
+            index + 1
+        );
+        counts.push(statements.load(Ordering::SeqCst));
+    }
+    assert!(counts.iter().all(|count| *count == counts[0]), "{counts:?}");
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn v1_parity_names_the_api_key_differences() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = support::TestServer::spawn(&db).await;
+    let state = AppState::for_test(db.conn().clone()).await.expect("state");
+    let creator = seed_user(&db, "parity-creator", false, false).await;
+    let ws = seed_workspace(&db, "parity-keys").await;
+    add_member(&db, ws, creator, "member").await;
+    let cases = [
+        (
+            "global_agent_loses_creator_membership",
+            ApiKeyKind::Agent,
+            true,
+            vec![ws],
+            vec![],
+        ),
+        (
+            "agent_without_grants",
+            ApiKeyKind::Agent,
+            false,
+            vec![],
+            vec![],
+        ),
+        (
+            "personal_key_gains_membership",
+            ApiKeyKind::Personal,
+            false,
+            vec![],
+            vec![ws],
+        ),
+        (
+            "global_personal_key",
+            ApiKeyKind::Personal,
+            true,
+            vec![ws],
+            vec![ws],
+        ),
+    ];
+    for (name, kind, global, v1, v2) in cases {
+        let (id, _) = seed_key(&db, creator, kind, name).await;
+        let token = format!(
+            "atlas_{}{}",
+            Uuid::now_v7().simple(),
+            Uuid::now_v7().simple()
+        );
+        let hash = atlas_server::auth::tokens::hash_token(&token);
+        exec(
+            &db,
+            format!(
+                "UPDATE custos.api_keys SET is_global = {global}, token_hash = '{hash}' \
+                 WHERE id = '{}'",
+                id.0
+            ),
+        )
+        .await;
+        assert_eq!(
+            v1_list(&server.client().with_token(token)).await,
+            v1,
+            "V1 {name}"
+        );
+        assert_eq!(
+            reachable(&state, Principal::ApiKey(id)).await,
+            v2,
+            "V2 {name}"
+        );
+    }
+
+    db.teardown().await;
+}

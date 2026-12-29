@@ -67,7 +67,7 @@ use crate::live_ancestors::{
     folder_chain_is_live_sql, live_document_chain, live_folder_chain, live_project,
     live_task_chain, project_is_live_sql, task_chain_is_live_sql,
 };
-use crate::visibility_sql::{VisibleKind, predicate_to_sql};
+use crate::visibility_sql::{VisibleKind, liveness_sql, predicate_to_sql};
 use atlas_postgres::db_err;
 
 pub use atlas_acta::ports::documents::DocumentLinkRepo;
@@ -148,6 +148,11 @@ pub struct PgDocumentRepo {
     pub anchor_interval: u32,
 }
 
+struct SummaryFilter<'a> {
+    permission: &'a str,
+    liveness: &'a str,
+}
+
 impl PgDocumentRepo {
     pub fn new(conn: DatabaseConnection, anchor_interval: u32) -> Self {
         Self {
@@ -173,9 +178,13 @@ impl PgDocumentRepo {
         let fragment = predicate_to_sql(visibility, VisibleKind::Document, "d", values.len() + 1);
         values.extend(fragment.binds);
 
+        let liveness = liveness_sql(VisibleKind::Document, "d");
         self.list_summaries(
             values,
-            &fragment.where_clause,
+            SummaryFilter {
+                permission: &fragment.where_clause,
+                liveness: &liveness,
+            },
             project_filter,
             folder_presence,
             after_id,
@@ -190,13 +199,18 @@ impl PgDocumentRepo {
     async fn list_summaries(
         &self,
         mut values: Vec<sea_orm::Value>,
-        permission: &str,
+        filter: SummaryFilter<'_>,
         project_filter: Option<ProjectId>,
         folder_presence: atlas_acta::ports::documents::FolderPresence,
         after_id: Option<uuid::Uuid>,
         limit: u64,
     ) -> Result<Vec<DocumentSummary>, DomainError> {
         use sea_orm::FromQueryResult;
+
+        let SummaryFilter {
+            permission,
+            liveness,
+        } = filter;
 
         #[derive(Debug, FromQueryResult)]
         struct Row {
@@ -247,8 +261,7 @@ impl PgDocumentRepo {
             FROM acta.documents d
             WHERE d.workspace_id = $1
               AND d.deleted_at IS NULL
-              AND {project_live}
-              AND {folder_live}
+              AND {liveness}
               AND {permission}
                {project_cond}
                {folder_presence_cond}
@@ -256,8 +269,6 @@ impl PgDocumentRepo {
             ORDER BY d.id
             LIMIT {limit}
             "#,
-            project_live = project_is_live_sql("d.project_id"),
-            folder_live = folder_chain_is_live_sql("d.folder_id"),
         );
 
         let rows = Row::find_by_statement(sea_orm::Statement::from_sql_and_values(
@@ -480,9 +491,17 @@ impl DocumentRepo for PgDocumentRepo {
             "#
         );
 
+        let liveness = format!(
+            "{} AND {}",
+            project_is_live_sql("d.project_id"),
+            folder_chain_is_live_sql("d.folder_id"),
+        );
         self.list_summaries(
             values,
-            &permission,
+            SummaryFilter {
+                permission: &permission,
+                liveness: &liveness,
+            },
             project_filter,
             folder_presence,
             after_id,

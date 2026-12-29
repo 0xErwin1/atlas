@@ -13,6 +13,7 @@ use atlas_acta::ids::{BoardId, ProjectId};
 use atlas_core::error::DomainError;
 use atlas_core::visibility::ListVisibility;
 use atlas_postgres::db_err;
+use sea_orm::sea_query::ArrayType;
 use sea_orm::{
     DatabaseBackend, DatabaseConnection, EntityTrait, FromQueryResult, Statement, Value,
 };
@@ -21,11 +22,7 @@ use uuid::Uuid;
 use crate::entities::boards_tasks::{board, board_from, task, task_from};
 use crate::entities::identity::{workspace, workspace_from};
 use crate::entities::workspace_core::{folder, folder_from, project, project_from};
-use crate::live_ancestors::{
-    board_chain_is_live_sql, comment_chain_is_live_sql, document_chain_is_live_sql,
-    folder_chain_is_live_sql, project_is_live_sql, task_chain_is_live_sql,
-};
-use crate::visibility_sql::{VisibleKind, predicate_to_sql};
+use crate::visibility_sql::{VisibleKind, liveness_sql, predicate_to_sql};
 
 pub struct PgVisibleListRepo {
     pub conn: DatabaseConnection,
@@ -54,7 +51,7 @@ impl PgVisibleListRepo {
         let query = ListQuery {
             kind: VisibleKind::Project,
             table: "projects",
-            liveness: "TRUE".to_string(),
+            liveness: liveness_sql(VisibleKind::Project, LISTED),
             filters: Vec::new(),
         };
 
@@ -77,11 +74,7 @@ impl PgVisibleListRepo {
         let query = ListQuery {
             kind: VisibleKind::Folder,
             table: "folders",
-            liveness: format!(
-                "{} AND {}",
-                project_is_live_sql(&format!("{LISTED}.project_id")),
-                folder_chain_is_live_sql(&format!("{LISTED}.id")),
-            ),
+            liveness: liveness_sql(VisibleKind::Folder, LISTED),
             filters: project.map(|id| ("project_id", id.0)).into_iter().collect(),
         };
 
@@ -104,7 +97,7 @@ impl PgVisibleListRepo {
         let query = ListQuery {
             kind: VisibleKind::Board,
             table: "boards",
-            liveness: board_chain_is_live_sql(&format!("{LISTED}.id")),
+            liveness: liveness_sql(VisibleKind::Board, LISTED),
             filters: project.map(|id| ("project_id", id.0)).into_iter().collect(),
         };
 
@@ -130,7 +123,7 @@ impl PgVisibleListRepo {
             table: "tasks",
             liveness: format!(
                 "{LISTED}.parent_task_id IS NULL AND {}",
-                task_chain_is_live_sql(&format!("{LISTED}.id")),
+                liveness_sql(VisibleKind::Task, LISTED),
             ),
             filters: board.map(|id| ("board_id", id.0)).into_iter().collect(),
         };
@@ -156,7 +149,7 @@ impl PgVisibleListRepo {
         membership_visibility: &ListVisibility,
         kinds: &[(VisibleKind, ListVisibility)],
     ) -> Result<Vec<Workspace>, DomainError> {
-        let mut ids: Vec<Uuid> = Vec::new();
+        let mut membership_ids: Vec<Uuid> = Vec::new();
         if let Some(member_principal) = member_principal {
             let mut values: Vec<Value> = vec![member_principal.into()];
             let membership = predicate_to_sql(
@@ -173,8 +166,12 @@ impl PgVisibleListRepo {
                  WHERE reach_membership.user_id = $1 AND w.deleted_at IS NULL AND {}",
                 membership.where_clause
             );
-            ids.extend(self.workspace_ids(sql, values).await?);
+            membership_ids = self.workspace_ids(sql, values).await?;
         }
+        membership_ids.sort_unstable();
+        membership_ids.dedup();
+        let mut ids: Vec<Uuid> = membership_ids.clone();
+        let excluded = (!membership_ids.is_empty()).then(|| workspace_array(&membership_ids));
 
         for (kind, visibility) in kinds {
             if matches!(visibility, ListVisibility::Nothing) {
@@ -188,9 +185,22 @@ impl PgVisibleListRepo {
             let mut values: Vec<Value> = Vec::new();
             let fragment = predicate_to_sql(visibility, *kind, alias, 1);
             values.extend(fragment.binds);
+            let excluded_param = excluded.as_ref().map(|excluded| {
+                values.push(excluded.clone());
+                values.len()
+            });
             let sql = if *kind == VisibleKind::Workspace {
+                let from = excluded_param.map_or_else(
+                    || "acta.workspaces w".to_string(),
+                    |param| {
+                        format!(
+                            "(SELECT w.* FROM acta.workspaces w \
+                              WHERE w.id NOT IN (SELECT unnest(${param}::uuid[])) OFFSET 0) w"
+                        )
+                    },
+                );
                 format!(
-                    "SELECT DISTINCT w.id AS workspace_id FROM acta.workspaces w \
+                    "SELECT DISTINCT w.id AS workspace_id FROM {from} \
                      WHERE w.deleted_at IS NULL AND ({})",
                     fragment.where_clause
                 )
@@ -198,8 +208,18 @@ impl PgVisibleListRepo {
                 let Some((table, liveness)) = kind_source(*kind) else {
                     continue;
                 };
+                let from = excluded_param.map_or_else(
+                    || format!("{table} {LISTED}"),
+                    |param| {
+                        format!(
+                            "(SELECT {LISTED}.* FROM {table} {LISTED} \
+                              WHERE {LISTED}.workspace_id NOT IN (SELECT unnest(${param}::uuid[])) \
+                              OFFSET 0) {LISTED}"
+                        )
+                    },
+                );
                 format!(
-                    "SELECT DISTINCT {LISTED}.workspace_id AS workspace_id FROM {table} {LISTED} \
+                    "SELECT DISTINCT {LISTED}.workspace_id AS workspace_id FROM {from} \
                      WHERE {liveness} AND ({})",
                     fragment.where_clause
                 )
@@ -213,18 +233,10 @@ impl PgVisibleListRepo {
         ids.sort_unstable();
         ids.dedup();
 
-        let mut values: Vec<Value> = Vec::new();
-        let mut placeholders: Vec<String> = Vec::with_capacity(ids.len());
-        for id in ids {
-            values.push(id.into());
-            placeholders.push(format!("${}", values.len()));
-        }
-        let sql = format!(
-            "SELECT w.* FROM acta.workspaces w \
-             WHERE w.deleted_at IS NULL AND w.id IN ({}) \
-             ORDER BY w.created_at ASC, w.id ASC",
-            placeholders.join(", ")
-        );
+        let values: Vec<Value> = vec![workspace_array(&ids)];
+        let sql = "SELECT w.* FROM acta.workspaces w \
+             WHERE w.deleted_at IS NULL AND w.id = ANY($1) \
+             ORDER BY w.created_at ASC, w.id ASC";
         let rows = workspace::Entity::find()
             .from_raw_sql(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -319,72 +331,31 @@ impl PgVisibleListRepo {
 /// The table and liveness condition of a kind's live rows, `None` for the
 /// workspace itself (the outer query owns its table).
 fn kind_source(kind: VisibleKind) -> Option<(&'static str, String)> {
-    let source = match kind {
+    let table = match kind {
         VisibleKind::Workspace => return None,
-        VisibleKind::Project => ("acta.projects", "listed.deleted_at IS NULL".to_string()),
-        VisibleKind::Folder => (
-            "acta.folders",
-            format!(
-                "listed.deleted_at IS NULL AND {} AND {}",
-                project_is_live_sql("listed.project_id"),
-                folder_chain_is_live_sql("listed.id"),
-            ),
-        ),
-        VisibleKind::Document => (
-            "acta.documents",
-            format!(
-                "listed.deleted_at IS NULL AND {} AND {}",
-                project_is_live_sql("listed.project_id"),
-                folder_chain_is_live_sql("listed.folder_id"),
-            ),
-        ),
-        VisibleKind::Board => (
-            "acta.boards",
-            format!(
-                "listed.deleted_at IS NULL AND {}",
-                board_chain_is_live_sql("listed.id")
-            ),
-        ),
-        VisibleKind::Task => (
-            "acta.tasks",
-            format!(
-                "listed.deleted_at IS NULL AND {}",
-                task_chain_is_live_sql("listed.id")
-            ),
-        ),
-        VisibleKind::Attachment => (
-            "acta.attachments",
-            format!(
-                "listed.deleted_at IS NULL AND CASE \
-                   WHEN listed.comment_id IS NOT NULL THEN {comment} \
-                   WHEN listed.document_id IS NOT NULL THEN {document} \
-                   WHEN listed.task_id IS NOT NULL THEN {task} \
-                   ELSE FALSE END",
-                comment = comment_chain_is_live_sql("listed.comment_id"),
-                document = document_chain_is_live_sql("listed.document_id"),
-                task = task_chain_is_live_sql("listed.task_id"),
-            ),
-        ),
-        VisibleKind::SavedSearch => (
-            "acta.saved_searches",
-            "listed.deleted_at IS NULL".to_string(),
-        ),
-        VisibleKind::TaskView => ("acta.task_views", "listed.deleted_at IS NULL".to_string()),
-        VisibleKind::Webhook => (
-            "acta.webhook_subscriptions",
-            "listed.deleted_at IS NULL".to_string(),
-        ),
-        VisibleKind::AutomationRule => (
-            "acta.automation_rules",
-            "listed.deleted_at IS NULL".to_string(),
-        ),
-        VisibleKind::IntegrationConfig => (
-            "acta.integration_configs",
-            "listed.deleted_at IS NULL".to_string(),
-        ),
+        VisibleKind::Project => "acta.projects",
+        VisibleKind::Folder => "acta.folders",
+        VisibleKind::Document => "acta.documents",
+        VisibleKind::Board => "acta.boards",
+        VisibleKind::Task => "acta.tasks",
+        VisibleKind::Attachment => "acta.attachments",
+        VisibleKind::SavedSearch => "acta.saved_searches",
+        VisibleKind::TaskView => "acta.task_views",
+        VisibleKind::Webhook => "acta.webhook_subscriptions",
+        VisibleKind::AutomationRule => "acta.automation_rules",
+        VisibleKind::IntegrationConfig => "acta.integration_configs",
     };
 
-    Some(source)
+    Some((table, liveness_sql(kind, LISTED)))
+}
+
+fn workspace_array(ids: &[Uuid]) -> Value {
+    Value::Array(
+        ArrayType::Uuid,
+        Some(Box::new(
+            ids.iter().map(|id| Value::Uuid(Some(*id))).collect(),
+        )),
+    )
 }
 
 /// What distinguishes one kind's V2 list: its table, its liveness beyond
