@@ -124,6 +124,24 @@ pub(crate) async fn list_workspace_attachments(
     let limit = params.limit.unwrap_or(50).clamp(1, 200) as u64;
     let owner_kind = parse_owner_kind(params.owner.as_deref())?;
 
+    let (may_read_docs, may_read_tasks) = match &auth.read_scopes {
+        Some(scopes) => (
+            scopes.allows(CapabilityFamily::Docs),
+            scopes.allows(CapabilityFamily::Tasks),
+        ),
+        None => (true, true),
+    };
+    let owner_kind = match (owner_kind, may_read_docs, may_read_tasks) {
+        (Some(AttachmentOwnerKind::Document), false, _)
+        | (Some(AttachmentOwnerKind::Task), _, false)
+        | (None, false, false) => {
+            return Ok(Json(Page::new(Vec::new(), None, false)));
+        }
+        (None, true, false) => Some(AttachmentOwnerKind::Document),
+        (None, false, true) => Some(AttachmentOwnerKind::Task),
+        (kind, _, _) => kind,
+    };
+
     let ctx = WorkspaceCtx::new(
         auth.workspace.id,
         crate::routes::documents::principal_to_actor(&auth.principal),

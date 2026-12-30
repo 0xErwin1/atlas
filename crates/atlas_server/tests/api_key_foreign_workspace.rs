@@ -31,6 +31,7 @@ use atlas_api::dtos::{
     CreateProjectRequest,
     boards_tasks::{CreateBoardRequest, CreateColumnRequest, CreateTaskRequest},
     documents::CreateDocumentRequest,
+    folders::CreateFolderRequest,
     groups::{AddGroupMemberRequest, CreateGroupRequest},
 };
 use atlas_client::AtlasClient;
@@ -53,10 +54,11 @@ const ENTRY_GATED_READS: [&str; 7] = [
     "/saved-searches",
 ];
 
-const SCOPES: [&str; 7] = [
+const SCOPES: [&str; 8] = [
     "tasks:read",
     "docs:read",
     "boards:read",
+    "folders:read",
     "projects:read",
     "task_views:read",
     "saved_searches:read",
@@ -170,6 +172,35 @@ async fn create_personal_key(
         body,
     )
     .await
+}
+
+async fn create_personal_key_scoped(
+    server: &TestServer,
+    creator: &AtlasClient,
+    scopes: &[&str],
+) -> (ApiKeyId, String) {
+    let (status, body) = post(
+        creator.token().expect("session token"),
+        api_url(server.base_url(), "custos", "/personal-api-keys"),
+        json!({ "name": "scoped-key", "scopes": scopes }),
+    )
+    .await;
+    secret_of((status, body))
+}
+
+async fn full_access_key(
+    server: &TestServer,
+    db: &TestDb,
+    creator: &AtlasClient,
+    root: bool,
+) -> (ApiKeyId, String) {
+    let (key, secret) = if root {
+        secret_of(create_agent_key(server, creator, None).await)
+    } else {
+        secret_of(create_personal_key(server, creator, None).await)
+    };
+    set_global(db, key).await;
+    (key, secret)
 }
 
 async fn create_agent_key(
@@ -418,12 +449,16 @@ async fn an_agent_key_is_not_created_for_an_unreachable_workspace() {
 // --- S4 ---------------------------------------------------------------------
 
 async fn add_member(db: &TestDb, ws: &Workspace, user: UserId) {
+    add_member_role(db, ws, user, MemberRole::Member).await;
+}
+
+async fn add_member_role(db: &TestDb, ws: &Workspace, user: UserId, role: MemberRole) {
     let ctx = WorkspaceCtx::new(
         ws.id,
         Actor::User(atlas_acta::actor::UserAttributionId(user.0)),
     );
     db.membership_repo()
-        .add(&ctx, user, MemberRole::Member)
+        .add(&ctx, user, role)
         .await
         .expect("add member");
 }
@@ -676,12 +711,21 @@ struct Split {
     victim: Victim,
     secret_project: atlas_acta::ids::ProjectId,
     secret_document: atlas_acta::ids::DocumentId,
+    open: Seeded,
+    secret: Seeded,
 }
 
 struct Seeded {
     project: atlas_acta::ids::ProjectId,
+    project_slug: String,
+    folder: uuid::Uuid,
+    board: uuid::Uuid,
     document: atlas_acta::ids::DocumentId,
+    document_slug: String,
     task: uuid::Uuid,
+    task_readable: String,
+    document_attachment: uuid::Uuid,
+    task_attachment: uuid::Uuid,
 }
 
 async fn seed_half(owner: &AtlasClient, ws: &str, label: &str, visibility: &str) -> Seeded {
@@ -700,6 +744,18 @@ async fn seed_half(owner: &AtlasClient, ws: &str, label: &str, visibility: &str)
         )
         .await
         .expect("create project");
+    let folder = owner
+        .acta()
+        .create_folder(
+            ws,
+            &slug,
+            CreateFolderRequest {
+                name: format!("{label} Folder"),
+                parent_folder_id: None,
+            },
+        )
+        .await
+        .expect("create folder");
     let board = owner
         .acta()
         .create_board(
@@ -750,13 +806,13 @@ async fn seed_half(owner: &AtlasClient, ws: &str, label: &str, visibility: &str)
             &slug,
             CreateDocumentRequest {
                 title: format!("{label} needle doc"),
-                folder_id: None,
+                folder_id: Some(folder.id),
                 content: Some("needle".to_string()),
             },
         )
         .await
         .expect("create document");
-    owner
+    let task_attachment = owner
         .acta()
         .upload_task_attachment(
             ws,
@@ -767,7 +823,7 @@ async fn seed_half(owner: &AtlasClient, ws: &str, label: &str, visibility: &str)
         )
         .await
         .expect("upload task attachment");
-    owner
+    let document_attachment = owner
         .acta()
         .upload_attachment(
             ws,
@@ -781,8 +837,15 @@ async fn seed_half(owner: &AtlasClient, ws: &str, label: &str, visibility: &str)
 
     Seeded {
         project: atlas_acta::ids::ProjectId(project.id),
+        project_slug: slug,
+        folder: folder.id,
+        board: board.id,
         document: atlas_acta::ids::DocumentId(document.id),
+        document_slug: document.slug.expect("document slug"),
         task: task.id,
+        task_readable: task.readable_id,
+        document_attachment: document_attachment.id,
+        task_attachment: task_attachment.id,
     }
 }
 
@@ -824,6 +887,8 @@ async fn seed_split(server: &TestServer, db: &TestDb) -> Split {
         victim: Victim { owner, ws },
         secret_project: secret.project,
         secret_document: secret.document,
+        open,
+        secret,
     }
 }
 
@@ -837,7 +902,35 @@ const LISTS: [(&str, &str); 6] = [
     ("/activity", "task_readable_id"),
 ];
 
-type Reach = BTreeMap<&'static str, BTreeSet<String>>;
+/// Every V1 list and search whose rows are filtered by the caller's grants.
+const ALL_LISTS: [(&str, &str); 14] = [
+    ("/search?q=needle", "title"),
+    ("/search?q=needle&mode=hybrid", "title"),
+    ("/search?q=needle&mode=semantic", "title"),
+    ("/semantic-search?q=needle", "title"),
+    ("/attachments", "file_name"),
+    ("/projects", "slug"),
+    ("/activity", "task_readable_id"),
+    ("/tasks", "readable_id"),
+    ("/projects/open-project/documents", "title"),
+    ("/projects/secret-project/documents", "title"),
+    ("/projects/open-project/folders", "name"),
+    ("/projects/secret-project/folders", "name"),
+    ("/projects/open-project/boards", "name"),
+    ("/projects/secret-project/boards", "name"),
+];
+
+const MEMBER_HALVES: [&str; 14] = [
+    "O", "O", "O", "O", "O", "O", "O", "O", "O", "404", "O", "404", "O", "404",
+];
+const ALL_HALVES: [&str; 14] = [
+    "OS", "OS", "OS", "OS", "OS", "OS", "OS", "OS", "O", "S", "O", "S", "O", "S",
+];
+const GUEST_HALVES: [&str; 14] = [
+    "S", "S", "S", "S", "S", "404", "404", "404", "404", "404", "404", "404", "404", "404",
+];
+
+type Reach = BTreeMap<String, BTreeSet<String>>;
 
 /// Walks a list one row per page; a short page means filtering ran after LIMIT.
 async fn walk(server: &TestServer, token: &str, path: &str, field: &str) -> BTreeSet<String> {
@@ -871,21 +964,25 @@ async fn walk(server: &TestServer, token: &str, path: &str, field: &str) -> BTre
     panic!("{path} never ended");
 }
 
-async fn reach(server: &TestServer, token: &str, ws: &str) -> Reach {
+async fn reach_for(server: &TestServer, token: &str, ws: &str, lists: &[(&str, &str)]) -> Reach {
     let mut reach = Reach::new();
-    for (path, field) in LISTS {
+    for (path, field) in lists {
         let rows = walk(server, token, &format!("/workspaces/{ws}{path}"), field).await;
-        reach.insert(path, rows);
+        reach.insert(path.to_string(), rows);
     }
     reach
 }
 
+async fn reach(server: &TestServer, token: &str, ws: &str) -> Reach {
+    reach_for(server, token, ws, &LISTS).await
+}
+
 /// Which halves each list shows, as `O`, `S`, `OS`, empty or `404`.
-fn halves(reach: &Reach) -> Vec<String> {
-    LISTS
+fn halves_for(lists: &[(&str, &str)], reach: &Reach) -> Vec<String> {
+    lists
         .iter()
         .map(|(path, _)| {
-            let rows = &reach[path];
+            let rows = &reach[*path];
             if rows.contains("404") {
                 return "404".to_string();
             }
@@ -903,6 +1000,10 @@ fn halves(reach: &Reach) -> Vec<String> {
             halves
         })
         .collect()
+}
+
+fn halves(reach: &Reach) -> Vec<String> {
+    halves_for(&LISTS, reach)
 }
 
 /// The session and a key holding a workspace grant must see the same rows.
@@ -1032,6 +1133,330 @@ async fn an_owners_key_stays_within_its_own_grant() {
 
     let as_key = reach(&server, &secret, &ws.slug).await;
     assert_eq!(halves(&as_key), ["S"; 6], "{as_key:?}");
+
+    db.teardown().await;
+}
+
+fn expected_halves(expected: &[&str; 14]) -> Vec<String> {
+    expected.iter().map(|half| half.to_string()).collect()
+}
+
+async fn assert_full_access_matches_creator(
+    server: &TestServer,
+    db: &TestDb,
+    creator: &AtlasClient,
+    ws: &str,
+    root: bool,
+    expected: &[&str; 14],
+) {
+    let (_, secret) = full_access_key(server, db, creator, root).await;
+    let as_key = reach_for(server, &secret, ws, &ALL_LISTS).await;
+    assert_eq!(
+        halves_for(&ALL_LISTS, &as_key),
+        expected_halves(expected),
+        "key: {as_key:?}"
+    );
+    let as_creator = reach_for(
+        server,
+        creator.token().expect("session token"),
+        ws,
+        &ALL_LISTS,
+    )
+    .await;
+    assert_eq!(
+        halves_for(&ALL_LISTS, &as_creator),
+        expected_halves(expected),
+        "creator: {as_creator:?}"
+    );
+    assert_eq!(as_key, as_creator);
+}
+
+/// Every resource the key may open one by one returns 200, and every resource
+/// outside the expected half returns 404.
+async fn assert_opens(server: &TestServer, token: &str, split: &Split, open: bool, secret: bool) {
+    let ws = &split.victim.ws.slug;
+    let cases = [
+        (
+            format!("/workspaces/{ws}/projects/{}", split.open.project_slug),
+            open,
+        ),
+        (
+            format!("/workspaces/{ws}/projects/{}", split.secret.project_slug),
+            secret,
+        ),
+        (
+            format!("/workspaces/{ws}/documents/{}", split.open.document_slug),
+            open,
+        ),
+        (
+            format!("/workspaces/{ws}/documents/{}", split.secret.document_slug),
+            secret,
+        ),
+        (
+            format!("/workspaces/{ws}/tasks/{}", split.open.task_readable),
+            open,
+        ),
+        (
+            format!("/workspaces/{ws}/tasks/{}", split.secret.task_readable),
+            secret,
+        ),
+        (
+            format!("/workspaces/{ws}/folders/{}", split.open.folder),
+            open,
+        ),
+        (
+            format!("/workspaces/{ws}/folders/{}", split.secret.folder),
+            secret,
+        ),
+        (
+            format!("/workspaces/{ws}/boards/{}", split.open.board),
+            open,
+        ),
+        (
+            format!("/workspaces/{ws}/boards/{}", split.secret.board),
+            secret,
+        ),
+        (
+            format!(
+                "/workspaces/{ws}/attachments/{}",
+                split.open.document_attachment
+            ),
+            open,
+        ),
+        (
+            format!(
+                "/workspaces/{ws}/attachments/{}",
+                split.secret.document_attachment
+            ),
+            secret,
+        ),
+        (
+            format!(
+                "/workspaces/{ws}/attachments/{}",
+                split.open.task_attachment
+            ),
+            open,
+        ),
+        (
+            format!(
+                "/workspaces/{ws}/attachments/{}",
+                split.secret.task_attachment
+            ),
+            secret,
+        ),
+    ];
+
+    for (path, should_open) in cases {
+        let (status, body) = get(server, token, &path).await;
+        if should_open {
+            assert_eq!(status, 200, "GET {path}: {body}");
+        } else {
+            assert_eq!(status, 404, "GET {path}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn full_access_keys_of_workspace_members_list_and_open_exactly_their_reach() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let split = seed_split(&server, &db).await;
+    let ws = split.victim.ws.slug.clone();
+
+    let (member, _, member_user) = support::login_user_with_workspace(&server, &db, "member").await;
+    add_member(&db, &split.victim.ws, member_user.id).await;
+    let (admin, _, admin_user) = support::login_user_with_workspace(&server, &db, "admin").await;
+    add_member_role(&db, &split.victim.ws, admin_user.id, MemberRole::Admin).await;
+    let (system_admin, _) = support::login_system_admin(&server, &db).await;
+    let root = support::login_root_user(&server, &db).await;
+
+    let (_, member_secret) = full_access_key(&server, &db, &member, false).await;
+    assert_opens(&server, &member_secret, &split, true, false).await;
+    let (_, admin_secret) = full_access_key(&server, &db, &admin, false).await;
+    assert_opens(&server, &admin_secret, &split, true, true).await;
+    let (_, root_secret) = full_access_key(&server, &db, &root, true).await;
+    assert_opens(&server, &root_secret, &split, true, true).await;
+
+    for (creator, root_creator, expected) in [
+        (&member, false, &MEMBER_HALVES),
+        (&split.victim.owner, false, &ALL_HALVES),
+        (&admin, false, &ALL_HALVES),
+        (&system_admin, false, &ALL_HALVES),
+        (&root, true, &ALL_HALVES),
+    ] {
+        assert_full_access_matches_creator(&server, &db, creator, &ws, root_creator, expected)
+            .await;
+    }
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn full_access_keys_of_guests_list_exactly_what_the_guest_can_search() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let split = seed_split(&server, &db).await;
+    let ws = split.victim.ws.slug.clone();
+
+    let (doc_guest, doc_user) = support::login_user(&server, &db, "doc-guest").await;
+    seed_grant_on(
+        &db,
+        &split.victim.ws,
+        ResourceRef::Document(split.secret_document),
+        Some(doc_user.id),
+        None,
+    )
+    .await;
+    assert_full_access_matches_creator(&server, &db, &doc_guest, &ws, false, &GUEST_HALVES).await;
+
+    let (project_guest, project_user) = support::login_user(&server, &db, "project-guest").await;
+    seed_grant_on(
+        &db,
+        &split.victim.ws,
+        ResourceRef::Project(split.secret_project),
+        Some(project_user.id),
+        None,
+    )
+    .await;
+    assert_full_access_matches_creator(&server, &db, &project_guest, &ws, false, &GUEST_HALVES)
+        .await;
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn full_access_keys_of_disabled_and_removed_creators_get_nothing() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let split = seed_split(&server, &db).await;
+    let ws = split.victim.ws.slug.clone();
+
+    let (disabled, _, disabled_user) =
+        support::login_user_with_workspace(&server, &db, "disabled").await;
+    add_member(&db, &split.victim.ws, disabled_user.id).await;
+    let (_, disabled_secret) = full_access_key(&server, &db, &disabled, false).await;
+    db.conn()
+        .execute_unprepared(&format!(
+            "UPDATE custos.users SET disabled_at = now() WHERE id = '{}'",
+            disabled_user.id.0
+        ))
+        .await
+        .expect("disable creator");
+
+    let (removed, _, removed_user) =
+        support::login_user_with_workspace(&server, &db, "removed").await;
+    add_member(&db, &split.victim.ws, removed_user.id).await;
+    let (_, removed_secret) = full_access_key(&server, &db, &removed, false).await;
+    split
+        .victim
+        .owner
+        .acta()
+        .remove_member(&ws, removed_user.id.0)
+        .await
+        .expect("remove member");
+
+    for (path, _) in ALL_LISTS {
+        let (status, body) = get(
+            &server,
+            &disabled_secret,
+            &format!("/workspaces/{ws}{path}"),
+        )
+        .await;
+        assert_eq!(
+            status, 401,
+            "disabled creator must get nothing on {path}: {body}"
+        );
+    }
+    let (status, _) = get(&server, &disabled_secret, "/workspaces").await;
+    assert_eq!(status, 401, "disabled creator must list no workspaces");
+
+    let reach = reach_for(&server, &removed_secret, &ws, &ALL_LISTS).await;
+    for (path, _) in ALL_LISTS {
+        assert_eq!(
+            reach[path],
+            BTreeSet::from(["404".to_string()]),
+            "{path} must be closed: {reach:?}"
+        );
+    }
+    assert!(
+        !listed_workspaces(&server, &removed_secret)
+            .await
+            .contains(&ws)
+    );
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn full_access_key_stays_within_its_scopes_and_toggles_off_next_request() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let split = seed_split(&server, &db).await;
+    let ws = split.victim.ws.slug.clone();
+
+    let (key_id, secret) =
+        create_personal_key_scoped(&server, &split.victim.owner, &["tasks:read"]).await;
+    set_global(&db, key_id).await;
+
+    for path in [
+        "/search?q=needle",
+        "/search?q=needle&mode=hybrid",
+        "/search?q=needle&mode=semantic",
+        "/semantic-search?q=needle",
+    ] {
+        let (status, body) = get(&server, &secret, &format!("/workspaces/{ws}{path}")).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let page: Value = serde_json::from_str(&body).expect("json page");
+        let items = page["items"].as_array().expect("items");
+        assert!(!items.is_empty(), "{path}: {body}");
+        assert!(
+            items.iter().all(|item| item["title"]
+                .as_str()
+                .expect("title")
+                .to_lowercase()
+                .contains("task")),
+            "docs leaked without docs:read on {path}: {body}"
+        );
+    }
+
+    let (status, body) = get(&server, &secret, &format!("/workspaces/{ws}/attachments")).await;
+    assert_eq!(status, 200, "/attachments: {body}");
+    let page: Value = serde_json::from_str(&body).expect("attachments page");
+    let items = page["items"].as_array().expect("items");
+    assert!(!items.is_empty(), "attachments: {body}");
+    assert!(
+        items.iter().all(|item| item["file_name"]
+            .as_str()
+            .expect("file_name")
+            .ends_with("-task.txt")),
+        "document attachments leaked without docs:read: {body}"
+    );
+
+    let (status, _) = get(
+        &server,
+        &secret,
+        &format!("/workspaces/{ws}/projects/open-project/documents"),
+    )
+    .await;
+    assert_eq!(status, 403, "document list requires docs:read");
+
+    split
+        .victim
+        .owner
+        .custos()
+        .set_personal_api_key_global(key_id.0, false)
+        .await
+        .expect("owner turns full access off");
+    let (status, body) = get(
+        &server,
+        &secret,
+        &format!("/workspaces/{ws}/search?q=needle"),
+    )
+    .await;
+    assert_eq!(
+        status, 404,
+        "full access off must apply next request: {body}"
+    );
 
     db.teardown().await;
 }

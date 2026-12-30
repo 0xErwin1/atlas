@@ -561,12 +561,15 @@ impl<'a> Clauses<'a> {
     }
 }
 
-/// A key's row must pass both the key's own condition and the condition its
-/// creator passes as a user. `as_user` receives the SQL expression of the
-/// creator's id and whether the creator is root or a system admin. `$2` is the
-/// key id; a disabled creator gets no rows.
+/// A key's row must pass both its own condition and the condition its creator
+/// passes as a user. A full-access (`is_global`) key passes its own condition
+/// without holding a grant; the creator's condition still applies. `as_user`
+/// receives the SQL expression of the creator's id and whether the creator is
+/// root or a system admin. `$2` is the key id; a disabled creator gets no rows.
 pub fn key_within_creator(as_key: &str, as_user: impl FnOnce(&str, &str) -> String) -> String {
     const CREATOR: &str = "(SELECT created_by_user_id FROM custos.api_keys WHERE id = $2)";
+    const KEY_IS_GLOBAL: &str =
+        "COALESCE((SELECT is_global FROM custos.api_keys WHERE id = $2), false)";
 
     let superadmin = format!(
         "EXISTS (SELECT 1 FROM custos.users WHERE id = {CREATOR} AND (is_root OR is_system_admin))"
@@ -574,7 +577,7 @@ pub fn key_within_creator(as_key: &str, as_user: impl FnOnce(&str, &str) -> Stri
     let as_creator = as_user(CREATOR, &superadmin);
 
     format!(
-        "({as_key})
+        "({KEY_IS_GLOBAL} OR ({as_key}))
          AND ({as_creator})
          AND EXISTS (SELECT 1 FROM custos.users WHERE id = {CREATOR} AND disabled_at IS NULL)"
     )
@@ -617,21 +620,10 @@ pub fn task_permission(principal: &Principal, bypass: bool) -> String {
 
 /// The condition under which `principal` can open the task row `t`, joined to
 /// its live project `p`: the answer the V1 resolver gives on the task itself.
-/// Beyond [`task_permission`], which search keeps, it counts folder grants,
-/// group grants, and a global key's inherited reach.
+/// Beyond [`task_permission`], which search keeps, it counts folder grants and
+/// group grants.
 pub fn task_open_permission(principal: &Principal, bypass: bool) -> String {
-    match principal {
-        Principal::ApiKey(_) => {
-            let as_key = build_task_open_permission(&Clauses::grants_only("api_key_id"));
-            key_permission(
-                &format!("(SELECT is_global FROM custos.api_keys WHERE id = $2) OR {as_key}"),
-                build_task_open_permission,
-            )
-        }
-        Principal::User(_) | Principal::Group(_) => {
-            permission_for(principal, bypass, build_task_open_permission)
-        }
-    }
+    permission_for(principal, bypass, build_task_open_permission)
 }
 
 fn build_task_open_permission(clauses: &Clauses<'_>) -> String {
