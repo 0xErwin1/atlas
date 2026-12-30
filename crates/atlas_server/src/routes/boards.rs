@@ -485,10 +485,13 @@ pub(crate) async fn delete_board(
 ) -> Result<StatusCode, ApiError> {
     let actor = principal_to_actor(&auth.principal);
     let ctx = WorkspaceCtx::new(auth.workspace.id, actor);
-    let items =
-        crate::authz::tree::board_tree(&state.db, auth.workspace.id, auth.resource.0.id).await?;
-    let questions = crate::authz::tree::delete_questions(&items)?;
-    authorize_tree_delete(&state, &auth.principal, &questions).await?;
+    if state.enforce_authorize == EnforcementMode::On {
+        let items =
+            crate::authz::tree::board_tree(&state.db, auth.workspace.id, auth.resource.0.id)
+                .await?;
+        let questions = crate::authz::tree::delete_questions(&items)?;
+        authorize_tree_delete(&state, &auth.principal, &questions).await?;
+    }
     let repo = PgBoardRepo::new((*state.db).clone());
 
     repo.soft_delete_board(&ctx, auth.resource.0.id)

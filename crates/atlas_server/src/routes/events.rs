@@ -379,7 +379,16 @@ async fn resolve_event_access(state: &ConnectionState, event: &LiveEvent) -> boo
     };
 
     let (kind, id) = if enforced && deletion {
-        let Some(segment) = chain.segments.get(1).or_else(|| chain.segments.first()) else {
+        // `task.deleted` and `column.deleted` key the live board, which V2
+        // still sees, so the board itself is the closest live container; the
+        // other deletion events key the deleted row, whose closest live
+        // container is the next chain segment.
+        let segment = if matches!(event.event_type.as_str(), "task.deleted" | "column.deleted") {
+            chain.segments.first()
+        } else {
+            chain.segments.get(1).or_else(|| chain.segments.first())
+        };
+        let Some(segment) = segment else {
             return false;
         };
         match segment.resource {

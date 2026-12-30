@@ -416,25 +416,43 @@ pub(crate) async fn copy_folder(
 
     let filter = if state.enforce_authorize == EnforcementMode::On {
         let items = tree::folder_tree(&state.db, auth.workspace.id, source.id).await?;
-        let mut readable = Vec::new();
+        let mut candidates = Vec::new();
         for item in &items {
             if matches!(item.kind.as_str(), "folder" | "document" | "board") {
-                readable.push((
+                // A copied folder or document is re-created, so it is gated by
+                // its own `copy` action besides `read`; a board has no copy
+                // action (it is copied structurally), so `read` alone gates it.
+                let copy = match item.kind.as_str() {
+                    "folder" | "document" => Some(acta_core_action(&item.kind, "copy")?),
+                    _ => None,
+                };
+                candidates.push((
                     item.kind.clone(),
                     item.id,
                     acta_core_action(&item.kind, "read")?,
+                    copy,
                     acta_core_ref(&item.kind, item.id)?,
                 ));
             }
         }
-        let questions: Vec<_> = readable
-            .iter()
-            .map(|(_, _, action, target)| (action.clone(), target.clone()))
-            .collect();
+        let mut questions = Vec::new();
+        for (_, _, read, copy, target) in &candidates {
+            questions.push((read.clone(), target.clone()));
+            if let Some(copy) = copy {
+                questions.push((copy.clone(), target.clone()));
+            }
+        }
         let decisions = can_secondary_see_batch(&state, &auth.principal, &questions).await?;
+        let mut allowed = decisions.into_iter();
         let mut filter = CopyFilter::default();
-        for ((kind, id, _, _), allowed) in readable.iter().zip(decisions) {
-            if !allowed {
+        for (kind, id, _, copy, _) in &candidates {
+            let read_allowed = allowed.next().unwrap_or(false);
+            let copy_allowed = if copy.is_some() {
+                allowed.next().unwrap_or(false)
+            } else {
+                true
+            };
+            if !read_allowed || !copy_allowed {
                 continue;
             }
             match kind.as_str() {

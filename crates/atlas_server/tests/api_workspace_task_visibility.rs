@@ -784,10 +784,32 @@ async fn full_access_keys_of_privileged_disabled_and_removed_creators_follow_the
         ))
         .await;
 
-    for (name, client, expected) in [
-        ("system admin", &system_admin_key, &every),
-        ("root", &root_key, &every),
-    ] {
+    // L3 (accepted): under enforcement a system admin has no implicit Acta
+    // access, so their key is denied the list instead of listing everything.
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        let result = system_admin_key
+            .acta()
+            .list_workspace_tasks(&world.ws, &WorkspaceTaskQueryParams::default())
+            .await;
+        assert!(
+            matches!(result, Err(ClientError::Api(ref problem)) if problem.status == 404),
+            "system admin: workspace task list must be denied, got: {result:?}"
+        );
+    } else {
+        let listed = listed(
+            &system_admin_key,
+            &world.ws,
+            &WorkspaceTaskQueryParams::default(),
+            200,
+        )
+        .await;
+        let listed: BTreeSet<String> = listed.into_iter().collect();
+        assert_eq!(&listed, &every, "system admin: workspace task list");
+        let openable = openable(&world, &system_admin_key).await;
+        assert_eq!(&openable, &every, "system admin: openable tasks");
+    }
+
+    for (name, client, expected) in [("root", &root_key, &every)] {
         let listed = listed(client, &world.ws, &WorkspaceTaskQueryParams::default(), 200).await;
         let listed: BTreeSet<String> = listed.into_iter().collect();
         assert_eq!(&listed, expected, "{name}: workspace task list");

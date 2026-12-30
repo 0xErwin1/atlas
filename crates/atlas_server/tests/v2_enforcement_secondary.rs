@@ -9,10 +9,22 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use atlas_core::registry::build;
+use async_trait::async_trait;
+use atlas_acta::provider::ActaResourceProvider;
+use atlas_acta_postgres::repos::resource_store::PgActaResourceStore;
+use atlas_core::capabilities::{CapabilityError, ProviderCatalog, ResourceFacts, ResourceProvider};
+use atlas_core::ids::{PrincipalSetId, ResourceRef};
+use atlas_core::registry::{ComponentId, build};
+use atlas_custos::authorize::{AuthorizationSettings, ProviderSet};
+use atlas_custos::eval::DenyMode;
+use atlas_custos_postgres::repos::authorize::{PgAuthorizationFactsStore, PgGroupMembershipSource};
 use atlas_server::authz::v2_access::upgrade_membership_roles;
+use atlas_server::authz::v2_service::{
+    ServerAuthorizationService, TokioSleeper, validation_catalog,
+};
 use atlas_server::config::{DenyModeConfig, EnforcementMode};
 use atlas_server::live::{LiveEvent, LiveEventHub};
 use atlas_server::reg5::{StorageBackend, reg5_component_entries};
@@ -617,4 +629,237 @@ async fn live_events_reach_a_scoped_key_and_announce_deletions() {
         db.teardown().await;
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// S25: a task.deleted event on a live board reaches a board-only grantee.
+#[tokio::test]
+async fn a_task_deleted_event_reaches_a_board_grantee() {
+    let db = TestDb::create().await.unwrap();
+    let w = World::new(&db, EnforcementMode::On, DenyModeConfig::Disabled).await;
+    let (reader, user) = login_user(&w.server, &db, "board-reader").await;
+    w.setup(
+        "acta",
+        "/members",
+        json!({"user_id": user.id.0, "role": "member"}),
+    )
+    .await;
+    let (board, column, _) = w.project().await;
+    let token = reader.token().unwrap().to_string();
+    let (status, body) = w
+        .call(
+            &w.owner,
+            "POST",
+            "custos",
+            "!/grants",
+            json!({
+                "subject": {"kind": "principal", "id": user.id.0.to_string()},
+                "target": {"kind": "ref", "value": format!("acta::board::{board}")},
+                "authority": {"kind": "builtin", "name": "viewer", "version": 2},
+            }),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let task = w.task(&board, &column).await;
+    let mut stream = w.stream(&token).await;
+    let (status, _) = w
+        .call(
+            &w.owner,
+            "DELETE",
+            "acta",
+            &format!("/tasks/{task}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 204);
+    w.hub.publish(LiveEvent {
+        workspace_id: w.ws_id,
+        project_id: None,
+        board_id: Some(board.parse().unwrap()),
+        document_id: None,
+        event_type: "task.deleted".to_string(),
+        payload: "{}".into(),
+    });
+    w.publish("task.sentinel", None, None);
+    assert!(
+        arrives(&mut stream, "task.deleted", "task.sentinel").await,
+        "a board grantee who could open the task must be told of its deletion"
+    );
+    db.teardown().await;
+}
+
+/// S26: a document denied only document::copy is not copied with its folder.
+#[tokio::test]
+async fn a_copy_denied_document_is_left_out_of_the_folder_copy() {
+    let db = TestDb::create().await.unwrap();
+    let w = World::new(&db, EnforcementMode::On, DenyModeConfig::Enforced).await;
+    w.project().await;
+    let folder = w.id("/projects/aaa/folders", json!({"name": "tree"})).await;
+    let doc = w.doc("keep-in-place", json!(folder)).await;
+    let root = support::login_root_user(&w.server, &db).await;
+    let (status, body) = w
+        .call(
+            root.token().unwrap(),
+            "POST",
+            "custos",
+            "!/denies",
+            json!({
+                "subject": {"kind": "principal", "id": w.member_id},
+                "target": {"kind": "ref", "value": format!("acta::document::{}", text(&doc["id"]))},
+                "actions": ["acta::document::copy"],
+            }),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let (_, before) = w
+        .call(
+            &w.member,
+            "GET",
+            "acta",
+            "/projects/aaa/documents",
+            Value::Null,
+        )
+        .await;
+    let before_count = before["items"].as_array().unwrap().len();
+    let (status, body) = w
+        .call(
+            &w.member,
+            "POST",
+            "acta",
+            &format!("/folders/{folder}/copy"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let (_, after) = w
+        .call(
+            &w.member,
+            "GET",
+            "acta",
+            "/projects/aaa/documents",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        after["items"].as_array().unwrap().len(),
+        before_count,
+        "a copy-denied document must not be copied: {after}"
+    );
+    db.teardown().await;
+}
+
+/// The acta provider with one target's ancestry lost: `resource_facts`
+/// reports the target as existing with no path, the per-target evaluation
+/// failure a broken facts backend produces. Everything else delegates to the
+/// real provider, so only questions about that target fail.
+struct AncestryLostProvider {
+    inner: ActaResourceProvider<PgActaResourceStore>,
+    lost: ResourceRef,
+}
+
+#[async_trait]
+impl ResourceProvider for AncestryLostProvider {
+    async fn validate_ref(&self, resource: &ResourceRef) -> Result<bool, CapabilityError> {
+        self.inner.validate_ref(resource).await
+    }
+
+    async fn path_of(&self, resource: &ResourceRef) -> Result<Vec<ResourceRef>, CapabilityError> {
+        self.inner.path_of(resource).await
+    }
+
+    async fn ancestors(&self, resource: &ResourceRef) -> Result<Vec<ResourceRef>, CapabilityError> {
+        self.inner.ancestors(resource).await
+    }
+
+    async fn members_of(
+        &self,
+        set: &PrincipalSetId,
+    ) -> Result<Vec<atlas_core::ids::PrincipalId>, CapabilityError> {
+        self.inner.members_of(set).await
+    }
+
+    async fn catalog(&self) -> Result<ProviderCatalog, CapabilityError> {
+        self.inner.catalog().await
+    }
+
+    async fn resource_facts(
+        &self,
+        resources: &[ResourceRef],
+    ) -> Result<Vec<ResourceFacts>, CapabilityError> {
+        let mut facts = self.inner.resource_facts(resources).await?;
+        for fact in &mut facts {
+            if fact.resource == self.lost {
+                fact.path = None;
+            }
+        }
+        Ok(facts)
+    }
+}
+
+/// Advisory: one unanswerable target of a batch is the same outage a single
+/// question's failure is — a 503 — never an item silently left out.
+#[tokio::test]
+async fn an_unanswerable_batch_target_is_503_not_a_hidden_item() {
+    let db = TestDb::create().await.unwrap();
+    let w = World::new(&db, EnforcementMode::On, DenyModeConfig::Disabled).await;
+    w.project().await;
+    let folder = w.id("/projects/aaa/folders", json!({"name": "tree"})).await;
+    let doc = w.doc("d", json!(folder)).await;
+
+    let broken_state = AppState::for_test(db.conn().clone()).await.unwrap();
+    let acta = ComponentId::new("acta")
+        .ok()
+        .and_then(|id| broken_state.registry.get(&id))
+        .expect("the registry declares acta");
+    let lost: ResourceRef = format!("acta::document::{}", text(&doc["id"]))
+        .parse()
+        .unwrap();
+    let service = ServerAuthorizationService::new(
+        ProviderSet::new().with(
+            "acta",
+            Arc::new(AncestryLostProvider {
+                inner: ActaResourceProvider::new(
+                    PgActaResourceStore {
+                        conn: db.conn().clone(),
+                    },
+                    &acta.authorization,
+                ),
+                lost,
+            }),
+        ),
+        PgAuthorizationFactsStore {
+            conn: db.conn().clone(),
+        },
+        PgGroupMembershipSource {
+            conn: db.conn().clone(),
+        },
+        Arc::new(TokioSleeper),
+        AuthorizationSettings::new(
+            validation_catalog(&broken_state.registry).unwrap(),
+            DenyMode::Disabled,
+        ),
+    );
+    let state = broken_state
+        .with_enforce_mode(EnforcementMode::On)
+        .with_authorization_service(Arc::new(service));
+    let broken = TestServer::spawn_with_state(state).await;
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v2/acta/workspaces/{}/folders/{folder}/copy",
+            broken.base_url(),
+            w.ws
+        ))
+        .bearer_auth(&w.member)
+        .header("x-atlas-csrf", "1")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap();
+    assert_eq!(
+        status, 503,
+        "an unanswerable copy question must be 503, not a silently filtered copy: {body}"
+    );
+    db.teardown().await;
 }

@@ -1125,8 +1125,9 @@ pub async fn can_secondary_see_batch(
             .await
             .map_err(crate::authz::v2_caller::unavailable)?;
         for ((index, _), answer) in entries.into_iter().zip(answers) {
+            let answer = answer.map_err(crate::authz::v2_caller::unavailable)?;
             if let Some(slot) = decisions.get_mut(index) {
-                *slot = matches!(answer, Ok(evaluated) if evaluated.decision == Decision::Allowed);
+                *slot = answer.decision == Decision::Allowed;
             }
         }
     }

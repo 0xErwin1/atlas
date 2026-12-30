@@ -293,6 +293,24 @@ fn status_is(result: &Result<impl Sized, ClientError>, expected: u16) -> bool {
     matches!(result, Err(ClientError::Api(problem)) if problem.status == expected)
 }
 
+/// L3 (accepted divergence): V1 forbids a key without the route's family
+/// action, while V2 answers the same key not-found, because its ceiling
+/// holds no action to ask about.
+fn family_denied_status() -> u16 {
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        404
+    } else {
+        403
+    }
+}
+
+/// L7 (accepted divergence): a key granted only the V1 workspace-viewer row
+/// seeded straight into the repository holds no V2 grant, so under
+/// enforcement it is denied every route.
+fn workspace_grant_key_runs() -> bool {
+    support::test_enforce_mode() != atlas_server::config::EnforcementMode::On
+}
+
 #[tokio::test]
 async fn scoped_keys_see_only_their_family_in_every_list_and_search_mode() {
     let f = Fixture::create().await;
@@ -325,6 +343,9 @@ async fn scoped_keys_see_only_their_family_in_every_list_and_search_mode() {
             true,
         ),
     ] {
+        if !full_access && !workspace_grant_key_runs() {
+            continue;
+        }
         let client = f.key(scopes, full_access).await;
 
         for mode in [None, Some("hybrid"), Some("semantic")] {
@@ -405,13 +426,15 @@ async fn scoped_keys_see_only_their_family_in_every_list_and_search_mode() {
             let page =
                 document_list.unwrap_or_else(|error| panic!("{label} document list: {error:?}"));
             assert!(page.items.iter().any(|item| item.id == f.doc_id));
+            // The workspace task list gate is the handler's own scope check,
+            // which enforcement does not replace, so it stays 403.
             assert!(
                 status_is(&task_list, 403),
                 "{label} workspace task list must require tasks:read: {task_list:?}"
             );
         } else {
             assert!(
-                status_is(&document_list, 403),
+                status_is(&document_list, family_denied_status()),
                 "{label} document list must require docs:read: {document_list:?}"
             );
             let page = task_list.unwrap_or_else(|error| panic!("{label} task list: {error:?}"));
@@ -428,6 +451,8 @@ async fn scoped_keys_see_only_their_family_in_every_list_and_search_mode() {
             .await;
         if docs_expected {
             doc_download.unwrap_or_else(|error| panic!("{label} doc download: {error:?}"));
+            // The attachment download gate is the handler's own scope check,
+            // which enforcement does not replace, so it stays 403.
             assert!(
                 status_is(&task_download, 403),
                 "{label} task attachment must require tasks:read: {task_download:?}"
@@ -500,6 +525,9 @@ async fn task_references_and_graph_hide_documents_without_docs_read() {
     );
 
     for full_access in [true, false] {
+        if !full_access && !workspace_grant_key_runs() {
+            continue;
+        }
         let tasks_only = f.key(vec![ApiKeyScope::TasksRead], full_access).await;
         let refs = tasks_only
             .acta()
@@ -551,7 +579,7 @@ async fn task_references_and_graph_hide_documents_without_docs_read() {
                     .acta()
                     .list_references(&f.ws, &source.readable_id)
                     .await,
-                403
+                family_denied_status()
             ),
             "reference list must still require tasks:read"
         );
@@ -561,14 +589,21 @@ async fn task_references_and_graph_hide_documents_without_docs_read() {
                     .acta()
                     .get_task_graph(&f.ws, &source.readable_id, Some(2))
                     .await,
-                403
+                family_denied_status()
             ),
             "task graph must still require tasks:read"
         );
     }
 
+    // L7 (accepted): under enforcement the V1-only workspace grant gives a
+    // key nothing, so the both-scopes leak check runs as the full-access
+    // variant of the same scopes.
+    let both_full_access = !workspace_grant_key_runs();
     let both = f
-        .key(vec![ApiKeyScope::DocsRead, ApiKeyScope::TasksRead], false)
+        .key(
+            vec![ApiKeyScope::DocsRead, ApiKeyScope::TasksRead],
+            both_full_access,
+        )
         .await;
     let both_refs = both
         .acta()
@@ -608,6 +643,9 @@ async fn activity_hides_document_mentions_without_docs_read() {
     assert!(owner_workspace_json.contains(DOC_TITLE));
 
     for full_access in [true, false] {
+        if !full_access && !workspace_grant_key_runs() {
+            continue;
+        }
         let tasks_only = f.key(vec![ApiKeyScope::TasksRead], full_access).await;
         let activity = tasks_only
             .acta()
@@ -661,10 +699,12 @@ async fn activity_hides_document_mentions_without_docs_read() {
                     .acta()
                     .list_activity(&f.ws, &source.readable_id)
                     .await,
-                403
+                family_denied_status()
             ),
             "task activity must require tasks:read"
         );
+        // The workspace-activity gate is the handler's own scope check, which
+        // enforcement does not replace, so it stays 403.
         assert!(
             status_is(
                 &docs_only
@@ -789,6 +829,9 @@ async fn comments_backlinks_and_attachments_hide_cross_family_metadata() {
     );
 
     for full_access in [true, false] {
+        if !full_access && !workspace_grant_key_runs() {
+            continue;
+        }
         let tasks_only = f.key(vec![ApiKeyScope::TasksRead], full_access).await;
         let task_feed = tasks_only
             .acta()
@@ -844,7 +887,7 @@ async fn comments_backlinks_and_attachments_hide_cross_family_metadata() {
                     .acta()
                     .list_document_comment_attachments(&f.ws, &f.doc_slug, doc_task_comment.id)
                     .await,
-                403
+                family_denied_status()
             ),
             "document comment attachments must require docs:read"
         );
@@ -902,7 +945,7 @@ async fn comments_backlinks_and_attachments_hide_cross_family_metadata() {
                     .acta()
                     .list_document_comment_attachments(&f.ws, &f.doc_slug, doc_task_comment.id)
                     .await,
-                403
+                family_denied_status()
             ),
             "document comment attachments must require docs:read"
         );
