@@ -4725,6 +4725,10 @@ async fn compute_workspace_activity_scope(
     )
     .await?;
 
+    if key.is_global {
+        return Ok(creator_scope);
+    }
+
     let mut scope =
         principal_activity_scope(state, ctx, Principal::ApiKey(key_id), membership, false).await?;
     scope.creator_ceiling = Some(Box::new(creator_scope));

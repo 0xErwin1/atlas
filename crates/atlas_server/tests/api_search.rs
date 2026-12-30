@@ -18,7 +18,12 @@ use atlas_acta::permissions::Visibility;
 use atlas_acta::permissions::VisibilityRole;
 use atlas_acta_postgres::repos::boards_tasks::{BoardRepo, PgBoardRepo, PgTaskRepo, TaskRepo};
 use atlas_acta_postgres::repos::documents::{DocumentRepo, PgDocumentRepo};
-use atlas_api::dtos::search::{SearchHitDto, SearchKindDto};
+use atlas_api::dtos::{
+    ApiKeyScope, CreatePersonalApiKeyRequest, CreateProjectRequest,
+    documents::CreateDocumentRequest,
+    folders::CreateFolderRequest,
+    search::{SearchHitDto, SearchKindDto},
+};
 use atlas_api::pagination::{Page, SearchCursor, SortKey};
 use atlas_server::persistence::repos::{PgProjectRepo, ProjectRepo};
 use serde_json::Value;
@@ -1299,6 +1304,115 @@ async fn hybrid_mode_falls_back_to_lexical_when_embeddings_are_unavailable() {
         503,
         "semantic mode has no half to degrade to"
     );
+
+    db.teardown().await;
+}
+
+/// S1: a full-access key with no grants finds a document filed in a folder by
+/// its title in lexical, hybrid and semantic mode.
+#[tokio::test]
+async fn full_access_key_finds_filed_document_by_title_in_every_search_mode() {
+    use atlas_acta::semantic_search::ResourceKind;
+    use atlas_acta::semantic_search::SemanticIndexChunk;
+    use atlas_acta::semantic_search::SemanticSearchSource;
+    use atlas_acta_postgres::repos::semantic_search::PgSemanticIndexWriter;
+    use std::sync::Arc;
+
+    let db = support::TestDb::create().await.expect("TestDb");
+    let server = support::TestServer::spawn(&db).await;
+    let (owner, ws, _) =
+        support::login_user_with_workspace(&server, &db, "search-filed-global").await;
+    let http = reqwest::Client::new();
+
+    owner
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "Filed Project".to_string(),
+                slug: "filed-project".to_string(),
+                task_prefix: "FILE".to_string(),
+                visibility: Some("workspace".to_string()),
+                visibility_role: Some("viewer".to_string()),
+            },
+        )
+        .await
+        .expect("create project");
+    let folder = owner
+        .acta()
+        .create_folder(
+            &ws.slug,
+            "filed-project",
+            CreateFolderRequest {
+                name: "Dossiers".to_string(),
+                parent_folder_id: None,
+            },
+        )
+        .await
+        .expect("create folder");
+    let query = "filed retention dossier";
+    let document = owner
+        .acta()
+        .create_document(
+            &ws.slug,
+            "filed-project",
+            CreateDocumentRequest {
+                title: query.to_string(),
+                folder_id: Some(folder.id),
+                content: Some("unrelated body text".to_string()),
+            },
+        )
+        .await
+        .expect("create filed document");
+
+    let provider = Arc::new(
+        atlas_server::embeddings::DeterministicEmbeddingProvider::new("atlas-test-embedding", 1536)
+            .expect("provider"),
+    );
+    PgSemanticIndexWriter::new(db.conn().clone(), provider)
+        .index_chunks(&[SemanticIndexChunk {
+            workspace_id: ws.id,
+            kind: ResourceKind::Document,
+            resource_id: document.id,
+            source: SemanticSearchSource::Content,
+            chunk_ordinal: 0,
+            content_hash: query.to_string(),
+            text: query.to_string(),
+            excerpt: "filed document excerpt".to_string(),
+        }])
+        .await
+        .expect("index filed document");
+
+    let key = owner
+        .custos()
+        .create_personal_api_key(CreatePersonalApiKeyRequest {
+            name: "filed-global-key".to_string(),
+            r#type: None,
+            expires_at: None,
+            initial_grant: None,
+            scopes: Some(vec![ApiKeyScope::DocsRead, ApiKeyScope::TasksRead]),
+        })
+        .await
+        .expect("create personal key");
+    owner
+        .custos()
+        .set_personal_api_key_global(key.id, true)
+        .await
+        .expect("turn full access on");
+
+    let encoded = query.replace(' ', "%20");
+    for qs in [
+        format!("q={encoded}"),
+        format!("q={encoded}&mode=hybrid"),
+        format!("q={encoded}&mode=semantic"),
+    ] {
+        let response = get_search(&http, &key.secret, server.base_url(), &ws.slug, &qs).await;
+        let ids = hit_ids(response).await;
+        assert!(
+            ids.contains(&document.id),
+            "filed document must be found with {qs}, got: {ids:?}"
+        );
+    }
 
     db.teardown().await;
 }

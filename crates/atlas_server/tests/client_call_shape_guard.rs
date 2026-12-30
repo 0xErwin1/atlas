@@ -1547,8 +1547,8 @@ fn api_key_grant_access_namespaced_sites_match_their_declared_home() {
 
     assert_eq!(
         sites.len(),
-        36,
-        "expected 36 namespaced sites in crates/atlas_server/tests/api_key_grant_access.rs \
+        43,
+        "expected 43 namespaced sites in crates/atlas_server/tests/api_key_grant_access.rs \
          (PR11b), found: {sites:?}"
     );
 
