@@ -304,13 +304,6 @@ fn family_denied_status() -> u16 {
     }
 }
 
-/// L7 (accepted divergence): a key granted only the V1 workspace-viewer row
-/// seeded straight into the repository holds no V2 grant, so under
-/// enforcement it is denied every route.
-fn workspace_grant_key_runs() -> bool {
-    support::test_enforce_mode() != atlas_server::config::EnforcementMode::On
-}
-
 #[tokio::test]
 async fn scoped_keys_see_only_their_family_in_every_list_and_search_mode() {
     let f = Fixture::create().await;
@@ -343,9 +336,6 @@ async fn scoped_keys_see_only_their_family_in_every_list_and_search_mode() {
             true,
         ),
     ] {
-        if !full_access && !workspace_grant_key_runs() {
-            continue;
-        }
         let client = f.key(scopes, full_access).await;
 
         for mode in [None, Some("hybrid"), Some("semantic")] {
@@ -525,9 +515,6 @@ async fn task_references_and_graph_hide_documents_without_docs_read() {
     );
 
     for full_access in [true, false] {
-        if !full_access && !workspace_grant_key_runs() {
-            continue;
-        }
         let tasks_only = f.key(vec![ApiKeyScope::TasksRead], full_access).await;
         let refs = tasks_only
             .acta()
@@ -595,15 +582,8 @@ async fn task_references_and_graph_hide_documents_without_docs_read() {
         );
     }
 
-    // L7 (accepted): under enforcement the V1-only workspace grant gives a
-    // key nothing, so the both-scopes leak check runs as the full-access
-    // variant of the same scopes.
-    let both_full_access = !workspace_grant_key_runs();
     let both = f
-        .key(
-            vec![ApiKeyScope::DocsRead, ApiKeyScope::TasksRead],
-            both_full_access,
-        )
+        .key(vec![ApiKeyScope::DocsRead, ApiKeyScope::TasksRead], false)
         .await;
     let both_refs = both
         .acta()
@@ -643,9 +623,6 @@ async fn activity_hides_document_mentions_without_docs_read() {
     assert!(owner_workspace_json.contains(DOC_TITLE));
 
     for full_access in [true, false] {
-        if !full_access && !workspace_grant_key_runs() {
-            continue;
-        }
         let tasks_only = f.key(vec![ApiKeyScope::TasksRead], full_access).await;
         let activity = tasks_only
             .acta()
@@ -829,9 +806,6 @@ async fn comments_backlinks_and_attachments_hide_cross_family_metadata() {
     );
 
     for full_access in [true, false] {
-        if !full_access && !workspace_grant_key_runs() {
-            continue;
-        }
         let tasks_only = f.key(vec![ApiKeyScope::TasksRead], full_access).await;
         let task_feed = tasks_only
             .acta()
