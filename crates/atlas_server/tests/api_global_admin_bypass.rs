@@ -211,11 +211,18 @@ async fn system_admin_non_member_gets_workspace() {
     let sysadmin = login_as(&server, "byp-sa-get-ws-admin").await;
 
     let result = sysadmin.acta().get_workspace(&target_ws.slug).await;
-    assert!(
-        result.is_ok(),
-        "system_admin non-member must be able to get any workspace (A1), got: {result:?}"
-    );
-    assert_eq!(result.unwrap().slug, target_ws.slug);
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert!(
+            matches!(result, Err(atlas_client::ClientError::Api(ref p)) if p.status == 404),
+            "system_admin has no implicit V2 access: {result:?}"
+        );
+    } else {
+        assert!(
+            result.is_ok(),
+            "system_admin non-member must be able to get any workspace (A1), got: {result:?}"
+        );
+        assert_eq!(result.unwrap().slug, target_ws.slug);
+    }
 
     db.teardown().await;
 }
@@ -254,10 +261,17 @@ async fn system_admin_non_member_lists_workspace_members() {
         .acta()
         .list_workspace_members(&target_ws.slug)
         .await;
-    assert!(
-        result.is_ok(),
-        "system_admin non-member must be able to list workspace members (A1), got: {result:?}"
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert!(
+            matches!(result, Err(atlas_client::ClientError::Api(ref p)) if p.status == 404),
+            "system_admin has no implicit V2 access: {result:?}"
+        );
+    } else {
+        assert!(
+            result.is_ok(),
+            "system_admin non-member must be able to list workspace members (A1), got: {result:?}"
+        );
+    }
 
     db.teardown().await;
 }
@@ -281,10 +295,17 @@ async fn system_admin_non_member_renames_workspace() {
             },
         )
         .await;
-    assert!(
-        result.is_ok(),
-        "system_admin non-member must be able to rename any workspace (A1), got: {result:?}"
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert!(
+            matches!(result, Err(atlas_client::ClientError::Api(ref p)) if p.status == 404),
+            "system_admin has no implicit V2 access: {result:?}"
+        );
+    } else {
+        assert!(
+            result.is_ok(),
+            "system_admin non-member must be able to rename any workspace (A1), got: {result:?}"
+        );
+    }
 
     db.teardown().await;
 }
@@ -311,10 +332,17 @@ async fn system_admin_non_member_reads_document() {
         .acta()
         .get_document(&target_ws.slug, &doc_slug)
         .await;
-    assert!(
-        doc.is_ok(),
-        "system_admin non-member must be able to read a document in any workspace (A3/Authorized), got: {doc:?}"
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert!(
+            matches!(doc, Err(atlas_client::ClientError::Api(ref p)) if p.status == 404),
+            "system_admin has no implicit V2 access: {doc:?}"
+        );
+    } else {
+        assert!(
+            doc.is_ok(),
+            "system_admin non-member must be able to read a document in any workspace (A3/Authorized), got: {doc:?}"
+        );
+    }
 
     db.teardown().await;
 }
@@ -436,14 +464,21 @@ async fn system_admin_search_in_non_member_workspace_returns_results() {
     let (status, hits) =
         search_hits(&http, token, server.base_url(), &target_ws.slug, unique).await;
 
-    assert_eq!(
-        status, 200,
-        "system_admin non-member must reach search (A2), got status {status}"
-    );
-    assert!(
-        !hits.is_empty(),
-        "system_admin search must return the seeded document (A5 bypass), got: {hits:?}"
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert_eq!(
+            status, 404,
+            "system_admin has no implicit V2 access on search, got status {status}"
+        );
+    } else {
+        assert_eq!(
+            status, 200,
+            "system_admin non-member must reach search (A2), got status {status}"
+        );
+        assert!(
+            !hits.is_empty(),
+            "system_admin search must return the seeded document (A5 bypass), got: {hits:?}"
+        );
+    }
 
     db.teardown().await;
 }

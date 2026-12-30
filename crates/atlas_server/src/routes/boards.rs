@@ -30,9 +30,10 @@ use atlas_core::principal::Principal;
 use crate::{
     authz::{
         ArchivableBoardRes, Authorized, BoardRes, BoardsCreate, BoardsDelete, BoardsRead,
-        BoardsUpdate, EditorMin, MinRole, ProjectRes, ViewerMin, authorize_folder_destination,
-        resolve_folder_ancestry,
+        BoardsUpdate, EditorMin, MinRole, ProjectRes, ViewerMin, acta_core_action,
+        authorize_folder_action, authorize_tree_delete, resolve_folder_ancestry,
     },
+    config::EnforcementMode,
     error::ApiError,
     routes::validation::{validate_name, validate_swatch},
     state::AppState,
@@ -139,6 +140,19 @@ pub(crate) async fn create_board(
             return Err(ApiError::InvalidInput {
                 message: "target folder does not exist in this workspace".to_string(),
             });
+        }
+        if state.enforce_authorize == EnforcementMode::On {
+            let action = acta_core_action("board", "create")?;
+            authorize_folder_action(
+                &state,
+                &auth.principal,
+                auth.membership.clone(),
+                &auth.workspace,
+                FolderId(folder_uuid),
+                &action,
+                EditorMin::ROLE,
+            )
+            .await?;
         }
     }
 
@@ -340,12 +354,14 @@ pub(crate) async fn move_board(
     let ctx = WorkspaceCtx::new(auth.workspace.id, actor);
 
     if let Some(fid) = body.folder_id {
-        authorize_folder_destination(
+        let action = acta_core_action("board", "move")?;
+        authorize_folder_action(
             &state,
             &auth.principal,
             auth.membership.clone(),
             &auth.workspace,
             FolderId(fid),
+            &action,
             EditorMin::ROLE,
         )
         .await?;
@@ -469,6 +485,10 @@ pub(crate) async fn delete_board(
 ) -> Result<StatusCode, ApiError> {
     let actor = principal_to_actor(&auth.principal);
     let ctx = WorkspaceCtx::new(auth.workspace.id, actor);
+    let items =
+        crate::authz::tree::board_tree(&state.db, auth.workspace.id, auth.resource.0.id).await?;
+    let questions = crate::authz::tree::delete_questions(&items)?;
+    authorize_tree_delete(&state, &auth.principal, &questions).await?;
     let repo = PgBoardRepo::new((*state.db).clone());
 
     repo.soft_delete_board(&ctx, auth.resource.0.id)

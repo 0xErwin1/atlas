@@ -172,10 +172,11 @@ pub(crate) fn test_enforce_mode() -> EnforcementMode {
 
 /// Writes the V2 members-set visibility grant a project's V1 visibility
 /// stands for, when a test seeds the project directly.
-pub(crate) async fn seed_project_visibility_grant(
+pub(crate) async fn seed_project_visibility(
     db: &TestDb,
     workspace_id: atlas_acta::ids::WorkspaceId,
     project_id: atlas_acta::ids::ProjectId,
+    visibility: &atlas_acta::permissions::Visibility,
     created_by: atlas_core::principal::UserId,
 ) {
     if test_enforce_enabled() {
@@ -187,14 +188,32 @@ pub(crate) async fn seed_project_visibility_grant(
             db.conn(),
             workspace_id,
             project_ref,
-            &atlas_acta::permissions::Visibility::Workspace(
-                atlas_acta::permissions::VisibilityRole::Viewer,
-            ),
+            visibility,
             atlas_custos::ids::PrincipalId::from(created_by),
         )
         .await
         .expect("seed project visibility grant");
     }
+}
+
+/// Writes the V2 workspace-viewer visibility grant a test-seeded visible
+/// project stands for.
+pub(crate) async fn seed_project_visibility_grant(
+    db: &TestDb,
+    workspace_id: atlas_acta::ids::WorkspaceId,
+    project_id: atlas_acta::ids::ProjectId,
+    created_by: atlas_core::principal::UserId,
+) {
+    seed_project_visibility(
+        db,
+        workspace_id,
+        project_id,
+        &atlas_acta::permissions::Visibility::Workspace(
+            atlas_acta::permissions::VisibilityRole::Viewer,
+        ),
+        created_by,
+    )
+    .await;
 }
 
 async fn seed_workspace_members_grant(

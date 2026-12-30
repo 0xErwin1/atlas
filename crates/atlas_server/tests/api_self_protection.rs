@@ -471,11 +471,18 @@ async fn system_admin_changes_other_member_role_succeeds() {
     let (sysadmin_client, _) =
         create_and_login_system_admin(&server, &db, "sp-comp-bypass-sysadmin").await;
 
-    sysadmin_client
+    let result = sysadmin_client
         .acta()
         .update_member_role(&ws.slug, target.id.0, "admin")
-        .await
-        .expect("system_admin changing another member's role must succeed via B1 bypass");
+        .await;
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert!(
+            matches!(result, Err(atlas_client::ClientError::Api(ref p)) if p.status == 404),
+            "system_admin has no implicit V2 access: {result:?}"
+        );
+    } else {
+        result.expect("system_admin changing another member's role must succeed via B1 bypass");
+    }
 
     db.teardown().await;
 }

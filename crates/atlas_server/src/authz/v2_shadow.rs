@@ -258,7 +258,7 @@ pub async fn observe(state: &AppState, probe: &ShadowProbe, v1: Option<V1Outcome
     };
 
     let decision = tokio::time::timeout(
-        SHADOW_BUDGET,
+        state.shadow_budget,
         shadow_decision(state, principal.clone(), &declared.action, target),
     )
     .await

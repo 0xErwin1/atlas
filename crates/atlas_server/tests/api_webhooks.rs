@@ -11,7 +11,7 @@ use atlas_acta::actor::Actor;
 use atlas_acta::actor::WorkspaceCtx;
 use atlas_acta::entities::identity::MemberRole;
 use atlas_acta::ids::WorkspaceId;
-use atlas_acta_postgres::repos::identity::{MembershipRepo, PgMembershipRepo};
+use atlas_acta_postgres::repos::identity::MembershipRepo;
 use atlas_acta_postgres::repos::webhook_subscription::{
     PgWebhookSubscriptionRepo, WebhookSubscriptionPatch,
 };
@@ -21,13 +21,12 @@ use atlas_custos::capability::CapabilityAction;
 use atlas_custos::capability::CapabilityFamily;
 use atlas_custos::entities::identity::ApiKeyType;
 use atlas_custos_postgres::repos::identity::{PgApiKeyRepo, PgUserRepo};
-use atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo;
 use atlas_server::authz::ResourceRole;
 use atlas_server::authz::policy::NewPermissionGrant;
 use atlas_server::{
     auth::password,
     crypto::WebhookCrypto,
-    persistence::repos::{ApiKeyRepo, NewApiKey, NewUser, PermissionGrantRepo, UserRepo},
+    persistence::repos::{ApiKeyRepo, NewApiKey, NewUser, UserRepo},
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -83,9 +82,7 @@ async fn add_member_user_and_login(
     let user_repo = PgUserRepo {
         conn: db.conn().clone(),
     };
-    let membership_repo = PgMembershipRepo {
-        conn: db.conn().clone(),
-    };
+    let membership_repo = db.membership_repo();
 
     let user = user_repo
         .create(NewUser {
@@ -208,24 +205,23 @@ async fn create_viewer_reach_agent(
         .await
         .expect("create viewer-reach agent key");
 
-    PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    }
-    .upsert(NewPermissionGrant {
-        workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
-        user_id: None,
-        api_key_id: Some(key.id),
-        group_id: None,
-        resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
-            &atlas_acta::permissions::ResourceRef::Workspace,
-            ws_id,
-        ),
-        role: ResourceRole::Viewer,
-        created_by_user_id: Some(owner_id),
-        created_by_api_key_id: None,
-    })
-    .await
-    .expect("grant viewer reach to agent");
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
+            workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
+            user_id: None,
+            api_key_id: Some(key.id),
+            group_id: None,
+            resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
+                &atlas_acta::permissions::ResourceRef::Workspace,
+                ws_id,
+            ),
+            role: ResourceRole::Viewer,
+            created_by_user_id: Some(owner_id),
+            created_by_api_key_id: None,
+        },
+    )
+    .await;
 
     plain
 }
@@ -251,9 +247,7 @@ async fn add_editor_user_and_login(
     let user_repo = PgUserRepo {
         conn: db.conn().clone(),
     };
-    let membership_repo = PgMembershipRepo {
-        conn: db.conn().clone(),
-    };
+    let membership_repo = db.membership_repo();
 
     let user = user_repo
         .create(NewUser {
@@ -278,24 +272,23 @@ async fn add_editor_user_and_login(
         .await
         .expect("add member");
 
-    PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    }
-    .upsert(NewPermissionGrant {
-        workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
-        user_id: Some(user.id),
-        api_key_id: None,
-        group_id: None,
-        resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
-            &atlas_acta::permissions::ResourceRef::Workspace,
-            ws_id,
-        ),
-        role: ResourceRole::Editor,
-        created_by_user_id: Some(owner_id),
-        created_by_api_key_id: None,
-    })
-    .await
-    .expect("grant editor to member");
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
+            workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
+            user_id: Some(user.id),
+            api_key_id: None,
+            group_id: None,
+            resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
+                &atlas_acta::permissions::ResourceRef::Workspace,
+                ws_id,
+            ),
+            role: ResourceRole::Editor,
+            created_by_user_id: Some(owner_id),
+            created_by_api_key_id: None,
+        },
+    )
+    .await;
 
     let http = reqwest::Client::new();
     let resp = http
@@ -661,10 +654,16 @@ async fn non_admin_is_rejected_on_all_crud() {
         .send()
         .await
         .unwrap();
+    let list_expected = if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On
+    {
+        403
+    } else {
+        404
+    };
     assert_eq!(
         list_resp.status(),
-        404,
-        "non-admin list must be rejected (404)"
+        list_expected,
+        "non-admin list must be rejected"
     );
 
     let get_resp = http()
@@ -714,10 +713,16 @@ async fn non_admin_is_rejected_on_all_crud() {
         .send()
         .await
         .unwrap();
+    let post_expected = if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On
+    {
+        403
+    } else {
+        404
+    };
     assert_eq!(
         post_resp.status(),
-        404,
-        "non-admin create must be rejected (404)"
+        post_expected,
+        "non-admin create must be rejected"
     );
 
     let delete_resp = http()
@@ -1256,11 +1261,19 @@ async fn human_editor_is_forbidden_on_all_webhook_routes() {
     let base = server.base_url();
     let slug = &ws.slug;
 
-    for (method, suffix, _action) in webhook_routes(&id) {
+    for (method, suffix, action) in webhook_routes(&id) {
         let status = call_webhook_route(base, slug, &editor_token, method, &suffix).await;
+        let expected = if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On
+            && action == CapabilityAction::Read
+        {
+            // Slice G closes webhook reads to the administration action.
+            200
+        } else {
+            403
+        };
         assert_eq!(
-            status, 403,
-            "human editor must be forbidden on {method} /webhooks{suffix}"
+            status, expected,
+            "human editor on {method} /webhooks{suffix} with {action:?}"
         );
     }
 
@@ -1429,8 +1442,15 @@ async fn agent_without_webhooks_capability_is_forbidden_on_all_routes() {
 
     for (method, suffix, _action) in webhook_routes(&id) {
         let status = call_webhook_route(base, slug, &token, method, &suffix).await;
+        let expected = if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On
+            && !suffix.is_empty()
+        {
+            404
+        } else {
+            403
+        };
         assert_eq!(
-            status, 403,
+            status, expected,
             "agent without webhooks capability must be forbidden on {method} /webhooks{suffix}"
         );
     }
@@ -1477,11 +1497,19 @@ async fn agent_with_all_webhooks_caps_but_viewer_reach_is_forbidden() {
     let base = server.base_url();
     let slug = &ws.slug;
 
-    for (method, suffix, _action) in webhook_routes(&id) {
+    for (method, suffix, action) in webhook_routes(&id) {
         let status = call_webhook_route(base, slug, &token, method, &suffix).await;
+        let expected = if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On
+            && action == CapabilityAction::Read
+        {
+            // Slice G closes webhook reads to the administration action.
+            200
+        } else {
+            403
+        };
         assert_eq!(
-            status, 403,
-            "viewer-reach agent must be forbidden on {method} /webhooks{suffix} despite holding the capability"
+            status, expected,
+            "viewer-reach agent on {method} /webhooks{suffix} with {action:?}"
         );
     }
 

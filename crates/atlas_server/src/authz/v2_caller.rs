@@ -58,6 +58,24 @@ impl Caller {
 }
 
 pub(crate) async fn caller(state: &AppState, principal: AuthPrincipal) -> Result<Caller, ApiError> {
+    resolve_caller(state, principal, true).await
+}
+
+/// Like [`caller`], but an API key's ceiling is only its editor cap: checks on
+/// a secondary resource use the key's cap, creator limit and denies, not the
+/// scopes V1 checks only for the route.
+pub(crate) async fn secondary_caller(
+    state: &AppState,
+    principal: AuthPrincipal,
+) -> Result<Caller, ApiError> {
+    resolve_caller(state, principal, false).await
+}
+
+async fn resolve_caller(
+    state: &AppState,
+    principal: AuthPrincipal,
+    scoped: bool,
+) -> Result<Caller, ApiError> {
     match principal {
         AuthPrincipal::User(user_id) => {
             let user = caller_user_record(state, user_id).await?;
@@ -89,9 +107,14 @@ pub(crate) async fn caller(state: &AppState, principal: AuthPrincipal) -> Result
 
             let editor_cap: HashSet<ActionId> =
                 agent_editor_cap(&state.registry)?.iter().cloned().collect();
+            let ceiling = if scoped {
+                capped_api_key_ceiling(&key.scopes, &editor_cap)
+            } else {
+                Ceiling::Restricted(editor_cap.into_iter().collect())
+            };
             Ok(Caller::ApiKey {
                 key_id,
-                ceiling: capped_api_key_ceiling(&key.scopes, &editor_cap),
+                ceiling,
                 creator_user_id: key.created_by_user_id,
                 is_global: key.is_global,
             })
@@ -103,6 +126,14 @@ pub(crate) async fn caller(state: &AppState, principal: AuthPrincipal) -> Result
 /// with its unrestricted ceiling, or the principal an API key acts as,
 /// bounded by the key's ceiling and its creator (missing or disabled leaves
 /// the key with nothing). A key is never root.
+pub(crate) async fn secondary_actor(
+    state: &AppState,
+    principal: AuthPrincipal,
+) -> Result<ActorContext, ApiError> {
+    let caller = secondary_caller(state, principal).await?;
+    question_actor(state, caller).await
+}
+
 pub(crate) async fn question_actor(
     state: &AppState,
     caller: Caller,

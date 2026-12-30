@@ -9,7 +9,7 @@
 
 mod support;
 
-use atlas_core::registry::{ComponentId, build};
+use atlas_core::registry::build;
 use atlas_server::authz::v2_access::upgrade_membership_roles;
 use atlas_server::config::{DenyModeConfig, EnforcementMode};
 use atlas_server::reg5::{StorageBackend, reg5_component_entries};
@@ -359,25 +359,67 @@ async fn a_project_editor_still_revokes_grants() {
     db.teardown().await;
 }
 
-/// S17: the owner row the previous release wrote (admin@1, the seven sharing
-/// actions and the two owner-only ones) is brought to the current set.
+/// The Acta actions of `admin@1` as every release up to main wrote them.
+const RELEASED_ADMIN_V1: [(&str, &str); 14] = [
+    ("attachment", "delete read rename share_link"),
+    ("automation_rule", "create delete read update"),
+    (
+        "board",
+        "archive create delete manage_columns move presence read update",
+    ),
+    ("comment", "delete_own moderate update_own"),
+    (
+        "document",
+        "attach comment copy create delete move presence purge read read_history restore share_link update update_content",
+    ),
+    (
+        "folder",
+        "copy create delete move purge read restore update",
+    ),
+    ("integration_config", "create delete read update"),
+    (
+        "project",
+        "create delete manage_access purge read restore update",
+    ),
+    ("saved_search", "create delete read update"),
+    ("share_link", "create read revoke"),
+    (
+        "task",
+        "assign attach comment create delete manage_checklist move read read_activity reference update",
+    ),
+    ("task_view", "create delete read update"),
+    ("webhook", "create delete read read_deliveries update"),
+    (
+        "workspace",
+        "export import manage_access manage_config manage_members read read_activity subscribe_events update",
+    ),
+];
+
+fn released_admin_v1_actions() -> Vec<String> {
+    let mut actions: Vec<String> = RELEASED_ADMIN_V1
+        .iter()
+        .flat_map(|(kind, names)| {
+            names
+                .split(' ')
+                .map(move |name| format!("acta::{kind}::{name}"))
+        })
+        .chain(
+            atlas_custos::eval::SHARING_CUSTOS_ACTIONS
+                .iter()
+                .map(|action| (*action).to_string()),
+        )
+        .collect();
+    actions.sort();
+    actions
+}
+
+/// S18: the owner row the previous release wrote (literal admin@1 Acta
+/// actions, the seven sharing actions and the two owner-only ones) is brought
+/// to the current set.
 #[tokio::test]
 async fn the_previous_release_owner_role_row_is_upgraded_at_startup() {
     let registry = build(reg5_component_entries(StorageBackend::Filesystem)).unwrap();
-    let acta = registry.get(&ComponentId::new("acta").unwrap()).unwrap();
-    let admin = acta
-        .authorization
-        .role_definitions_v2
-        .iter()
-        .find(|role| role.name == "admin" && role.version == 1)
-        .unwrap();
-    let mut previous: Vec<String> = admin
-        .actions
-        .iter()
-        .filter(|action| action.product() == "acta")
-        .map(ToString::to_string)
-        .collect();
-    previous.extend(atlas_custos::eval::SHARING_CUSTOS_ACTIONS.map(String::from));
+    let mut previous = released_admin_v1_actions();
     previous.extend(["acta::workspace::transfer", "acta::workspace::delete"].map(String::from));
     previous.sort();
     previous.dedup();

@@ -842,6 +842,7 @@ const ATLAS_SERVER_TEST_PINS: &[(&str, usize)] = &[
     ("api_v2_shadow.rs", 0),
     ("v2_enforcement.rs", 0),
     ("v2_enforcement_parity.rs", 0),
+    ("v2_enforcement_secondary.rs", 0),
     ("api_webhooks.rs", 0),
     ("api_workspace_activity.rs", 0),
     ("api_workspace_attachments.rs", 0),
@@ -1297,8 +1298,8 @@ fn api_comments_namespaced_sites_match_their_declared_home() {
 
     assert_eq!(
         sites.len(),
-        125,
-        "expected 125 namespaced sites in crates/atlas_server/tests/api_comments.rs (PR10), \
+        126,
+        "expected 126 namespaced sites in crates/atlas_server/tests/api_comments.rs (PR10), \
          found: {sites:?}"
     );
 

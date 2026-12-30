@@ -7,7 +7,7 @@ use atlas_acta::ports::attachment_store::AttachmentStore;
 use atlas_acta::semantic_search::EmbeddingProvider;
 
 use crate::authz::v2_service::{ServerAuthorizationService, build_authorization_service};
-use crate::authz::v2_shadow::ShadowIndex;
+use crate::authz::v2_shadow::{SHADOW_BUDGET, ShadowIndex};
 use crate::config::{
     AtlasConfig, DEFAULT_MAX_ATTACHMENT_BYTES, DenyModeConfig, DispatcherConfig,
     EmbeddingProviderKind, EnforcementMode, SearchSemanticConfig, ShadowMode, StorageConfig,
@@ -122,6 +122,9 @@ pub struct AppState {
     /// Registry-derived `operation_id -> V2Target` for the shadow path,
     /// built once beside `route_index`.
     pub shadow_index: Arc<ShadowIndex>,
+    /// The shadow evaluation budget; production is [`SHADOW_BUDGET`], tests
+    /// widen it through [`Self::with_shadow_budget`].
+    pub shadow_budget: std::time::Duration,
     /// `ATLAS_CUSTOS_ENFORCE_AUTHORIZE`: when `On`, the extractors decide
     /// from the V2 answer to the route's declared question instead of V1.
     /// Off by default; tests set it via [`Self::with_enforce_mode`].
@@ -192,6 +195,7 @@ impl AppState {
             shadow_authorize: cfg.custos.shadow_authorize,
             enforce_authorize: cfg.custos.enforce_authorize,
             shadow_index,
+            shadow_budget: SHADOW_BUDGET,
             registry,
             diagnostics,
             readiness_timeout: DEFAULT_READINESS_TIMEOUT,
@@ -291,6 +295,7 @@ impl AppState {
             shadow_authorize: ShadowMode::Off,
             enforce_authorize: EnforcementMode::Off,
             shadow_index,
+            shadow_budget: SHADOW_BUDGET,
             registry,
             diagnostics,
             readiness_timeout: DEFAULT_READINESS_TIMEOUT,
@@ -359,6 +364,14 @@ impl AppState {
     /// the shadow path against an otherwise identical server.
     pub fn with_shadow_mode(mut self, mode: ShadowMode) -> Self {
         self.shadow_authorize = mode;
+        self
+    }
+
+    /// Sets the shadow evaluation budget; the test seam for a generous budget
+    /// in tests that do not exercise the timeout, or a short one for the test
+    /// that does.
+    pub fn with_shadow_budget(mut self, budget: std::time::Duration) -> Self {
+        self.shadow_budget = budget;
         self
     }
 

@@ -94,15 +94,17 @@ use crate::{
     authz::{
         Authorized, BoardRes, EditorMin, MinRole, TaskRes, TasksCreate, TasksDelete, TasksRead,
         TasksUpdate, ViewerMin, WorkspaceMember, acta_core_action, acta_core_ref,
-        authorize_board_destination,
-        authorized::{effective_membership_for_user, project_accessible_v1},
+        authorize_board_destination, authorize_tree_delete,
+        authorized::{effective_membership_for_user, may_moderate_comment, project_accessible_v1},
         batch_authorization::{
             PROJECTION_AUTH_CHUNK_SIZE, ProjectionAuthContext, ProjectionSubject,
             authorize_projection_subjects,
         },
         build_board_chain, build_document_chain, can_secondary_see, enforce_api_key_scope,
         policy::ResourceChain,
+        tree,
     },
+    config::EnforcementMode,
     error::ApiError,
     persistence::repos::{
         ApiKeyRepo, AttachmentRepo, PgAttachmentLifecycle, PgAttachmentRepo, PgProjectRepo,
@@ -1488,6 +1490,12 @@ pub(crate) async fn delete_task(
     let actor = principal_to_actor(&auth.principal);
     let ctx = WorkspaceCtx::new(auth.workspace.id, actor);
 
+    if state.enforce_authorize == EnforcementMode::On {
+        let items = tree::task_tree(&state.db, auth.workspace.id, auth.resource.0.id).await?;
+        let questions = tree::delete_questions(&items)?;
+        authorize_tree_delete(&state, &auth.principal, &questions).await?;
+    }
+
     state
         .task_service()
         .delete_task(&ctx, auth.resource.0.id)
@@ -2701,13 +2709,9 @@ async fn upload_comment_attachment_for_path(
     } else {
         None
     };
-    let can_moderate = matches!(
-        auth.membership,
-        Some(MemberRole::Owner) | Some(MemberRole::Admin)
-    );
     if let Some(comment) = &comment
         && comment.created_by != ctx.actor
-        && !can_moderate
+        && !may_moderate_comment(&state, &auth.principal, auth.membership, comment.id).await?
     {
         return Err(ApiError::Domain(
             atlas_core::error::DomainError::Forbidden {
@@ -3146,10 +3150,8 @@ pub(crate) async fn delete_comment_attachment(
         .get_for_owner(&ctx, CommentOwner::Task(auth.resource.0.id), comment_id)
         .await
         .map_err(ApiError::Domain)?;
-    let can_moderate = matches!(
-        auth.membership,
-        Some(MemberRole::Owner) | Some(MemberRole::Admin)
-    );
+    let can_moderate =
+        may_moderate_comment(&state, &auth.principal, auth.membership, comment.id).await?;
     if comment.created_by != ctx.actor && !can_moderate {
         return Err(ApiError::Domain(
             atlas_core::error::DomainError::Forbidden {
@@ -4542,19 +4544,13 @@ pub(crate) async fn delete_comment(
     let actor = principal_to_actor(&auth.principal);
     let ctx = WorkspaceCtx::new(auth.workspace.id, actor);
 
-    let can_moderate = matches!(
-        auth.membership,
-        Some(MemberRole::Owner) | Some(MemberRole::Admin)
-    );
+    let comment_id = CommentId(p.comment_id);
+    let can_moderate =
+        may_moderate_comment(&state, &auth.principal, auth.membership, comment_id).await?;
 
     state
         .task_service()
-        .remove_comment(
-            &ctx,
-            auth.resource.0.id,
-            CommentId(p.comment_id),
-            can_moderate,
-        )
+        .remove_comment(&ctx, auth.resource.0.id, comment_id, can_moderate)
         .await
         .map_err(ApiError::Domain)?;
 

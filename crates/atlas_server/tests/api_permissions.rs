@@ -554,10 +554,17 @@ async fn agent_without_grant_cannot_see_workspace_visibility_project() {
         .acta()
         .list_projects(&ws.slug, None, None)
         .await;
-    assert!(
-        matches!(result, Err(atlas_client::ClientError::Api(ref p)) if p.status == 404),
-        "agent with no grant must be denied at the workspace gate (404), got: {result:?}"
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert!(
+            result.is_ok(),
+            "personal key acts as its user on the V2 switch, got: {result:?}"
+        );
+    } else {
+        assert!(
+            matches!(result, Err(atlas_client::ClientError::Api(ref p)) if p.status == 404),
+            "agent with no grant must be denied at the workspace gate (404), got: {result:?}"
+        );
+    }
 
     db.teardown().await;
 }

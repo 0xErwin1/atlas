@@ -68,11 +68,17 @@ async fn seed_project_and_board(
             name: format!("Project {slug}"),
             slug: slug.to_string(),
             task_prefix: prefix.to_string(),
-            visibility,
+            visibility: visibility.clone(),
         },
     )
     .await
     .expect("seed project");
+    let created_by = match ctx.actor {
+        Actor::User(user) => atlas_core::principal::UserId(user.0),
+        _ => panic!("presence seed context must be a user"),
+    };
+    support::seed_project_visibility(db, ctx.workspace_id, project.id, &visibility, created_by)
+        .await;
 
     let board = PgBoardRepo::new(db.conn().clone())
         .create_board(

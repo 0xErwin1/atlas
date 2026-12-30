@@ -18,7 +18,7 @@ use atlas_custos::eval::Decision;
 
 use crate::{
     auth::middleware::Principal as AuthPrincipal,
-    authz::v2_caller::{caller, question_actor, unavailable},
+    authz::v2_caller::{caller, question_actor, secondary_actor, unavailable},
     authz::v2_shadow::acta_ref,
     error::ApiError,
     observability::route_index::RouteTag,
@@ -119,6 +119,25 @@ pub async fn evaluate(
 ) -> Result<(Decision, atlas_custos::authorize::ActorContext), ApiError> {
     let caller = caller(state, principal).await?;
     let actor = question_actor(state, caller).await?;
+    let evaluated = state
+        .authorization
+        .authorize(&actor, action, target)
+        .await
+        .map_err(unavailable)?;
+
+    Ok((evaluated.decision, actor))
+}
+
+/// Evaluates a secondary resource or batch item: the actor keeps its creator
+/// limit, editor cap and denies, but an API key's route scopes are not
+/// consulted (V1 checks them only for the route).
+pub async fn evaluate_secondary(
+    state: &AppState,
+    principal: AuthPrincipal,
+    action: &ActionId,
+    target: &ResourceRef,
+) -> Result<(Decision, atlas_custos::authorize::ActorContext), ApiError> {
+    let actor = secondary_actor(state, principal).await?;
     let evaluated = state
         .authorization
         .authorize(&actor, action, target)

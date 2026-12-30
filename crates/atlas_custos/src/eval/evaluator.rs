@@ -501,6 +501,17 @@ pub(super) fn lane_actions(
         })
         .collect();
 
+    let candidates = if candidates
+        .iter()
+        .any(|(_, _, (grant, _))| grant.is_membership_override())
+    {
+        candidates
+            .into_iter()
+            .filter(|(_, _, (grant, _))| grant.is_membership_override())
+            .collect()
+    } else {
+        candidates
+    };
     let winners = winners(candidates);
 
     if let Some(group) = winners

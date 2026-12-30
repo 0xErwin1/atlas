@@ -35,6 +35,28 @@ fn project_req(slug: &str, prefix: &str) -> CreateProjectRequest {
     }
 }
 
+async fn set_project_visibility(
+    client: &atlas_client::AtlasClient,
+    ws: &str,
+    slug: &str,
+    visibility: &str,
+    visibility_role: Option<&str>,
+) {
+    client
+        .acta()
+        .update_project(
+            ws,
+            slug,
+            UpdateProjectRequest {
+                visibility: Some(visibility.to_string()),
+                visibility_role: visibility_role.map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update project visibility");
+}
+
 /// Creates and logs in a second user with the given membership role in `ws`.
 async fn add_member(
     db: &support::TestDb,
@@ -481,12 +503,22 @@ async fn document_backlinks_batch_authorize_many_comment_sources() {
         MemberRole::Member,
     )
     .await;
-    db.conn()
-        .execute_unprepared(
-            "UPDATE acta.projects SET visibility = 'workspace', visibility_role = 'viewer' WHERE slug = 'document-backlink-target'; UPDATE acta.projects SET visibility = 'private', visibility_role = NULL WHERE slug = 'document-backlink-private'",
-        )
-        .await
-        .expect("set source and target visibility");
+    set_project_visibility(
+        &owner,
+        &ws.slug,
+        "document-backlink-target",
+        "workspace",
+        Some("viewer"),
+    )
+    .await;
+    set_project_visibility(
+        &owner,
+        &ws.slug,
+        "document-backlink-private",
+        "private",
+        None,
+    )
+    .await;
 
     let hidden = viewer
         .acta()
@@ -501,12 +533,14 @@ async fn document_backlinks_batch_authorize_many_comment_sources() {
         "inaccessible document comment sources must not leak metadata"
     );
 
-    db.conn()
-        .execute_unprepared(
-            "UPDATE acta.projects SET visibility = 'workspace', visibility_role = 'viewer' WHERE slug = 'document-backlink-private'",
-        )
-        .await
-        .expect("make source project visible");
+    set_project_visibility(
+        &owner,
+        &ws.slug,
+        "document-backlink-private",
+        "workspace",
+        Some("viewer"),
+    )
+    .await;
 
     let visible = viewer
         .acta()
@@ -578,12 +612,22 @@ async fn task_backlinks_batch_authorize_many_comment_sources_without_source_leak
         MemberRole::Member,
     )
     .await;
-    db.conn()
-        .execute_unprepared(
-            "UPDATE acta.projects SET visibility = 'workspace', visibility_role = 'viewer' WHERE slug = 'comment-backlink-target'; UPDATE acta.projects SET visibility = 'private', visibility_role = NULL WHERE slug = 'comment-backlink-private'",
-        )
-        .await
-        .expect("make target project visible");
+    set_project_visibility(
+        &owner,
+        &ws.slug,
+        "comment-backlink-target",
+        "workspace",
+        Some("viewer"),
+    )
+    .await;
+    set_project_visibility(
+        &owner,
+        &ws.slug,
+        "comment-backlink-private",
+        "private",
+        None,
+    )
+    .await;
 
     let hidden = viewer
         .acta()
@@ -598,12 +642,14 @@ async fn task_backlinks_batch_authorize_many_comment_sources_without_source_leak
         "inaccessible comment sources must not disclose their comment, parent, or type"
     );
 
-    db.conn()
-        .execute_unprepared(
-            "UPDATE acta.projects SET visibility = 'workspace', visibility_role = 'viewer' WHERE slug = 'comment-backlink-private'",
-        )
-        .await
-        .expect("make source project visible");
+    set_project_visibility(
+        &owner,
+        &ws.slug,
+        "comment-backlink-private",
+        "workspace",
+        Some("viewer"),
+    )
+    .await;
 
     let visible = viewer
         .acta()
@@ -1542,10 +1588,22 @@ async fn full_feeds_recheck_target_access_after_the_link_is_written() {
         MemberRole::Member,
     )
     .await;
-    db.conn()
-        .execute_unprepared("UPDATE acta.projects SET visibility = 'workspace', visibility_role = 'viewer' WHERE slug IN ('comment-feed-source', 'comment-feed-target')")
-        .await
-        .expect("make projects visible");
+    set_project_visibility(
+        &owner,
+        &ws.slug,
+        "comment-feed-source",
+        "workspace",
+        Some("viewer"),
+    )
+    .await;
+    set_project_visibility(
+        &owner,
+        &ws.slug,
+        "comment-feed-target",
+        "workspace",
+        Some("viewer"),
+    )
+    .await;
 
     let urls = [
         support::path::api_url(
@@ -1577,10 +1635,7 @@ async fn full_feeds_recheck_target_access_after_the_link_is_written() {
             "available"
         );
     }
-    db.conn()
-        .execute_unprepared("UPDATE acta.projects SET visibility = 'private', visibility_role = NULL WHERE slug = 'comment-feed-target'")
-        .await
-        .expect("revoke target visibility");
+    set_project_visibility(&owner, &ws.slug, "comment-feed-target", "private", None).await;
     for url in &urls {
         let page: Value = reqwest::Client::new()
             .get(url)

@@ -26,6 +26,7 @@ use atlas_api::dtos::{
 };
 use atlas_api::pagination::Page;
 use atlas_client::{AtlasClient, ClientError};
+use atlas_server::authz::policy::NewPermissionGrant;
 use atlas_server::persistence::repos::{NewUser, UserRepo};
 use sea_orm::ConnectionTrait;
 use serde_json::Value;
@@ -295,12 +296,28 @@ impl World {
     }
 
     async fn grant_user_role(&self, user_id: Uuid, kind: &str, resource_id: Uuid, role: &str) {
-        self.exec(&format!(
-            "INSERT INTO custos.permission_grants (id, workspace_id, user_id, resource_ref, role, created_at, updated_at) \
-             VALUES ('{}', '{}', '{user_id}', 'acta::{kind}::{resource_id}', '{role}', now(), now())",
-            Uuid::now_v7(),
-            self.workspace_id,
-        ))
+        let resource_ref: atlas_core::ids::ResourceRef = format!("acta::{kind}::{resource_id}")
+            .parse()
+            .expect("valid resource ref");
+        let role = match role {
+            "viewer" => atlas_server::authz::ResourceRole::Viewer,
+            "editor" => atlas_server::authz::ResourceRole::Editor,
+            "admin" => atlas_server::authz::ResourceRole::Admin,
+            other => panic!("unknown role {other}"),
+        };
+        support::seed_permission_grant(
+            &self.db,
+            NewPermissionGrant {
+                workspace_id: atlas_custos::WorkspaceScope(self.workspace_id),
+                user_id: Some(atlas_core::principal::UserId(user_id)),
+                api_key_id: None,
+                group_id: None,
+                resource_ref,
+                role,
+                created_by_user_id: Some(atlas_core::principal::UserId(self.owner_id)),
+                created_by_api_key_id: None,
+            },
+        )
         .await;
     }
 
@@ -315,14 +332,33 @@ impl World {
             "INSERT INTO custos.groups (id, workspace_id, name, created_by, created_at, updated_at) \
              VALUES ('{group_id}', '{}', 'backlink-group-{group_id}', '{}', now(), now()); \
              INSERT INTO custos.group_members (group_id, user_id, created_at) \
-             VALUES ('{group_id}', '{member_id}', now()); \
-             INSERT INTO custos.permission_grants (id, workspace_id, group_id, resource_ref, role, created_at, updated_at) \
-             VALUES ('{}', '{}', '{group_id}', 'acta::{kind}::{resource_id}', '{role}', now(), now())",
+             VALUES ('{group_id}', '{member_id}', now())",
             self.workspace_id,
             self.owner_id,
-            Uuid::now_v7(),
-            self.workspace_id,
         ))
+        .await;
+        let resource_ref: atlas_core::ids::ResourceRef = format!("acta::{kind}::{resource_id}")
+            .parse()
+            .expect("valid resource ref");
+        let role = match role {
+            "viewer" => atlas_server::authz::ResourceRole::Viewer,
+            "editor" => atlas_server::authz::ResourceRole::Editor,
+            "admin" => atlas_server::authz::ResourceRole::Admin,
+            other => panic!("unknown role {other}"),
+        };
+        support::seed_permission_grant(
+            &self.db,
+            NewPermissionGrant {
+                workspace_id: atlas_custos::WorkspaceScope(self.workspace_id),
+                user_id: None,
+                api_key_id: None,
+                group_id: Some(atlas_core::principal::GroupId(group_id)),
+                resource_ref,
+                role,
+                created_by_user_id: Some(atlas_core::principal::UserId(self.owner_id)),
+                created_by_api_key_id: None,
+            },
+        )
         .await;
     }
 
@@ -360,12 +396,22 @@ impl World {
     }
 
     async fn grant_key(&self, key_id: Uuid, kind: &str, resource_id: Uuid) {
-        self.exec(&format!(
-            "INSERT INTO custos.permission_grants (id, workspace_id, api_key_id, resource_ref, role, created_at, updated_at) \
-             VALUES ('{}', '{}', '{key_id}', 'acta::{kind}::{resource_id}', 'viewer', now(), now())",
-            Uuid::now_v7(),
-            self.workspace_id,
-        ))
+        let resource_ref: atlas_core::ids::ResourceRef = format!("acta::{kind}::{resource_id}")
+            .parse()
+            .expect("valid resource ref");
+        support::seed_permission_grant(
+            &self.db,
+            NewPermissionGrant {
+                workspace_id: atlas_custos::WorkspaceScope(self.workspace_id),
+                user_id: None,
+                api_key_id: Some(atlas_core::principal::ApiKeyId(key_id)),
+                group_id: None,
+                resource_ref,
+                role: atlas_server::authz::ResourceRole::Viewer,
+                created_by_user_id: Some(atlas_core::principal::UserId(self.owner_id)),
+                created_by_api_key_id: None,
+            },
+        )
         .await;
     }
 

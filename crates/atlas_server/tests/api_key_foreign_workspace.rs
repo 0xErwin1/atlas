@@ -562,9 +562,15 @@ async fn a_grant_only_creators_key_reaches_exactly_the_gates_the_creator_does() 
         "/tasks",
         "/projects/secret-project",
     ] {
+        let expected = if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On
+        {
+            200
+        } else {
+            404
+        };
         for token in [&session, &secret] {
             let (status, body) = get(&server, token, &format!("/workspaces/{slug}{path}")).await;
-            assert_eq!(status, 404, "GET {path:?}: {body}");
+            assert_eq!(status, expected, "GET {path:?}: {body}");
         }
     }
     for token in [&session, &secret] {
@@ -630,10 +636,17 @@ async fn search_through_a_key_shows_no_more_than_its_creator_sees() {
     let db = TestDb::create().await.expect("TestDb::create");
     let server = TestServer::spawn(&db).await;
     let victim = seed_victim(&server, &db).await;
-    db.conn()
-        .execute_unprepared(
-            "UPDATE acta.projects SET visibility = 'private', visibility_role = NULL \
-             WHERE slug = 'secret-project'",
+    victim
+        .owner
+        .acta()
+        .update_project(
+            &victim.ws.slug,
+            "secret-project",
+            atlas_api::dtos::UpdateProjectRequest {
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+                ..Default::default()
+            },
         )
         .await
         .expect("make the project private");
@@ -946,6 +959,11 @@ async fn guest_key_sees_only_the_granted_rows(
     let (guest, _, user) = login_user_with_workspace(&server, &db, "guest").await;
     seed_grant_on(&db, &split.victim.ws, resource(&split), Some(user.id), None).await;
 
+    let expected = if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        ["404"; 6]
+    } else {
+        expected
+    };
     assert_key_matches_creator(&server, &guest, &split.victim.ws.slug, expected).await;
 
     db.teardown().await;

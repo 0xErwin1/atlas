@@ -62,6 +62,7 @@ use crate::{
         extractors::WorkspaceAccess,
         policy::{ChainSegment, ResourceChain},
     },
+    config::EnforcementMode,
     error::ApiError,
     live::LiveEvent,
     persistence::repos::{PgProjectRepo, ProjectRepo},
@@ -355,22 +356,49 @@ fn event_allowed_by_read_scopes(read_scopes: &ReadScopeSet, event: &LiveEvent) -
 /// Resolves the principal's effective role on the event's most-specific resource
 /// and returns whether it is at least Viewer. Any resolution failure — a deleted
 /// or unresolvable resource, or a database error — is treated as "not viewable"
-/// (fail closed).
+/// (fail closed). Under enforcement a deletion event is decided on its closest
+/// live container, because V2 treats the deleted row as missing.
 async fn resolve_event_access(state: &ConnectionState, event: &LiveEvent) -> bool {
-    let chain = match build_event_chain(&state.db, &state.workspace, event).await {
-        Ok(Some(chain)) => chain,
-        Ok(None) | Err(_) => return false,
-    };
     let Some(key) = event_decision_key(event) else {
         return true;
     };
-    let kind = match key.kind {
-        EventResourceKind::Document => "document",
-        EventResourceKind::Folder => "folder",
-        EventResourceKind::Board => "board",
-        EventResourceKind::Project => "project",
+    let deletion = event_is_deletion(event);
+    let enforced = state.app.enforce_authorize == EnforcementMode::On;
+
+    let chain = match build_event_chain(&state.db, &state.workspace, event).await {
+        Ok(Some(chain)) => chain,
+        Ok(None) if enforced && deletion && matches!(key.kind, EventResourceKind::Project) => {
+            ResourceChain {
+                segments: vec![ChainSegment {
+                    resource: ResourceRef::Workspace,
+                    visibility: None,
+                }],
+            }
+        }
+        Ok(None) | Err(_) => return false,
     };
-    let Ok(target) = acta_core_ref(kind, key.id) else {
+
+    let (kind, id) = if enforced && deletion {
+        let Some(segment) = chain.segments.get(1).or_else(|| chain.segments.first()) else {
+            return false;
+        };
+        match segment.resource {
+            ResourceRef::Workspace => ("workspace", state.workspace.id.0),
+            ResourceRef::Project(id) => ("project", id.0),
+            ResourceRef::Folder(id) => ("folder", id.0),
+            ResourceRef::Document(id) => ("document", id.0),
+            ResourceRef::Board(id) => ("board", id.0),
+        }
+    } else {
+        let kind = match key.kind {
+            EventResourceKind::Document => "document",
+            EventResourceKind::Folder => "folder",
+            EventResourceKind::Board => "board",
+            EventResourceKind::Project => "project",
+        };
+        (kind, key.id)
+    };
+    let Ok(target) = acta_core_ref(kind, id) else {
         return false;
     };
     let Ok(action) = acta_core_action(kind, "read") else {

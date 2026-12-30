@@ -256,6 +256,7 @@ mod tests {
             names,
             [
                 ("viewer", 1),
+                ("viewer", 2),
                 ("editor", 1),
                 ("editor", 2),
                 ("admin", 1),
@@ -263,7 +264,7 @@ mod tests {
             ]
         );
 
-        let editor = &acta.roles[1];
+        let editor = &acta.roles[3];
         assert!(
             editor
                 .actions

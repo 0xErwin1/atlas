@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::timeout::{BoxFuture, within};
 use super::{ActorContext, AuthorizationService};
+use crate::entities::authorization::GrantAuthority;
 use crate::eval::{
     ActionSet, DenyRule, EvalError, EvaluationFacts, Existence, FactFailure, Grant, GrantTarget,
     LimitingPrincipal, LimitingSide, Membership, MembershipFacts, Subject, grant_spec,
+    is_sharing_role,
 };
 use crate::ids::{GroupId, PrincipalId};
 use crate::ports::authorize::{
@@ -224,11 +226,23 @@ impl<S: AuthorizationFactsStore, M: GroupMembershipSource> AuthorizationService<
             .grants
             .iter()
             .map(|record| {
-                grant_spec(record, &self.settings.catalog, &stored.custom_roles)
+                let grant = grant_spec(record, &self.settings.catalog, &stored.custom_roles)
                     .and_then(|spec| self.settings.catalog.resolve_grant(spec))
                     .map_err(|error| EvalError::InconsistentFacts {
                         detail: format!("stored grant {} does not resolve: {error}", record.id),
-                    })
+                    })?;
+                let membership_override = match &record.authority {
+                    GrantAuthority::CustomRole(id) => stored
+                        .custom_roles
+                        .iter()
+                        .any(|role| role.id == *id && is_sharing_role(&role.product, &role.name)),
+                    GrantAuthority::Builtin { .. } | GrantAuthority::Actions(_) => false,
+                };
+                Ok::<_, EvalError>(if membership_override {
+                    grant.with_membership_override()
+                } else {
+                    grant
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let denies = stored

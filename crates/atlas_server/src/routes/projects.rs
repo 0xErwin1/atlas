@@ -31,9 +31,10 @@ use crate::{
     authz::v2_access,
     authz::{
         Authorized, EditorMin, ProjectsCreate, ProjectsDelete, ProjectsRead, ProjectsUpdate,
-        ViewerMin, WorkspaceMember, authorized::ProjectRes, enforce_api_key_scope,
-        policy::NewPermissionGrant,
+        ViewerMin, WorkspaceMember, authorize_tree_delete, authorized::ProjectRes,
+        enforce_api_key_scope, policy::NewPermissionGrant, tree,
     },
+    config::EnforcementMode,
     error::ApiError,
     persistence::repos::{PgProjectRepo, ProjectRepo},
     routes::validation::{validate_name, validate_task_prefix},
@@ -375,6 +376,11 @@ pub(crate) async fn delete_project(
 ) -> Result<StatusCode, ApiError> {
     let actor = principal_to_actor(&auth.principal);
     let ctx = WorkspaceCtx::new(auth.workspace.id, actor);
+    if state.enforce_authorize == EnforcementMode::On {
+        let items = tree::project_tree(&state.db, auth.workspace.id, auth.resource.0.id).await?;
+        let questions = tree::delete_questions(&items)?;
+        authorize_tree_delete(&state, &auth.principal, &questions).await?;
+    }
     let repo = PgProjectRepo {
         conn: (*state.db).clone(),
     };

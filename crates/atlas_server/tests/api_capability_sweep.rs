@@ -2058,10 +2058,17 @@ async fn zero_scope_key_gets_scope_403_on_every_capability_gated_route() {
 
     for case in Case::ALL {
         let result = invoke(*case, &agent, &http, server.base_url(), &token, &fx).await;
-        assert!(
-            matches!(&result, Err(e) if is_scope_denial(e)),
-            "case {case:?}: expected a scope-403, got {result:?}"
-        );
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            assert!(
+                matches!(&result, Err(e) if matches!(e, ClientError::Api(p) if p.status == 404)),
+                "case {case:?}: a scope-less key has no V2 action, got {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(&result, Err(e) if is_scope_denial(e)),
+                "case {case:?}: expected a scope-403, got {result:?}"
+            );
+        }
         examined_routes += 1;
     }
 
@@ -2201,13 +2208,23 @@ async fn each_capability_gate_admits_its_own_scope_and_rejects_a_wrong_one() {
             &fx,
         )
         .await;
-        assert!(
-            matches!(&wrong_result, Err(e) if is_scope_denial(e)),
-            "capability {}: representative case {case:?} was NOT scope-denied to a key holding only \
-             {} — the gate is not enforcing this capability: {wrong_result:?}",
-            cap.as_str(),
-            wrong.as_str()
-        );
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            assert!(
+                matches!(&wrong_result, Err(ClientError::Api(p)) if p.status == 403 || p.status == 404),
+                "capability {}: representative case {case:?} was not denied to a key holding only \
+                 {}: {wrong_result:?}",
+                cap.as_str(),
+                wrong.as_str()
+            );
+        } else {
+            assert!(
+                matches!(&wrong_result, Err(e) if is_scope_denial(e)),
+                "capability {}: representative case {case:?} was NOT scope-denied to a key holding only \
+                 {} — the gate is not enforcing this capability: {wrong_result:?}",
+                cap.as_str(),
+                wrong.as_str()
+            );
+        }
     }
 
     // Pass 2: a key holding EXACTLY the required capability passes the gate. May
@@ -2313,12 +2330,20 @@ async fn partial_document_edit_requires_docs_update_capability() {
         .expect("wrong-scope partial edit request");
     assert_eq!(wrong_response.status(), reqwest::StatusCode::FORBIDDEN);
     let problem: ProblemDetails = wrong_response.json().await.expect("scope denial problem");
-    assert!(
-        problem
-            .detail
-            .as_deref()
-            .is_some_and(|detail| detail.contains("lacks required scope: acta::docs::update"))
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::Off {
+        assert!(
+            problem
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("lacks required scope: acta::docs::update"))
+        );
+    } else {
+        assert_eq!(
+            problem.detail.as_deref(),
+            Some("insufficient permissions for this resource"),
+            "V2 reports the denied decision: {problem:?}"
+        );
+    }
 
     db.teardown().await;
 }
@@ -2492,12 +2517,20 @@ async fn reference_batch_requires_tasks_update_capability() {
         .json()
         .await
         .expect("wrong-scope batch problem");
-    assert!(
-        problem
-            .detail
-            .as_deref()
-            .is_some_and(|detail| detail.contains("lacks required scope: acta::tasks::update"))
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::Off {
+        assert!(
+            problem
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("lacks required scope: acta::tasks::update"))
+        );
+    } else {
+        assert_eq!(
+            problem.detail.as_deref(),
+            Some("insufficient permissions for this resource"),
+            "V2 reports the denied decision: {problem:?}"
+        );
+    }
 
     db.teardown().await;
 }

@@ -103,6 +103,7 @@ pub fn v2_actions_for(capability: &Capability) -> Vec<ActionId> {
         ],
         (F::Tasks, Create) => &["acta::task::create", "acta::task::manage_checklist"],
         (F::Tasks, Update) => &[
+            "acta::task::read",
             "acta::task::update",
             "acta::task::move",
             "acta::task::assign",
@@ -124,6 +125,7 @@ pub fn v2_actions_for(capability: &Capability) -> Vec<ActionId> {
         ],
         (F::Docs, Create) => &["acta::document::create", "acta::document::copy"],
         (F::Docs, Update) => &[
+            "acta::document::read",
             "acta::document::update",
             "acta::document::update_content",
             "acta::document::move",

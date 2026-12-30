@@ -856,7 +856,7 @@ async fn project_grants_and_visibility_are_mirrored_and_revoked() {
     let grants = grants_on(&db, &target).await;
     assert_eq!(grants.len(), 3);
     assert_eq!(grants[2].subject_principal_id, Some(viewer.id.0));
-    assert_eq!(builtin(&grants[2]), ("builtin", Some("viewer"), Some(1)));
+    assert_eq!(builtin(&grants[2]), ("builtin", Some("viewer"), Some(2)));
     assert_eq!(grants[2].created_by, owner.id.0);
 
     owner_client
@@ -910,7 +910,7 @@ async fn project_grants_and_visibility_are_mirrored_and_revoked() {
         .iter()
         .find(|g| g.subject_kind == "principal_set")
         .expect("members set grant");
-    assert_eq!(builtin(set_grant), ("builtin", Some("viewer"), Some(1)));
+    assert_eq!(builtin(set_grant), ("builtin", Some("viewer"), Some(2)));
 
     owner_client
         .custos()
@@ -972,7 +972,7 @@ async fn a_workspace_share_never_touches_the_admin_membership_grant() {
         .find(|row| row.authority_kind == "builtin")
         .expect("the share is a built-in grant");
     assert_eq!(shared.subject_principal_id, Some(user.id.0));
-    assert_eq!(builtin(shared), ("builtin", Some("viewer"), Some(1)));
+    assert_eq!(builtin(shared), ("builtin", Some("viewer"), Some(2)));
 
     owner_client
         .custos()
@@ -1361,12 +1361,52 @@ fn assert_role_has_sharing_actions(role: &RoleRow, context: &str) {
     );
 }
 
-fn acta_only_actions(role: &RoleRow) -> Vec<String> {
-    role.actions
+const RELEASED_ADMIN_V1: [(&str, &str); 14] = [
+    ("attachment", "delete read rename share_link"),
+    ("automation_rule", "create delete read update"),
+    (
+        "board",
+        "archive create delete manage_columns move presence read update",
+    ),
+    ("comment", "delete_own moderate update_own"),
+    (
+        "document",
+        "attach comment copy create delete move presence purge read read_history restore share_link update update_content",
+    ),
+    (
+        "folder",
+        "copy create delete move purge read restore update",
+    ),
+    ("integration_config", "create delete read update"),
+    (
+        "project",
+        "create delete manage_access purge read restore update",
+    ),
+    ("saved_search", "create delete read update"),
+    ("share_link", "create read revoke"),
+    (
+        "task",
+        "assign attach comment create delete manage_checklist move read read_activity reference update",
+    ),
+    ("task_view", "create delete read update"),
+    ("webhook", "create delete read read_deliveries update"),
+    (
+        "workspace",
+        "export import manage_access manage_config manage_members read read_activity subscribe_events update",
+    ),
+];
+
+fn released_admin_v1_acta_actions() -> Vec<String> {
+    let mut actions: Vec<String> = RELEASED_ADMIN_V1
         .iter()
-        .filter(|action| action.starts_with("acta::"))
-        .cloned()
-        .collect()
+        .flat_map(|(kind, names)| {
+            names
+                .split(' ')
+                .map(move |name| format!("acta::{kind}::{name}"))
+        })
+        .collect();
+    actions.sort();
+    actions
 }
 
 /// A membership role row written before the sharing exception is upgraded
@@ -1384,7 +1424,11 @@ async fn original_membership_role_rows_are_upgraded_by_startup_not_by_routes() {
         .await
         .expect("create workspace");
     let owner = owner_role(&db).await.expect("owner role");
-    set_role_actions(&db, owner.id, acta_only_actions(&owner)).await;
+    let mut legacy_owner_actions = released_admin_v1_acta_actions();
+    legacy_owner_actions
+        .extend(["acta::workspace::transfer", "acta::workspace::delete"].map(String::from));
+    legacy_owner_actions.sort();
+    set_role_actions(&db, owner.id, legacy_owner_actions).await;
     let legacy_owner = owner_role(&db).await.expect("owner role");
     assert!(role_custos_actions(&legacy_owner).is_empty());
 
@@ -1413,7 +1457,7 @@ async fn original_membership_role_rows_are_upgraded_by_startup_not_by_routes() {
         .await
         .expect("add admin");
     let admin = admin_role(&db).await.expect("admin role");
-    set_role_actions(&db, admin.id, acta_only_actions(&admin)).await;
+    set_role_actions(&db, admin.id, released_admin_v1_acta_actions()).await;
     let legacy_admin = admin_role(&db).await.expect("admin role");
 
     let (_, second_admin) = login_user(&server, &db, "legacy-admin-two").await;

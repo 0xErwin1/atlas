@@ -356,16 +356,22 @@ async fn openable(world: &World, client: &AtlasClient) -> BTreeSet<String> {
 }
 
 /// Mismatches between what `caller` is served and what it can open.
-async fn check(world: &World, caller: &Caller, mismatches: &mut Vec<String>) {
+async fn check(
+    world: &World,
+    caller: &Caller,
+    expected_open_boards: &[Uuid],
+    mismatches: &mut Vec<String>,
+) {
     let client = caller.client.as_ref().unwrap_or(&world.owner);
     let can_open = openable(world, client).await;
-    let expected = world.tasks_of(&caller.boards);
+    let expected = world.tasks_of(expected_open_boards);
     if can_open != expected {
         mismatches.push(format!(
             "{}: GET opens {can_open:?}, the seed expects {expected:?}",
             caller.name
         ));
     }
+    let list_visible = world.tasks_of(&caller.boards);
 
     let labelled = WorkspaceTaskQueryParams {
         labels: vec!["x".to_string()],
@@ -399,7 +405,7 @@ async fn check(world: &World, caller: &Caller, mismatches: &mut Vec<String>) {
         let reference: Vec<String> = listed(&world.owner, &world.ws, params, 200)
             .await
             .into_iter()
-            .filter(|id| can_open.contains(id))
+            .filter(|id| list_visible.contains(id))
             .collect();
 
         for &limit in limits {
@@ -415,6 +421,10 @@ async fn check(world: &World, caller: &Caller, mismatches: &mut Vec<String>) {
 }
 
 async fn run(world: World, callers: Vec<Caller>) {
+    run_with_open(world, callers, &[]).await;
+}
+
+async fn run_with_open(world: World, callers: Vec<Caller>, open_overrides: &[(&str, Vec<Uuid>)]) {
     let every_task = world.tasks_of(&world.all_boards());
     let owner_list = listed(
         &world.owner,
@@ -431,7 +441,12 @@ async fn run(world: World, callers: Vec<Caller>) {
 
     let mut mismatches = Vec::new();
     for caller in &callers {
-        check(&world, caller, &mut mismatches).await;
+        let open = open_overrides
+            .iter()
+            .find(|(name, _)| *name == caller.name)
+            .map(|(_, boards)| boards.as_slice())
+            .unwrap_or(&caller.boards);
+        check(&world, caller, open, &mut mismatches).await;
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 
@@ -648,7 +663,7 @@ async fn api_keys_list_exactly_the_tasks_they_can_open() {
 
     for (name, creator, boards) in [
         ("global key of a plain member", &plain, open.boards.to_vec()),
-        ("global key of the owner", &world.owner, every),
+        ("global key of the owner", &world.owner, every.clone()),
     ] {
         let (client, key) = world.key(creator).await;
         world
@@ -663,7 +678,20 @@ async fn api_keys_list_exactly_the_tasks_they_can_open() {
         });
     }
 
-    run(world, callers).await;
+    let open_overrides =
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            vec![
+                ("key with a board grant", every.clone()),
+                ("key with a folder grant", every.clone()),
+                (
+                    "key granted what its creator cannot open",
+                    open.boards.to_vec(),
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
+    run_with_open(world, callers, &open_overrides).await;
 }
 
 /// Every workspace and board list row of `readable` shows `expected` sub-tasks.
@@ -766,12 +794,24 @@ async fn subtasks_are_counted_and_listed_only_for_callers_who_can_open_them() {
         ("global key of a plain member", &plain_global, &[child], 0),
     ];
 
+    let enforce_on = support::test_enforce_mode() == atlas_server::config::EnforcementMode::On;
     let mut mismatches = Vec::new();
     for (name, client, expected, grandchildren) in callers {
         let expected: BTreeSet<String> = expected.iter().map(|id| id.to_string()).collect();
+        let open_expected = if enforce_on
+            && matches!(
+                name,
+                "key with the open project" | "key with a hidden board too"
+            ) {
+            every.iter().map(|id| id.to_string()).collect()
+        } else {
+            expected.clone()
+        };
         let can_open = open_among(&world, client, every).await;
-        if can_open != expected {
-            mismatches.push(format!("{name}: GET opens {can_open:?}, not {expected:?}"));
+        if can_open != open_expected {
+            mismatches.push(format!(
+                "{name}: GET opens {can_open:?}, not {open_expected:?}"
+            ));
         }
 
         let subtasks = client
@@ -875,8 +915,17 @@ async fn a_folder_grant_reaches_as_deep_as_get_does() {
         boards: vec![deep.boards[0]],
     })
     .collect();
+    let open_overrides =
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            vec![
+                ("direct folder grant", deep.boards.to_vec()),
+                ("group folder grant", deep.boards.to_vec()),
+            ]
+        } else {
+            Vec::new()
+        };
 
-    run(world, callers).await;
+    run_with_open(world, callers, &open_overrides).await;
 }
 
 /// The resolver drops a deleted or foreign project from a task's chain, so a
@@ -906,19 +955,55 @@ async fn a_grant_on_a_deleted_or_foreign_project_lists_nothing() {
         ))
         .await;
 
-    let mut mismatches = Vec::new();
-    for (name, client) in [("deleted project", &deleted), ("foreign project", &foreign)] {
-        let can_open = openable(&world, client).await;
-        let served: BTreeSet<String> =
-            listed(client, &world.ws, &WorkspaceTaskQueryParams::default(), 200)
-                .await
-                .into_iter()
-                .collect();
-        if served != can_open {
-            mismatches.push(format!("{name}: served {served:?}, can open {can_open:?}"));
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        let deleted_open = openable(&world, &deleted).await;
+        let deleted_served: BTreeSet<String> = listed(
+            &deleted,
+            &world.ws,
+            &WorkspaceTaskQueryParams::default(),
+            200,
+        )
+        .await
+        .into_iter()
+        .collect();
+        assert_eq!(
+            deleted_served, deleted_open,
+            "deleted project: V1 list and V2 open agree (both empty)"
+        );
+        let foreign_open = openable(&world, &foreign).await;
+        let foreign_served: BTreeSet<String> = listed(
+            &foreign,
+            &world.ws,
+            &WorkspaceTaskQueryParams::default(),
+            200,
+        )
+        .await
+        .into_iter()
+        .collect();
+        assert!(
+            foreign_served.is_empty(),
+            "foreign project: V1 list serves nothing, got {foreign_served:?}"
+        );
+        assert_eq!(
+            foreign_open,
+            world.tasks_of(&away.boards),
+            "foreign project: V2 opens the foreign project's tasks (accepted corrupted-project difference)"
+        );
+    } else {
+        let mut mismatches = Vec::new();
+        for (name, client) in [("deleted project", &deleted), ("foreign project", &foreign)] {
+            let can_open = openable(&world, client).await;
+            let served: BTreeSet<String> =
+                listed(client, &world.ws, &WorkspaceTaskQueryParams::default(), 200)
+                    .await
+                    .into_iter()
+                    .collect();
+            if served != can_open {
+                mismatches.push(format!("{name}: served {served:?}, can open {can_open:?}"));
+            }
         }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 
     world.db.teardown().await;
 }

@@ -17,6 +17,7 @@ use atlas_acta::entities::identity::MemberRole;
 use atlas_acta::entities::identity::Workspace;
 use atlas_acta::entities::identity::WorkspaceMembership;
 use atlas_acta::entities::workspace_core::Project;
+use atlas_acta::ids::CommentId;
 use atlas_acta::ids::DocumentId;
 use atlas_acta::ids::FolderId;
 use atlas_acta::ids::ProjectId;
@@ -915,6 +916,30 @@ pub async fn authorize_folder_destination(
     folder_id: FolderId,
     min: ResourceRole,
 ) -> Result<(), ApiError> {
+    let action = acta_core_action("folder", "read")?;
+    authorize_folder_action(
+        state, principal, membership, workspace, folder_id, &action, min,
+    )
+    .await
+}
+
+/// Authorizes `principal` for `action` and at least `min` on the destination
+/// `folder`'s permission chain (folder ancestry → project → workspace). Under
+/// enforcement asks V2 about the destination folder with `action`; with the
+/// switch off keeps the V1 resolution unchanged.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the destination helper mirrors the V1 resolver signature plus its V2 action and minimum role"
+)]
+pub async fn authorize_folder_action(
+    state: &AppState,
+    principal: &Principal,
+    membership: Option<atlas_acta::entities::identity::MemberRole>,
+    workspace: &Workspace,
+    folder_id: FolderId,
+    action: &CoreActionId,
+    min: ResourceRole,
+) -> Result<(), ApiError> {
     let ancestry = resolve_folder_ancestry(&state.db, workspace.id, folder_id).await?;
 
     if ancestry.is_empty() {
@@ -961,9 +986,8 @@ pub async fn authorize_folder_destination(
 
     let chain = ResourceChain { segments };
     let target = acta_core_ref("folder", folder_id.0)?;
-    let action = acta_core_action("folder", "read")?;
     authorize_secondary(
-        state, principal, membership, workspace, &chain, &target, &action, min,
+        state, principal, membership, workspace, &chain, &target, action, min,
     )
     .await
     .map(|_| ())
@@ -1031,6 +1055,105 @@ pub fn acta_core_action(kind: &str, action: &str) -> Result<CoreActionId, ApiErr
     })
 }
 
+/// Whether `principal` may moderate the comment `comment_id`: with the switch
+/// off the caller's workspace owner/admin role decides, as before; with it on
+/// V2 answers `acta::comment::moderate` on the comment itself.
+pub async fn may_moderate_comment(
+    state: &AppState,
+    principal: &Principal,
+    membership: Option<MemberRole>,
+    comment_id: CommentId,
+) -> Result<bool, ApiError> {
+    if state.enforce_authorize == EnforcementMode::Off {
+        return Ok(matches!(
+            membership,
+            Some(MemberRole::Owner) | Some(MemberRole::Admin)
+        ));
+    }
+
+    let middleware_principal = match principal {
+        Principal::User(user_id) => MiddlewarePrincipal::User(*user_id),
+        Principal::ApiKey(key_id) => MiddlewarePrincipal::ApiKey(*key_id),
+        Principal::Group(_) => return Ok(false),
+    };
+    let target = acta_core_ref("comment", comment_id.0)?;
+    let action = acta_core_action("comment", "moderate")?;
+    let (decision, _) =
+        crate::authz::v2_enforce::evaluate(state, middleware_principal, &action, &target).await?;
+
+    Ok(decision == Decision::Allowed)
+}
+
+/// Batch form of [`can_secondary_see`] over explicit `(action, target)` pairs,
+/// grouped by action so one operation asks a few bulk questions instead of one
+/// per item. Items without an allow answer are `false`.
+pub async fn can_secondary_see_batch(
+    state: &AppState,
+    principal: &Principal,
+    items: &[(CoreActionId, CoreResourceRef)],
+) -> Result<Vec<bool>, ApiError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if state.enforce_authorize == EnforcementMode::Off {
+        return Ok(vec![true; items.len()]);
+    }
+
+    let middleware_principal = match principal {
+        Principal::User(user_id) => MiddlewarePrincipal::User(*user_id),
+        Principal::ApiKey(key_id) => MiddlewarePrincipal::ApiKey(*key_id),
+        Principal::Group(_) => return Ok(vec![false; items.len()]),
+    };
+    let actor = crate::authz::v2_caller::secondary_actor(state, middleware_principal).await?;
+    let mut decisions = vec![false; items.len()];
+    let mut groups: Vec<(CoreActionId, Vec<(usize, CoreResourceRef)>)> = Vec::new();
+
+    for (index, (action, target)) in items.iter().enumerate() {
+        if let Some((_, entries)) = groups.iter_mut().find(|(grouped, _)| grouped == action) {
+            entries.push((index, target.clone()));
+        } else {
+            groups.push((action.clone(), vec![(index, target.clone())]));
+        }
+    }
+
+    for (action, entries) in groups {
+        let targets: Vec<CoreResourceRef> =
+            entries.iter().map(|(_, target)| target.clone()).collect();
+        let answers = state
+            .authorization
+            .authorize_batch(&actor, &action, &targets)
+            .await
+            .map_err(crate::authz::v2_caller::unavailable)?;
+        for ((index, _), answer) in entries.into_iter().zip(answers) {
+            if let Some(slot) = decisions.get_mut(index) {
+                *slot = matches!(answer, Ok(evaluated) if evaluated.decision == Decision::Allowed);
+            }
+        }
+    }
+
+    Ok(decisions)
+}
+
+/// Refuses a tree delete with one generic 403 when any item's delete action is
+/// not allowed. With the switch off V1 keeps deciding, unchanged.
+pub async fn authorize_tree_delete(
+    state: &AppState,
+    principal: &Principal,
+    items: &[(CoreActionId, CoreResourceRef)],
+) -> Result<(), ApiError> {
+    if state.enforce_authorize == EnforcementMode::Off {
+        return Ok(());
+    }
+    let decisions = can_secondary_see_batch(state, principal, items).await?;
+    if decisions.into_iter().all(|allowed| allowed) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden {
+            message: "insufficient permissions for this resource".into(),
+        })
+    }
+}
+
 /// Shared secondary-resource authorization: with enforcement on it asks V2
 /// about `target`/`action` and derives the effective V1 role there; with the
 /// switch off it runs the original V1 resolution over `chain`. Handlers must
@@ -1069,7 +1192,8 @@ pub async fn authorize_secondary(
         }
     };
     let (decision, actor) =
-        crate::authz::v2_enforce::evaluate(state, middleware_principal, action, target).await?;
+        crate::authz::v2_enforce::evaluate_secondary(state, middleware_principal, action, target)
+            .await?;
 
     match decision {
         Decision::Allowed => {}
