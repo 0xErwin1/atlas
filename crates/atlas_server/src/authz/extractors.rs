@@ -50,8 +50,9 @@ async fn v1_member_role(
     }
     .find(&ctx, *user_id)
     .await
-    .map_err(|e| ApiError::Internal {
-        message: e.to_string(),
+    .map_err(|error| {
+        tracing::error!(%error, "a workspace membership lookup failed during enforcement");
+        ApiError::AuthorizationUnavailable
     })
     .map(|membership| membership.map(|membership| membership.role))
 }
@@ -116,8 +117,9 @@ impl WorkspaceMember {
                 }
                 .find_by_id(*user_id)
                 .await
-                .map_err(|e| ApiError::Internal {
-                    message: e.to_string(),
+                .map_err(|error| {
+                    tracing::error!(%error, "a user lookup failed during enforcement");
+                    ApiError::AuthorizationUnavailable
                 })?
                 .ok_or(ApiError::Unauthorized)?;
                 if user.disabled_at.is_some() {
@@ -348,8 +350,9 @@ impl WorkspaceAccess {
                 }
                 .get_by_id(*key_id)
                 .await
-                .map_err(|e| ApiError::Internal {
-                    message: e.to_string(),
+                .map_err(|error| {
+                    tracing::error!(%error, "an api key lookup failed during enforcement");
+                    ApiError::AuthorizationUnavailable
                 })?
                 .ok_or(ApiError::NotFound)?;
                 Some(ReadScopeSet::from_scopes(&key.scopes))

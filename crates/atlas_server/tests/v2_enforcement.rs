@@ -979,3 +979,148 @@ async fn archived_board_writes_check_authorization_before_the_archive_guard() {
 
     db.teardown().await;
 }
+
+#[tokio::test]
+async fn stored_version_one_role_grants_keep_their_role_in_handlers() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = enforced_server(&db).await;
+    let (owner, ws, _) = owner_with_workspace(&server, &db, "stored-role-owner").await;
+    let (member_client, member) = support::login_user(&server, &db, "stored-role-member").await;
+    let (_, other) = support::login_user(&server, &db, "stored-role-other").await;
+    for user_id in [member.id.0, other.id.0] {
+        owner
+            .acta()
+            .add_member(&ws.slug, user_id, "member")
+            .await
+            .expect("add member");
+    }
+    let editor_project = owner
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "Stored Editor".to_string(),
+                slug: "stored-editor".to_string(),
+                task_prefix: "STE".to_string(),
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("editor project");
+    let admin_project = owner
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "Stored Admin".to_string(),
+                slug: "stored-admin".to_string(),
+                task_prefix: "STA".to_string(),
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("admin project");
+    let root = support::login_root_user(&server, &db).await;
+    for (project, role, share_role) in [
+        (&editor_project, "editor", "viewer"),
+        (&admin_project, "admin", "admin"),
+    ] {
+        root.custos()
+            .create_grant_v2(CreateGrantV2Request {
+                subject: SubjectDto::Principal { id: member.id.0 },
+                target: TargetDto::Ref {
+                    value: format!("acta::project::{}", project.id),
+                },
+                authority: AuthorityDto::Builtin {
+                    name: role.to_string(),
+                    version: 1,
+                },
+            })
+            .await
+            .unwrap_or_else(|error| panic!("seed stored {role}@1: {error:?}"));
+        member_client
+            .custos()
+            .create_project_grant(
+                &ws.slug,
+                &project.slug,
+                CreateGrantRequest {
+                    principal: GrantPrincipal {
+                        r#type: "user".to_string(),
+                        id: other.id.0,
+                    },
+                    role: share_role.to_string(),
+                },
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("stored {role}@1 must keep its role in the share handler: {error:?}")
+            });
+    }
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn workspace_config_reads_exclude_members_and_keep_viewers() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, ws, _) = owner_with_workspace(&server, &db, "config-read-owner").await;
+    let (member, member_user) = support::login_user(&server, &db, "config-read-member").await;
+    let (viewer, viewer_user) = support::login_user(&server, &db, "config-read-viewer").await;
+    for (user_id, role) in [(member_user.id.0, "member"), (viewer_user.id.0, "member")] {
+        owner
+            .acta()
+            .add_member(&ws.slug, user_id, role)
+            .await
+            .expect("add member");
+    }
+    owner
+        .custos()
+        .create_workspace_grant(
+            &ws.slug,
+            CreateGrantRequest {
+                principal: GrantPrincipal {
+                    r#type: "user".to_string(),
+                    id: viewer_user.id.0,
+                },
+                role: "viewer".to_string(),
+            },
+        )
+        .await
+        .expect("share viewer");
+    for status in [
+        status_of(viewer.acta().list_tags(&ws.slug).await),
+        status_of(
+            viewer
+                .acta()
+                .list_property_definitions(&ws.slug, None)
+                .await,
+        ),
+        status_of(viewer.acta().list_status_templates(&ws.slug).await),
+    ] {
+        assert_eq!(status, 200, "a viewer keeps the V1 configuration reads");
+    }
+    for status in [
+        status_of(member.acta().list_tags(&ws.slug).await),
+        status_of(
+            member
+                .acta()
+                .list_property_definitions(&ws.slug, None)
+                .await,
+        ),
+        status_of(member.acta().list_status_templates(&ws.slug).await),
+    ] {
+        assert_ne!(
+            status, 200,
+            "a plain member must not gain configuration reads"
+        );
+    }
+    assert_eq!(
+        status_of(owner.acta().list_assignable_users(&ws.slug).await),
+        200,
+        "the owner keeps the administration read"
+    );
+    db.teardown().await;
+}

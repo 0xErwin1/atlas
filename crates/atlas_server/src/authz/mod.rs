@@ -34,8 +34,9 @@ pub use authorized::{
     FoldersDelete, FoldersRead, FoldersUpdate, GrantsRead, MinRole, NoScope, ProjectRes,
     ProjectsCreate, ProjectsDelete, ProjectsRead, ProjectsUpdate, ReadScopeSet, RequiredScope,
     TaskRes, TasksCreate, TasksDelete, TasksRead, TasksUpdate, ViewerMin, WebhooksCreate,
-    WebhooksDelete, WebhooksRead, WebhooksUpdate, WorkspaceRes, authorize_board_destination,
-    authorize_folder_destination, build_board_chain, build_document_chain, build_folder_chain,
+    WebhooksDelete, WebhooksRead, WebhooksUpdate, WorkspaceRes, acta_core_action, acta_core_ref,
+    authorize_board_destination, authorize_folder_destination, authorize_secondary,
+    build_board_chain, build_document_chain, build_folder_chain, can_secondary_see,
     enforce_api_key_scope, resolve_effective_role, resolve_folder_ancestry,
 };
 pub use extractors::{

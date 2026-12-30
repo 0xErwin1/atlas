@@ -341,7 +341,7 @@ pub(crate) async fn move_board(
 
     if let Some(fid) = body.folder_id {
         authorize_folder_destination(
-            &state.db,
+            &state,
             &auth.principal,
             auth.membership.clone(),
             &auth.workspace,

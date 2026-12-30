@@ -313,7 +313,7 @@ pub(crate) async fn move_folder(
         }
 
         authorize_folder_destination(
-            &state.db,
+            &state,
             &auth.principal,
             auth.membership.clone(),
             &auth.workspace,
@@ -385,7 +385,7 @@ pub(crate) async fn copy_folder(
 
     if let Some(pid) = body.parent_folder_id {
         authorize_folder_destination(
-            &state.db,
+            &state,
             &auth.principal,
             auth.membership.clone(),
             &auth.workspace,

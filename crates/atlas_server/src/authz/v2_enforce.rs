@@ -164,7 +164,7 @@ pub async fn effective_authority(
     actor: &atlas_custos::authorize::ActorContext,
     target: &ResourceRef,
 ) -> Result<(crate::authz::ResourceRole, bool), ApiError> {
-    let (admin, editor, _viewer) = acta_role_actions(state);
+    let (admin_sets, editor_sets) = acta_role_actions(state);
     let primary = state
         .authorization
         .effective_actions(actor, target)
@@ -230,9 +230,11 @@ pub async fn effective_authority(
         !actions.is_empty() && actions.iter().all(predicate)
     };
 
-    let mut role = if all(&admin, &role_holds) {
+    let holds_any_version =
+        |sets: &[Vec<ActionId>]| sets.iter().any(|actions| all(actions, &role_holds));
+    let mut role = if holds_any_version(&admin_sets) {
         crate::authz::ResourceRole::Admin
-    } else if all(&editor, &role_holds) {
+    } else if holds_any_version(&editor_sets) {
         crate::authz::ResourceRole::Editor
     } else {
         crate::authz::ResourceRole::Viewer
@@ -249,47 +251,40 @@ pub async fn effective_authority(
     Ok((role, owner))
 }
 
-/// The built-in Acta roles' complete action sets from the registry, highest
-/// version per role name. Empty when the registry does not declare them.
-fn acta_role_actions(state: &AppState) -> (Vec<ActionId>, Vec<ActionId>, Vec<ActionId>) {
+/// The built-in Acta roles' complete action sets from the registry, every
+/// declared version per role name. A stored version 1 admin or editor grant
+/// therefore keeps its role wherever a handler reads the effective role.
+fn acta_role_actions(state: &AppState) -> (Vec<Vec<ActionId>>, Vec<Vec<ActionId>>) {
     let Ok(component) = atlas_core::registry::ComponentId::new("acta") else {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new());
     };
     let Some(entry) = state.registry.get(&component) else {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new());
     };
-    let latest = |name: &str| {
-        entry
+    let versions = |name: &str| {
+        let mut sets: Vec<Vec<ActionId>> = entry
             .authorization
             .role_definitions_v2
             .iter()
             .filter(|role| role.name == name)
-            .max_by_key(|role| role.version)
             .map(|role| role.actions.clone())
-            .unwrap_or_default()
+            .collect();
+        sets.sort();
+        sets.dedup();
+        sets
     };
 
-    (latest("admin"), latest("editor"), latest("viewer"))
+    (versions("admin"), versions("editor"))
 }
 
-/// The membership role a handler reads under enforcement: `Admin` only when
-/// the V2 effective role on the target is `Admin` (every admin action,
-/// including moderation, held); `Member` only when the V1 membership is a
-/// plain member; otherwise `None` (the lower role).
+/// The workspace membership role a handler reads under enforcement: the
+/// caller's real V1 workspace membership, never synthesized from a role on a
+/// single resource (a project admin is not a workspace admin elsewhere).
 pub fn enforced_member_role(
-    role: crate::authz::ResourceRole,
+    _role: crate::authz::ResourceRole,
     v1_membership: Option<atlas_acta::entities::identity::MemberRole>,
 ) -> Option<atlas_acta::entities::identity::MemberRole> {
-    if role >= crate::authz::ResourceRole::Admin {
-        Some(atlas_acta::entities::identity::MemberRole::Admin)
-    } else {
-        match v1_membership {
-            Some(atlas_acta::entities::identity::MemberRole::Member) => {
-                Some(atlas_acta::entities::identity::MemberRole::Member)
-            }
-            _ => None,
-        }
-    }
+    v1_membership
 }
 
 /// The synthetic membership record [`WorkspaceMember`] handlers expect, built

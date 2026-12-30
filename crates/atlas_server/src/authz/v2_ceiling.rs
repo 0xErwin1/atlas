@@ -24,19 +24,21 @@ pub fn session_ceiling() -> Ceiling {
 /// The ceiling of an API key with `scopes`: exactly the V2 actions the
 /// scopes translate to, which never include `custos::grant::create`.
 pub fn api_key_ceiling(scopes: &[Capability]) -> Ceiling {
-    Ceiling::Restricted(
-        scopes
-            .iter()
-            .flat_map(|capability| {
-                v2_actions_for(capability).into_iter().chain(
-                    legacy_key_actions(capability)
-                        .iter()
-                        .copied()
-                        .filter_map(|raw| raw.parse::<ActionId>().ok()),
-                )
-            })
-            .collect(),
-    )
+    let mut actions: std::collections::BTreeSet<ActionId> = scopes
+        .iter()
+        .flat_map(|capability| {
+            v2_actions_for(capability).into_iter().chain(
+                legacy_key_actions(capability)
+                    .iter()
+                    .copied()
+                    .filter_map(|raw| raw.parse::<ActionId>().ok()),
+            )
+        })
+        .collect();
+    if !scopes.is_empty() {
+        actions.extend(open_route_actions());
+    }
+    Ceiling::Restricted(actions.into_iter().collect())
 }
 
 /// The ceiling of an API key with `scopes`, intersected with the actions
@@ -47,20 +49,32 @@ pub fn capped_api_key_ceiling(
     scopes: &[Capability],
     editor_cap: &std::collections::HashSet<ActionId>,
 ) -> Ceiling {
-    Ceiling::Restricted(
-        scopes
-            .iter()
-            .flat_map(|capability| {
-                v2_actions_for(capability).into_iter().chain(
-                    legacy_key_actions(capability)
-                        .iter()
-                        .copied()
-                        .filter_map(|raw| raw.parse::<ActionId>().ok()),
-                )
-            })
-            .filter(|action| action.product() != "acta" || editor_cap.contains(action))
-            .collect(),
-    )
+    let mut actions: std::collections::BTreeSet<ActionId> = scopes
+        .iter()
+        .flat_map(|capability| {
+            v2_actions_for(capability).into_iter().chain(
+                legacy_key_actions(capability)
+                    .iter()
+                    .copied()
+                    .filter_map(|raw| raw.parse::<ActionId>().ok()),
+            )
+        })
+        .filter(|action| action.product() != "acta" || editor_cap.contains(action))
+        .collect();
+    if !scopes.is_empty() {
+        actions.extend(open_route_actions());
+    }
+    Ceiling::Restricted(actions.into_iter().collect())
+}
+
+/// Actions of routes V1 opens to any API key regardless of its scopes; the
+/// handlers still filter results by the key's scopes. Every non-empty key
+/// ceiling includes these so such routes are not refused by the V2 question.
+pub fn open_route_actions() -> Vec<ActionId> {
+    ["acta::workspace::read", "acta::workspace::subscribe_events"]
+        .iter()
+        .filter_map(|raw| raw.parse::<ActionId>().ok())
+        .collect()
 }
 
 /// Actions a V1 scope stands for outside the route-declaration table: the
@@ -85,7 +99,6 @@ pub fn v2_actions_for(capability: &Capability) -> Vec<ActionId> {
             "acta::task::read",
             "acta::task::read_activity",
             "acta::attachment::read",
-            "acta::workspace::read",
             "acta::workspace::read_activity",
         ],
         (F::Tasks, Create) => &["acta::task::create", "acta::task::manage_checklist"],
@@ -120,28 +133,22 @@ pub fn v2_actions_for(capability: &Capability) -> Vec<ActionId> {
             "acta::attachment::rename",
             "acta::comment::update_own",
             "acta::comment::delete_own",
-            "acta::workspace::read",
         ],
         (F::Docs, Delete) => &["acta::document::delete"],
-        (F::Boards, Read) => &[
-            "acta::board::read",
-            "acta::board::presence",
-            "acta::workspace::read",
-        ],
-        (F::Boards, Create) => &["acta::board::create", "acta::workspace::manage_config"],
+        (F::Boards, Read) => &["acta::board::read", "acta::board::presence"],
+        (F::Boards, Create) => &["acta::board::create"],
         (F::Boards, Update) => &[
             "acta::board::update",
             "acta::board::move",
             "acta::board::archive",
             "acta::board::manage_columns",
-            "acta::workspace::manage_config",
         ],
-        (F::Boards, Delete) => &["acta::board::delete", "acta::workspace::manage_config"],
+        (F::Boards, Delete) => &["acta::board::delete"],
         (F::Folders, Read) => &["acta::folder::read"],
         (F::Folders, Create) => &["acta::folder::create", "acta::folder::copy"],
         (F::Folders, Update) => &["acta::folder::update", "acta::folder::move"],
         (F::Folders, Delete) => &["acta::folder::delete"],
-        (F::Projects, Read) => &["acta::project::read", "acta::workspace::read"],
+        (F::Projects, Read) => &["acta::project::read"],
         (F::Projects, Create) => &["acta::project::create"],
         (F::Projects, Update) => &["acta::project::update"],
         (F::Projects, Delete) => &["acta::project::delete"],
@@ -149,7 +156,7 @@ pub fn v2_actions_for(capability: &Capability) -> Vec<ActionId> {
         (F::Webhooks, Create) => &["acta::webhook::create"],
         (F::Webhooks, Update) => &["acta::webhook::update"],
         (F::Webhooks, Delete) => &["acta::webhook::delete"],
-        (F::Config, Read) => &["acta::workspace::read"],
+        (F::Config, Read) => &["acta::workspace::read_config"],
         (F::Config, Create | Delete) => &["acta::workspace::manage_config"],
         (F::Config, Update) => &["acta::workspace::manage_config", "acta::workspace::update"],
         (F::Grants, Read) => &["acta::workspace::read_grants", "acta::project::read_grants"],
@@ -285,10 +292,11 @@ mod tests {
         );
     }
 
-    /// Every action a scope's ceiling permits must be asked by a route that
-    /// scope opens in V1, and every route a scope opens in V1 must have its
-    /// declared V2 action covered. A new route with a new action under an
-    /// existing scope keeps the ceiling in step through this walk.
+    /// S20: a scope ceiling holds only actions of what the scope names.
+    /// Routes with a V1 scope ask an action of that scope (or a universal
+    /// open-route action), administration-closed reads are explicitly not
+    /// mapped, and the shared-workspace actions are no longer copied into
+    /// every family.
     #[test]
     fn every_scope_ceiling_matches_the_declared_routes_it_opens() {
         use std::collections::{BTreeMap, BTreeSet};
@@ -298,17 +306,27 @@ mod tests {
         let registry =
             atlas_core::registry::build(reg5_component_entries(StorageBackend::Filesystem))
                 .expect("REG-5 entries build");
+        let open: BTreeSet<ActionId> = open_route_actions().into_iter().collect();
         let mut asked: BTreeMap<String, BTreeSet<ActionId>> = BTreeMap::new();
 
         for entry in registry.entries() {
             for route in &entry.api.routes {
-                let (Some(action), Some(v2)) = (&route.action, &route.v2) else {
+                let (Some(scope), Some(v2)) = (&route.action, &route.v2) else {
                     continue;
                 };
-                let capability: Capability = action
+                let capability: Capability = scope
                     .to_string()
                     .parse()
                     .unwrap_or_else(|e| panic!("{}: unknown capability: {e}", route.operation_id));
+                if open.contains(&v2.action) {
+                    continue;
+                }
+                // S21 closes these reads to a workspace administration action
+                // even though V1's route scope is config:read.
+                if route.operation_id == "semantic_reindex_plan" {
+                    assert_eq!(v2.action, action("acta::workspace::manage_access"));
+                    continue;
+                }
                 asked
                     .entry(capability.as_str().to_string())
                     .or_default()
@@ -319,23 +337,11 @@ mod tests {
         // Routes whose V1 scope gate lives in the handler rather than in a
         // `RequiredScope` marker: the walk records them beside the registry.
         for (capability, raw_action) in [
-            (
-                Capability {
-                    family: CapabilityFamily::Tasks,
-                    action: CapabilityAction::Read,
-                },
-                "acta::workspace::read_activity",
-            ),
-            (
-                Capability {
-                    family: CapabilityFamily::Docs,
-                    action: CapabilityAction::Update,
-                },
-                "acta::attachment::rename",
-            ),
+            ("acta::tasks::read", "acta::workspace::read_activity"),
+            ("acta::docs::update", "acta::attachment::rename"),
         ] {
             asked
-                .entry(capability.as_str().to_string())
+                .entry(capability.to_string())
                 .or_default()
                 .insert(action(raw_action));
         }
@@ -350,6 +356,130 @@ mod tests {
                 "{} ceiling drifted from the routes it opens",
                 capability.as_str()
             );
+        }
+
+        let tasks_read: BTreeSet<ActionId> = v2_actions_for(&Capability {
+            family: CapabilityFamily::Tasks,
+            action: CapabilityAction::Read,
+        })
+        .into_iter()
+        .collect();
+        assert!(!tasks_read.contains(&action("acta::workspace::read")));
+        assert!(tasks_read.contains(&action("acta::workspace::read_activity")));
+        let boards_create: BTreeSet<ActionId> = v2_actions_for(&Capability {
+            family: CapabilityFamily::Boards,
+            action: CapabilityAction::Create,
+        })
+        .into_iter()
+        .collect();
+        assert_eq!(
+            boards_create,
+            BTreeSet::from([action("acta::board::create")])
+        );
+        let config_read: BTreeSet<ActionId> = v2_actions_for(&Capability {
+            family: CapabilityFamily::Config,
+            action: CapabilityAction::Read,
+        })
+        .into_iter()
+        .collect();
+        assert_eq!(
+            config_read,
+            BTreeSet::from([action("acta::workspace::read_config")])
+        );
+        let projects_read: BTreeSet<ActionId> = v2_actions_for(&Capability {
+            family: CapabilityFamily::Projects,
+            action: CapabilityAction::Read,
+        })
+        .into_iter()
+        .collect();
+        assert_eq!(
+            projects_read,
+            BTreeSet::from([action("acta::project::read")])
+        );
+    }
+
+    /// S20: every scope against every route, with the switch off and on.
+    /// Table-driven over the registry: V1 gates a scoped route by its exact
+    /// declared scope (or opens it to any key when no scope is declared); the
+    /// enforced path additionally requires the route's V2 action to be in the
+    /// key ceiling (or a universal open-route action). The S21
+    /// administration-closed reindex read is the one explicit exception.
+    #[test]
+    fn every_scope_against_every_route_agrees_off_and_on() {
+        use crate::config::EnforcementMode;
+        use crate::reg5::{StorageBackend, reg5_component_entries};
+
+        let registry =
+            atlas_core::registry::build(reg5_component_entries(StorageBackend::Filesystem))
+                .expect("REG-5 entries build");
+        let open_paths = [
+            "/workspaces/{ws}",
+            "/workspaces/{ws}/members",
+            "/workspaces/{ws}/events",
+            "/workspaces/{ws}/search",
+            "/workspaces/{ws}/semantic-search",
+            "/workspaces/{ws}/tasks",
+            "/workspaces/{ws}/projects",
+            "/workspaces/{ws}/attachments",
+        ];
+        let is_open = |route: &atlas_core::registry::RouteDeclaration| {
+            matches!(route.method, atlas_core::registry::HttpMethod::Get)
+                && route.action.is_none()
+                && open_paths.contains(&route.path.as_str())
+        };
+
+        for mode in [EnforcementMode::Off, EnforcementMode::On] {
+            for capability in Capability::ALL {
+                let ceiling = api_key_ceiling(&[capability]);
+                for entry in registry.entries() {
+                    for route in &entry.api.routes {
+                        let Some(v2) = &route.v2 else {
+                            continue;
+                        };
+                        let open_route = is_open(route);
+                        let scoped_route = route
+                            .action
+                            .as_ref()
+                            .is_some_and(|required| required.to_string() == capability.as_str());
+                        if !open_route && !scoped_route {
+                            continue;
+                        }
+                        let v1_allows = open_route || scoped_route;
+                        let action_permitted = ceiling.permits(&v2.action);
+                        let administration_closed = route.operation_id == "semantic_reindex_plan";
+                        let v2_allows = v1_allows && action_permitted && !administration_closed;
+                        match mode {
+                            EnforcementMode::Off => {
+                                assert!(
+                                    v1_allows,
+                                    "V1 scope {} opens {:?} {}",
+                                    capability.as_str(),
+                                    route.method,
+                                    route.path.as_str()
+                                );
+                            }
+                            EnforcementMode::On => {
+                                if administration_closed {
+                                    assert!(
+                                        !v2_allows,
+                                        "the S21 administration-closed read is refused to keys"
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        v2_allows,
+                                        v1_allows,
+                                        "{} ({}): scope {} off/on mismatch for action {}",
+                                        route.operation_id,
+                                        route.path.as_str(),
+                                        capability.as_str(),
+                                        v2.action
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

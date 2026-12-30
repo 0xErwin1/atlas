@@ -81,7 +81,10 @@ pub(crate) async fn caller(state: &AppState, principal: AuthPrincipal) -> Result
             }
             .get_by_id(key_id)
             .await
-            .map_err(ApiError::Domain)?
+            .map_err(|error| {
+                tracing::error!(%error, "an api key lookup failed while resolving the caller");
+                ApiError::AuthorizationUnavailable
+            })?
             .ok_or(ApiError::Unauthorized)?;
 
             let editor_cap: HashSet<ActionId> =
@@ -114,7 +117,10 @@ pub(crate) async fn question_actor(
         } => {
             let principal = api_key_principal(&state.db, key_id)
                 .await
-                .map_err(ApiError::Domain)?
+                .map_err(|error| {
+                    tracing::error!(%error, "an api key principal lookup failed");
+                    ApiError::AuthorizationUnavailable
+                })?
                 .ok_or(ApiError::Unauthorized)?;
             let creator = PgUserRepo {
                 conn: (*state.db).clone(),

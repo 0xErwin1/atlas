@@ -1186,8 +1186,8 @@ async fn workspace_activity_api_key_without_tasks_read_is_forbidden() {
     if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
         assert_eq!(
             resp.status().as_u16(),
-            404,
-            "V2 conceals a route the key holds no action for; got {:?}",
+            403,
+            "S20: the key holds no tasks:read scope for the activity route; got {:?}",
             resp.status()
         );
     } else {

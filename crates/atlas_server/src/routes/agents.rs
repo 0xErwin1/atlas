@@ -61,8 +61,9 @@ pub(crate) async fn caller_user_record(
     }
     .find_by_id(user_id)
     .await
-    .map_err(|e| ApiError::Internal {
-        message: e.to_string(),
+    .map_err(|error| {
+        tracing::error!(%error, "a user lookup failed while resolving the caller");
+        ApiError::AuthorizationUnavailable
     })?
     .ok_or(ApiError::Unauthorized)?;
 

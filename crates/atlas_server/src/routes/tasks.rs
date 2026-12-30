@@ -11,7 +11,6 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Deserialize;
 use sha2::Digest;
 
-use crate::authz::ResourceRole;
 use atlas_acta::actor::Actor;
 use atlas_acta::actor::WorkspaceCtx;
 use atlas_acta::entities::boards_tasks::AssigneeRef;
@@ -94,15 +93,15 @@ use atlas_custos::capability::CapabilityFamily;
 use crate::{
     authz::{
         Authorized, BoardRes, EditorMin, MinRole, TaskRes, TasksCreate, TasksDelete, TasksRead,
-        TasksUpdate, ViewerMin, WorkspaceMember, authorize_board_destination,
-        authorized::effective_membership_for_user,
+        TasksUpdate, ViewerMin, WorkspaceMember, acta_core_action, acta_core_ref,
+        authorize_board_destination,
+        authorized::{effective_membership_for_user, project_accessible_v1},
         batch_authorization::{
             PROJECTION_AUTH_CHUNK_SIZE, ProjectionAuthContext, ProjectionSubject,
             authorize_projection_subjects,
         },
-        build_board_chain, build_document_chain, enforce_api_key_scope,
-        policy::{ChainSegment, ResolutionInput, ResourceChain, resolve},
-        resolve_effective_role,
+        build_board_chain, build_document_chain, can_secondary_see, enforce_api_key_scope,
+        policy::ResourceChain,
     },
     error::ApiError,
     persistence::repos::{
@@ -444,11 +443,15 @@ async fn can_view_reference_target(
     membership: Option<MemberRole>,
     workspace: &atlas_acta::entities::identity::Workspace,
     chain: &ResourceChain,
+    target_kind: &str,
+    target_id: uuid::Uuid,
 ) -> Result<bool, ApiError> {
-    Ok(matches!(
-        resolve_effective_role(&state.db, principal, membership, workspace, chain).await?,
-        Some(role) if role >= ResourceRole::Viewer
-    ))
+    let target = acta_core_ref(target_kind, target_id)?;
+    let action = acta_core_action(target_kind, "read")?;
+    can_secondary_see(
+        state, principal, membership, workspace, chain, &target, &action,
+    )
+    .await
 }
 
 fn wikilink_to_unified_dto(
@@ -1529,7 +1532,7 @@ pub(crate) async fn move_task(
     // independently require edit rights on the destination board too; otherwise a
     // user could relocate a task into a board they cannot access.
     authorize_board_destination(
-        &state.db,
+        &state,
         &auth.principal,
         auth.membership.clone(),
         &auth.workspace,
@@ -1760,6 +1763,8 @@ pub(crate) async fn list_references(
                 auth.membership.clone(),
                 &auth.workspace,
                 &chain,
+                "task",
+                t.id.0,
             )
             .await?
             {
@@ -1778,6 +1783,8 @@ pub(crate) async fn list_references(
                 auth.membership.clone(),
                 &auth.workspace,
                 &chain,
+                "document",
+                doc.id.0,
             )
             .await?
             {
@@ -1845,6 +1852,8 @@ pub(crate) async fn list_references(
                             auth.membership.clone(),
                             &auth.workspace,
                             &chain,
+                            "document",
+                            document.id.0,
                         )
                         .await?;
                         (visible, visible.then_some(document.title))
@@ -1916,7 +1925,17 @@ async fn resolve_reference_target(
             .ok_or(ApiError::NotFound)?;
         let chain =
             build_board_chain(&state.db, workspace, target.board_id, target.project_id).await?;
-        if !can_view_reference_target(state, principal, membership, workspace, &chain).await? {
+        if !can_view_reference_target(
+            state,
+            principal,
+            membership,
+            workspace,
+            &chain,
+            "task",
+            target.id.0,
+        )
+        .await?
+        {
             return Err(ApiError::NotFound);
         }
 
@@ -1936,7 +1955,17 @@ async fn resolve_reference_target(
         .map_err(ApiError::Domain)?
         .ok_or(ApiError::NotFound)?;
     let chain = build_document_chain(&state.db, workspace, &target).await?;
-    if !can_view_reference_target(state, principal, membership, workspace, &chain).await? {
+    if !can_view_reference_target(
+        state,
+        principal,
+        membership,
+        workspace,
+        &chain,
+        "document",
+        target.id.0,
+    )
+    .await?
+    {
         return Err(ApiError::NotFound);
     }
 
@@ -2037,6 +2066,8 @@ pub(crate) async fn create_reference(
                     auth.membership.clone(),
                     &auth.workspace,
                     &chain,
+                    "task",
+                    t.id.0,
                 )
                 .await?
                 {
@@ -2067,6 +2098,8 @@ pub(crate) async fn create_reference(
                     auth.membership.clone(),
                     &auth.workspace,
                     &chain,
+                    "document",
+                    doc.id.0,
                 )
                 .await?
                 {
@@ -4799,28 +4832,7 @@ async fn principal_activity_scope(
     }
 
     for project in &all_projects {
-        let vis = project.visibility.clone();
-        let chain = ResourceChain {
-            segments: vec![
-                ChainSegment {
-                    resource: ResourceRef::Project(project.id),
-                    visibility: Some(vis),
-                },
-                ChainSegment {
-                    resource: ResourceRef::Workspace,
-                    visibility: None,
-                },
-            ],
-        };
-
-        let input = ResolutionInput {
-            principal: &principal,
-            membership: membership_role.clone(),
-            chain: &chain,
-            grants: &all_grants,
-        };
-
-        if resolve(&input).is_some() {
+        if project_accessible_v1(&principal, membership_role.clone(), project, &all_grants) {
             accessible_project_ids.push(project.id);
         }
     }

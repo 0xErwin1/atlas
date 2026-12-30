@@ -170,14 +170,20 @@ pub fn visibility_authority(visibility: &Visibility) -> Option<GrantAuthority> {
     }
 }
 
-/// The pre-exception actions of `acta:workspace-admin`: the Acta actions of
-/// each admin role version ever written into the row, sorted and deduplicated.
+/// The legacy pre-current actions of `acta:workspace-admin`: every admin
+/// Acta action set ever written into the row, with and without the seven
+/// sharing actions main wrote since #169, sorted and deduplicated.
 fn legacy_admin_role_actions(registry: &Registry) -> Result<Vec<Vec<ActionId>>, ApiError> {
     let mut variants = Vec::new();
     for version in [Some(1), None] {
-        let actions = builtin_acta_actions(registry, "admin", version)?
-            .into_iter()
-            .collect();
+        let base = builtin_acta_actions(registry, "admin", version)?;
+        let actions: Vec<ActionId> = base.iter().cloned().collect();
+        if !variants.contains(&actions) {
+            variants.push(actions);
+        }
+        let mut with_sharing = base;
+        insert_actions(&mut with_sharing, &SHARING_CUSTOS_ACTIONS)?;
+        let actions: Vec<ActionId> = with_sharing.into_iter().collect();
         if !variants.contains(&actions) {
             variants.push(actions);
         }
@@ -195,15 +201,23 @@ pub fn admin_role_actions(registry: &Registry) -> Result<Vec<ActionId>, ApiError
     Ok(actions.into_iter().collect())
 }
 
-/// The original pre-exception actions of `acta:workspace-owner`: admin@1's
-/// Acta actions plus `workspace::transfer` and `workspace::delete`, sorted
-/// and deduplicated.
+/// The legacy pre-current actions of `acta:workspace-owner`: every admin
+/// Acta action set ever written into the row with the owner-only actions,
+/// with and without the seven sharing actions, sorted and deduplicated.
 fn legacy_owner_role_actions(registry: &Registry) -> Result<Vec<Vec<ActionId>>, ApiError> {
     let mut variants = Vec::new();
     for version in [Some(1), None] {
-        let mut actions = builtin_acta_actions(registry, "admin", version)?;
-        insert_actions(&mut actions, &OWNER_ONLY_ACTIONS)?;
-        let actions: Vec<ActionId> = actions.into_iter().collect();
+        let base = builtin_acta_actions(registry, "admin", version)?;
+        let mut without_sharing = base.clone();
+        insert_actions(&mut without_sharing, &OWNER_ONLY_ACTIONS)?;
+        let actions: Vec<ActionId> = without_sharing.into_iter().collect();
+        if !variants.contains(&actions) {
+            variants.push(actions);
+        }
+        let mut with_sharing = base;
+        insert_actions(&mut with_sharing, &OWNER_ONLY_ACTIONS)?;
+        insert_actions(&mut with_sharing, &SHARING_CUSTOS_ACTIONS)?;
+        let actions: Vec<ActionId> = with_sharing.into_iter().collect();
         if !variants.contains(&actions) {
             variants.push(actions);
         }

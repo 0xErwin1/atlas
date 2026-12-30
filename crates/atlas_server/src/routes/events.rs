@@ -42,7 +42,6 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::authz::ResourceRole;
 use atlas_acta::actor::Actor;
 use atlas_acta::actor::WorkspaceCtx;
 use atlas_acta::entities::identity::MemberRole;
@@ -57,8 +56,8 @@ use atlas_custos::capability::CapabilityFamily;
 use crate::{
     authz::{
         authorized::{
-            ReadScopeSet, build_board_chain, build_document_chain, resolve_effective_role,
-            resolve_folder_ancestry,
+            ReadScopeSet, acta_core_action, acta_core_ref, build_board_chain, build_document_chain,
+            can_secondary_see, resolve_folder_ancestry,
         },
         extractors::WorkspaceAccess,
         policy::{ChainSegment, ResourceChain},
@@ -107,6 +106,7 @@ pub(crate) async fn stream_events(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let connection = ConnectionState {
+        app: state.clone(),
         receiver: state.live.subscribe(),
         db: state.db.clone(),
         principal: access.principal,
@@ -121,6 +121,7 @@ pub(crate) async fn stream_events(
 
 /// Per-connection state threaded through the event stream.
 struct ConnectionState {
+    app: AppState,
     receiver: broadcast::Receiver<LiveEvent>,
     db: Arc<DatabaseConnection>,
     principal: Principal,
@@ -360,17 +361,35 @@ async fn resolve_event_access(state: &ConnectionState, event: &LiveEvent) -> boo
         Ok(Some(chain)) => chain,
         Ok(None) | Err(_) => return false,
     };
+    let Some(key) = event_decision_key(event) else {
+        return true;
+    };
+    let kind = match key.kind {
+        EventResourceKind::Document => "document",
+        EventResourceKind::Folder => "folder",
+        EventResourceKind::Board => "board",
+        EventResourceKind::Project => "project",
+    };
+    let Ok(target) = acta_core_ref(kind, key.id) else {
+        return false;
+    };
+    let Ok(action) = acta_core_action(kind, "read") else {
+        return false;
+    };
 
-    let effective = resolve_effective_role(
-        &state.db,
-        &state.principal,
-        state.membership.clone(),
-        &state.workspace,
-        &chain,
+    matches!(
+        can_secondary_see(
+            &state.app,
+            &state.principal,
+            state.membership.clone(),
+            &state.workspace,
+            &chain,
+            &target,
+            &action,
+        )
+        .await,
+        Ok(true)
     )
-    .await;
-
-    matches!(effective, Ok(Some(role)) if role >= ResourceRole::Viewer)
 }
 
 /// Builds the permission chain for the event's most-specific resource, reusing

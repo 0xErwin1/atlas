@@ -616,7 +616,7 @@ fn custos_entry() -> ComponentEntry {
                     action: None,
                     v2: Some(V2Target {
                         kind: "project",
-                        action: action("custos::grant::delete"),
+                        action: action("custos::grant::create"),
                         target: TargetSource::Project,
                     }),
                     idempotent: false,
@@ -655,7 +655,7 @@ fn custos_entry() -> ComponentEntry {
                     action: None,
                     v2: Some(V2Target {
                         kind: "workspace",
-                        action: action("custos::grant::delete"),
+                        action: action("custos::grant::create"),
                         target: TargetSource::Workspace,
                     }),
                     idempotent: false,
@@ -1320,7 +1320,7 @@ fn acta_entry() -> ComponentEntry {
                     action: None,
                     v2: Some(V2Target {
                         kind: "workspace",
-                        action: action("acta::workspace::read"),
+                        action: action("acta::workspace::manage_members"),
                         target: TargetSource::Workspace,
                     }),
                     idempotent: false,
@@ -1359,7 +1359,7 @@ fn acta_entry() -> ComponentEntry {
                     action: Some(action("acta::config::read")),
                     v2: Some(V2Target {
                         kind: "workspace",
-                        action: action("acta::workspace::read"),
+                        action: action("acta::workspace::read_config"),
                         target: TargetSource::Workspace,
                     }),
                     idempotent: false,
@@ -1385,7 +1385,7 @@ fn acta_entry() -> ComponentEntry {
                     action: Some(action("acta::config::read")),
                     v2: Some(V2Target {
                         kind: "workspace",
-                        action: action("acta::workspace::read"),
+                        action: action("acta::workspace::read_config"),
                         target: TargetSource::Workspace,
                     }),
                     idempotent: false,
@@ -1424,7 +1424,7 @@ fn acta_entry() -> ComponentEntry {
                     action: Some(action("acta::boards::read")),
                     v2: Some(V2Target {
                         kind: "workspace",
-                        action: action("acta::workspace::read"),
+                        action: action("acta::board::read"),
                         target: TargetSource::Workspace,
                     }),
                     idempotent: false,
@@ -1437,7 +1437,7 @@ fn acta_entry() -> ComponentEntry {
                     action: Some(action("acta::boards::create")),
                     v2: Some(V2Target {
                         kind: "workspace",
-                        action: action("acta::workspace::manage_config"),
+                        action: action("acta::board::create"),
                         target: TargetSource::Workspace,
                     }),
                     idempotent: true,
@@ -1450,7 +1450,7 @@ fn acta_entry() -> ComponentEntry {
                     action: Some(action("acta::boards::update")),
                     v2: Some(V2Target {
                         kind: "workspace",
-                        action: action("acta::workspace::manage_config"),
+                        action: action("acta::board::update"),
                         target: TargetSource::Workspace,
                     }),
                     idempotent: false,
@@ -1463,7 +1463,7 @@ fn acta_entry() -> ComponentEntry {
                     action: Some(action("acta::boards::delete")),
                     v2: Some(V2Target {
                         kind: "workspace",
-                        action: action("acta::workspace::manage_config"),
+                        action: action("acta::board::delete"),
                         target: TargetSource::Workspace,
                     }),
                     idempotent: false,
@@ -1489,7 +1489,7 @@ fn acta_entry() -> ComponentEntry {
                     action: Some(action("acta::config::read")),
                     v2: Some(V2Target {
                         kind: "workspace",
-                        action: action("acta::workspace::read"),
+                        action: action("acta::workspace::read_config"),
                         target: TargetSource::Workspace,
                     }),
                     idempotent: false,
@@ -3273,7 +3273,7 @@ fn acta_entry() -> ComponentEntry {
                     action: Some(action("acta::config::read")),
                     v2: Some(V2Target {
                         kind: "workspace",
-                        action: action("acta::workspace::read"),
+                        action: action("acta::workspace::manage_access"),
                         target: TargetSource::Workspace,
                     }),
                     idempotent: false,
@@ -3404,6 +3404,7 @@ fn acta_entry() -> ComponentEntry {
                 action("acta::workspace::transfer"),
                 action("acta::workspace::manage_access"),
                 action("acta::workspace::read_grants"),
+                action("acta::workspace::read_config"),
                 action("acta::workspace::manage_members"),
                 action("acta::workspace::manage_config"),
                 action("acta::workspace::read_activity"),
@@ -3513,6 +3514,8 @@ fn acta_entry() -> ComponentEntry {
                     actions: vec![
                         action("acta::workspace::read"),
                         action("acta::workspace::read_activity"),
+                        action("acta::workspace::read_config"),
+                        action("acta::workspace::subscribe_events"),
                         action("acta::project::read"),
                         action("acta::folder::read"),
                         action("acta::document::read"),
@@ -3538,6 +3541,8 @@ fn acta_entry() -> ComponentEntry {
                     actions: vec![
                         action("acta::workspace::read"),
                         action("acta::workspace::read_activity"),
+                        action("acta::workspace::read_config"),
+                        action("acta::workspace::subscribe_events"),
                         action("acta::project::read"),
                         action("acta::folder::read"),
                         action("acta::document::read"),
@@ -3603,6 +3608,8 @@ fn acta_entry() -> ComponentEntry {
                     actions: vec![
                         action("acta::workspace::read"),
                         action("acta::workspace::read_activity"),
+                        action("acta::workspace::read_config"),
+                        action("acta::workspace::subscribe_events"),
                         action("acta::workspace::update"),
                         action("acta::workspace::manage_config"),
                         action("acta::workspace::read_grants"),
@@ -3675,6 +3682,7 @@ fn acta_entry() -> ComponentEntry {
                     actions: vec![
                         action("acta::workspace::read"),
                         action("acta::workspace::read_activity"),
+                        action("acta::workspace::read_config"),
                         action("acta::project::read"),
                         action("acta::folder::read"),
                         action("acta::document::read"),
@@ -3777,6 +3785,7 @@ fn acta_entry() -> ComponentEntry {
                         action("acta::workspace::read"),
                         action("acta::workspace::read_activity"),
                         action("acta::workspace::read_grants"),
+                        action("acta::workspace::read_config"),
                         action("acta::project::read"),
                         action("acta::project::read_grants"),
                         action("acta::folder::read"),
