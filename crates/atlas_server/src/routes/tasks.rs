@@ -95,7 +95,7 @@ use crate::{
     authz::{
         Authorized, BoardRes, EditorMin, MinRole, TaskRes, TasksCreate, TasksDelete, TasksRead,
         TasksUpdate, ViewerMin, WorkspaceMember, authorize_board_destination,
-        authorized::effective_membership_for_user,
+        authorized::{ReadScopeSet, effective_membership_for_user},
         batch_authorization::{
             PROJECTION_AUTH_CHUNK_SIZE, ProjectionAuthContext, ProjectionSubject,
             authorize_projection_subjects,
@@ -127,7 +127,7 @@ use atlas_acta_postgres::entities::boards_tasks::task;
 use atlas_acta_postgres::entities::documents::document;
 use atlas_acta_postgres::repos::boards_tasks::{
     PgBoardRepo, PgTaskActivityRepo, PgTaskAssigneeRepo, PgTaskChecklistRepo, PgTaskReferenceRepo,
-    PgTaskRepo, TaskActivityRepo, TaskAssigneeRepo, TaskChecklistRepo, TaskReferenceRepo, TaskRepo,
+    PgTaskRepo, TaskAssigneeRepo, TaskChecklistRepo, TaskReferenceRepo, TaskRepo,
 };
 use atlas_acta_postgres::repos::comment_links::PgCommentLinkRepo;
 use atlas_acta_postgres::repos::comments::PgCommentRepo;
@@ -1726,11 +1726,24 @@ pub(crate) async fn list_references(
     let actor = principal_to_actor(&auth.principal);
     let ctx = WorkspaceCtx::new(auth.workspace.id, actor);
     let repo = PgTaskReferenceRepo::new((*state.db).clone());
+    let may_read_docs = auth.may_read_family(CapabilityFamily::Docs);
+    let may_read_tasks = auth.may_read_family(CapabilityFamily::Tasks);
 
-    let refs = repo
+    let refs: Vec<_> = repo
         .list_for_task(&ctx, auth.resource.0.id)
         .await
-        .map_err(ApiError::Domain)?;
+        .map_err(ApiError::Domain)?
+        .into_iter()
+        .filter(|reference| {
+            if reference.target_document_id.is_some() {
+                return may_read_docs;
+            }
+            if reference.target_task_id.is_some() {
+                return may_read_tasks;
+            }
+            true
+        })
+        .collect();
 
     let task_repo = PgTaskRepo::new((*state.db).clone());
     let doc_repo = PgDocumentRepo::new((*state.db).clone(), 0);
@@ -1817,6 +1830,14 @@ pub(crate) async fn list_references(
 
     if let Some(snapshot) = link_snapshot {
         for link in rank_task_description_links(&snapshot) {
+            let document_family = link.link.target_document_id.is_some()
+                || (link.link.target_task_id.is_none() && link.link.target_attachment_id.is_none());
+            if document_family && !may_read_docs {
+                continue;
+            }
+            if link.link.target_task_id.is_some() && !may_read_tasks {
+                continue;
+            }
             let target_document_id = link.link.target_document_id;
 
             if let Some(document_id) = target_document_id
@@ -4266,9 +4287,15 @@ pub(crate) async fn list_activity(
     let task_id = task.id;
     let task_readable_id = task.readable_id.clone();
 
-    let mut entries = state
-        .task_service()
-        .list_activity(&ctx, task_id, after_id, limit + 1)
+    let repo = PgTaskActivityRepo::new((*state.db).clone());
+    let mut entries = repo
+        .list_for_task_filtered(
+            &ctx,
+            task_id,
+            after_id,
+            limit + 1,
+            auth.may_read_family(CapabilityFamily::Docs),
+        )
         .await
         .map_err(ApiError::Domain)?;
 
@@ -4578,6 +4605,7 @@ pub(crate) async fn list_workspace_activity(
     // The workspace activity feed is entirely task-family. Gate an API-key
     // principal on `tasks:read` so a scope-restricted agent cannot observe task
     // activity it lacks read capability for. Humans and root pass unchanged.
+    let mut include_document_mentions = true;
     if let Some(key_id) = member.api_key_id {
         enforce_api_key_scope(
             &state.db,
@@ -4588,6 +4616,15 @@ pub(crate) async fn list_workspace_activity(
             },
         )
         .await?;
+        let key = PgApiKeyRepo {
+            conn: (*state.db).clone(),
+        }
+        .get_by_id(key_id)
+        .await
+        .map_err(ApiError::Domain)?
+        .ok_or(ApiError::NotFound)?;
+        include_document_mentions =
+            ReadScopeSet::from_scopes(&key.scopes).allows(CapabilityFamily::Docs);
     }
 
     let actor_type = q
@@ -4647,7 +4684,14 @@ pub(crate) async fn list_workspace_activity(
         conn: (*state.db).clone(),
     };
     let mut rows = repo
-        .list_for_workspace(&ctx, scope, filters, after, limit + 1)
+        .list_for_workspace_filtered(
+            &ctx,
+            scope,
+            filters,
+            after,
+            limit + 1,
+            include_document_mentions,
+        )
         .await
         .map_err(ApiError::Domain)?;
 

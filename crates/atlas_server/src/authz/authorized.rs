@@ -1035,6 +1035,7 @@ pub struct Authorized<R: ResolvedResource, M: MinRole, S: RequiredScope = NoScop
         reason = "WU2-C1a retains request authorization state before route wiring"
     )]
     projection_context: ProjectionAuthContext,
+    read_scopes: Option<ReadScopeSet>,
     _min: PhantomData<(M, S)>,
 }
 
@@ -1045,6 +1046,14 @@ impl<R: ResolvedResource, M: MinRole, S: RequiredScope> Authorized<R, M, S> {
     )]
     pub(crate) fn projection_context(&self) -> &ProjectionAuthContext {
         &self.projection_context
+    }
+
+    /// Whether this principal may read rows of `family`. Humans have no scope
+    /// axis; an API key is limited to its `{family}:read` capability.
+    pub(crate) fn may_read_family(&self, family: CapabilityFamily) -> bool {
+        self.read_scopes
+            .as_ref()
+            .is_none_or(|scopes| scopes.allows(family))
     }
 }
 
@@ -1248,6 +1257,9 @@ where
             resource,
             effective,
             membership: membership_role,
+            read_scopes: api_key
+                .as_ref()
+                .map(|key| ReadScopeSet::from_scopes(&key.scopes)),
             _min: PhantomData,
         })
     }
