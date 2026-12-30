@@ -2388,24 +2388,16 @@ impl PgTaskActivityRepo {
         )
         .await
     }
-}
 
-#[async_trait]
-impl TaskActivityRepo for PgTaskActivityRepo {
-    async fn append(
-        &self,
-        ctx: &WorkspaceCtx,
-        new: NewTaskActivity,
-    ) -> Result<TaskActivity, DomainError> {
-        PgTaskActivityRepo::append_in(&self.conn, ctx, new).await
-    }
-
-    async fn list_for_task(
+    /// Lists one task's activity, optionally excluding `document_mentioned`
+    /// rows for a caller without `docs:read`.
+    pub async fn list_for_task_filtered(
         &self,
         ctx: &WorkspaceCtx,
         task_id: TaskId,
         after_id: Option<TaskActivityId>,
         limit: u64,
+        include_document_mentions: bool,
     ) -> Result<Vec<TaskActivity>, DomainError> {
         let mut q = task_activity::Entity::find()
             .filter(task_activity::Column::WorkspaceId.eq(ctx.workspace_id.0))
@@ -2418,6 +2410,9 @@ impl TaskActivityRepo for PgTaskActivityRepo {
         if let Some(cursor) = after_id {
             q = q.filter(task_activity::Column::Id.lt(cursor.0));
         }
+        if !include_document_mentions {
+            q = q.filter(task_activity::Column::Kind.ne(ActivityKind::DocumentMentioned.as_str()));
+        }
 
         let rows = q.all(&self.conn).await.map_err(db_err)?;
         rows.into_iter()
@@ -2425,31 +2420,16 @@ impl TaskActivityRepo for PgTaskActivityRepo {
             .collect()
     }
 
-    async fn last_kind_for_task(
-        &self,
-        ctx: &WorkspaceCtx,
-        task_id: TaskId,
-    ) -> Result<Option<ActivityKind>, DomainError> {
-        let opt = task_activity::Entity::find()
-            .filter(task_activity::Column::WorkspaceId.eq(ctx.workspace_id.0))
-            .filter(task_activity::Column::TaskId.eq(task_id.0))
-            .order_by_desc(task_activity::Column::CreatedAt)
-            .order_by_desc(task_activity::Column::Id)
-            .one(&self.conn)
-            .await
-            .map_err(db_err)?;
-
-        opt.map(|m| activity_kind_from_str(&m.kind).map_err(internal_err))
-            .transpose()
-    }
-
-    async fn list_for_workspace(
+    /// Lists workspace activity, optionally excluding `document_mentioned` rows
+    /// for a caller without `docs:read` before the page limit is applied.
+    pub async fn list_for_workspace_filtered(
         &self,
         ctx: &WorkspaceCtx,
         scope: WorkspaceActivityScope,
         filters: WorkspaceActivityFilters,
         after: Option<(chrono::DateTime<Utc>, TaskActivityId)>,
         limit: u64,
+        include_document_mentions: bool,
     ) -> Result<Vec<WorkspaceActivityRow>, DomainError> {
         use sea_orm::FromQueryResult;
 
@@ -2513,6 +2493,12 @@ impl TaskActivityRepo for PgTaskActivityRepo {
         values.push((limit as i64).into());
         let limit_param = values.len();
 
+        let mention_cond = if include_document_mentions {
+            String::new()
+        } else {
+            "AND a.kind <> 'document_mentioned'".to_string()
+        };
+
         let sql = format!(
             r#"
             SELECT
@@ -2530,6 +2516,7 @@ impl TaskActivityRepo for PgTaskActivityRepo {
              WHERE a.workspace_id = ${ws_param}
                AND t.deleted_at IS NULL
                AND ({})
+              {mention_cond}
               {scope_cond}
               {actor_cond}
               {from_cond}
@@ -2581,6 +2568,58 @@ impl TaskActivityRepo for PgTaskActivityRepo {
                 })
             })
             .collect()
+    }
+}
+
+#[async_trait]
+impl TaskActivityRepo for PgTaskActivityRepo {
+    async fn append(
+        &self,
+        ctx: &WorkspaceCtx,
+        new: NewTaskActivity,
+    ) -> Result<TaskActivity, DomainError> {
+        PgTaskActivityRepo::append_in(&self.conn, ctx, new).await
+    }
+
+    async fn list_for_task(
+        &self,
+        ctx: &WorkspaceCtx,
+        task_id: TaskId,
+        after_id: Option<TaskActivityId>,
+        limit: u64,
+    ) -> Result<Vec<TaskActivity>, DomainError> {
+        self.list_for_task_filtered(ctx, task_id, after_id, limit, true)
+            .await
+    }
+
+    async fn last_kind_for_task(
+        &self,
+        ctx: &WorkspaceCtx,
+        task_id: TaskId,
+    ) -> Result<Option<ActivityKind>, DomainError> {
+        let opt = task_activity::Entity::find()
+            .filter(task_activity::Column::WorkspaceId.eq(ctx.workspace_id.0))
+            .filter(task_activity::Column::TaskId.eq(task_id.0))
+            .order_by_desc(task_activity::Column::CreatedAt)
+            .order_by_desc(task_activity::Column::Id)
+            .one(&self.conn)
+            .await
+            .map_err(db_err)?;
+
+        opt.map(|m| activity_kind_from_str(&m.kind).map_err(internal_err))
+            .transpose()
+    }
+
+    async fn list_for_workspace(
+        &self,
+        ctx: &WorkspaceCtx,
+        scope: WorkspaceActivityScope,
+        filters: WorkspaceActivityFilters,
+        after: Option<(chrono::DateTime<Utc>, TaskActivityId)>,
+        limit: u64,
+    ) -> Result<Vec<WorkspaceActivityRow>, DomainError> {
+        self.list_for_workspace_filtered(ctx, scope, filters, after, limit, true)
+            .await
     }
 }
 

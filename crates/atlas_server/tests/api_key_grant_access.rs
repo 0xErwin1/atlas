@@ -782,6 +782,92 @@ async fn global_agent_reaches_creators_workspaces_not_others_and_is_reversible()
 }
 
 #[tokio::test]
+async fn full_access_key_lists_creator_rows_and_disabled_creator_lists_nothing() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, ws, owner_user) =
+        login_user_with_workspace(&server, &db, "global-lists-owner").await;
+    let (project_slug, _board_id, _col_id, _task_rid) =
+        seed_board_with_task(&server, &db, &owner, &ws.slug, "global-lists-proj", "GLST").await;
+
+    let (key_id, secret) = create_ungrant_key(&db, ws.id, owner_user.id, "global-lists-key").await;
+    owner
+        .custos()
+        .set_agent_api_key_global(key_id, true)
+        .await
+        .expect("owner marks key global");
+    let agent = atlas_client::AtlasClient::new(server.base_url()).with_token(secret);
+
+    let tasks = agent
+        .acta()
+        .list_workspace_tasks(&ws.slug, &Default::default())
+        .await
+        .expect("global key lists workspace tasks");
+    assert!(
+        !tasks.items.is_empty(),
+        "global key must see its creator's task"
+    );
+
+    let projects = agent
+        .acta()
+        .list_projects(&ws.slug, None, None)
+        .await
+        .expect("global key lists projects");
+    assert!(
+        projects
+            .items
+            .iter()
+            .any(|project| project.slug == project_slug),
+        "global key must see its creator's project: {projects:?}"
+    );
+
+    let hits = agent
+        .acta()
+        .search(&ws.slug, "Test", None, None, None, Some(10), None)
+        .await
+        .expect("global key searches");
+    assert!(
+        hits.items
+            .iter()
+            .any(|hit| hit.title.to_lowercase().contains("test")),
+        "global key must search its creator's rows: {hits:?}"
+    );
+
+    db.conn()
+        .execute_unprepared(&format!(
+            "UPDATE custos.users SET disabled_at = now() WHERE id = '{}'",
+            owner_user.id.0
+        ))
+        .await
+        .expect("disable key creator");
+
+    for result in [
+        agent
+            .acta()
+            .list_workspace_tasks(&ws.slug, &Default::default())
+            .await
+            .map(|_| ()),
+        agent
+            .acta()
+            .list_projects(&ws.slug, None, None)
+            .await
+            .map(|_| ()),
+        agent
+            .acta()
+            .search(&ws.slug, "Test", None, None, None, Some(10), None)
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(
+            matches!(result, Err(ClientError::Api(ref p)) if p.status == 404 || p.status == 401),
+            "disabled creator's key must get nothing, got: {result:?}"
+        );
+    }
+
+    db.teardown().await;
+}
+
+#[tokio::test]
 async fn set_api_key_global_is_owner_scoped() {
     let db = TestDb::create().await.expect("TestDb::create");
     let server = TestServer::spawn(&db).await;

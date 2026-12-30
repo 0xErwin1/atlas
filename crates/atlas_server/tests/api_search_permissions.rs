@@ -164,6 +164,33 @@ async fn grant_doc_for_key(
     .expect("grant doc-scope for key");
 }
 
+async fn grant_doc_for_user(
+    db: &support::TestDb,
+    ws_id: atlas_acta::ids::WorkspaceId,
+    user_id: atlas_core::principal::UserId,
+    doc_id: atlas_acta::ids::DocumentId,
+    grantor_id: atlas_core::principal::UserId,
+) {
+    PgPermissionGrantRepo {
+        conn: db.conn().clone(),
+    }
+    .upsert(NewPermissionGrant {
+        workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
+        user_id: Some(user_id),
+        api_key_id: None,
+        group_id: None,
+        resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
+            &atlas_acta::permissions::ResourceRef::Document(doc_id),
+            ws_id,
+        ),
+        role: ResourceRole::Viewer,
+        created_by_user_id: Some(grantor_id),
+        created_by_api_key_id: None,
+    })
+    .await
+    .expect("grant document for user");
+}
+
 /// Creates an API key for a workspace with an explicit scope set and returns
 /// (key_id, raw_token).
 async fn create_api_key_with_scopes(
@@ -1314,6 +1341,90 @@ async fn human_member_sees_all_families() {
         hits.iter()
             .any(|h| h.id == task_id.0 && h.kind == SearchKindDto::Task),
         "a human member must see the task; got: {hits:?}"
+    );
+
+    db.teardown().await;
+}
+
+/// A full-access key with no grants sees exactly what its creator can search:
+/// scopes still cap families, and a grant-only creator's reach caps rows.
+#[tokio::test]
+async fn full_access_key_search_matches_creator_and_its_scopes() {
+    let db = support::TestDb::create().await.expect("TestDb");
+    let server = support::TestServer::spawn(&db).await;
+    let (ws, owner) = seed_workspace_with_member(&db, "global-search-owner").await;
+    let ctx = support::ctx(&ws, &owner);
+
+    let unique = "global_search_scope9r";
+    let doc_id = seed_document(&db, &ctx, &format!("Doc {unique}"), unique).await;
+    let (task_id, _, _) = seed_task_with_board(
+        &db,
+        &ctx,
+        "global-search-proj",
+        "GSR",
+        &format!("Task {unique}"),
+        unique,
+    )
+    .await;
+
+    let (key_id, token) =
+        create_api_key_with_scopes(&db, ws.id, owner.id, "global-all", Capability::ALL.to_vec())
+            .await;
+    PgApiKeyRepo::set_global_for_user_in(db.conn(), owner.id, key_id, true)
+        .await
+        .expect("make key global");
+    let http = reqwest::Client::new();
+    let hits = search_hits(&http, &token, server.base_url(), &ws.slug, unique).await;
+    assert!(
+        hits.iter().any(|h| h.id == doc_id.0),
+        "global key must find its creator's document: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|h| h.id == task_id.0),
+        "global key must find its creator's task: {hits:?}"
+    );
+
+    let (task_key, task_token) = create_api_key_with_scopes(
+        &db,
+        ws.id,
+        owner.id,
+        "global-tasks-only",
+        vec![read_scope(CapabilityFamily::Tasks)],
+    )
+    .await;
+    PgApiKeyRepo::set_global_for_user_in(db.conn(), owner.id, task_key, true)
+        .await
+        .expect("make task key global");
+    let hits = search_hits(&http, &task_token, server.base_url(), &ws.slug, unique).await;
+    assert!(
+        hits.iter().all(|h| h.kind == SearchKindDto::Task),
+        "a global key without docs:read must not receive documents: {hits:?}"
+    );
+    assert!(hits.iter().any(|h| h.id == task_id.0));
+
+    let (guest, guest_user) = support::login_user(&server, &db, "global-search-doc-guest").await;
+    grant_doc_for_user(&db, ws.id, guest_user.id, doc_id, owner.id).await;
+    let (guest_key_id, guest_token) = create_api_key_with_scopes(
+        &db,
+        ws.id,
+        guest_user.id,
+        "global-guest-doc",
+        Capability::ALL.to_vec(),
+    )
+    .await;
+    PgApiKeyRepo::set_global_for_user_in(db.conn(), guest_user.id, guest_key_id, true)
+        .await
+        .expect("make guest key global");
+    let _ = guest;
+    let hits = search_hits(&http, &guest_token, server.base_url(), &ws.slug, unique).await;
+    assert!(
+        hits.iter()
+            .any(|h| h.id == doc_id.0 && h.kind == SearchKindDto::Document),
+        "guest key must find the granted document: {hits:?}"
+    );
+    assert!(
+        hits.iter().all(|h| h.id != task_id.0),
+        "guest key must not inherit tasks its creator cannot open: {hits:?}"
     );
 
     db.teardown().await;

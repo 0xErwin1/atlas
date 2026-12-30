@@ -18,7 +18,10 @@ use atlas_acta_postgres::repos::identity::MembershipRepo;
 use atlas_api::dtos::boards_tasks::{
     SetTaskParentRequest, TaskSummaryDto, WorkspaceTaskQueryParams,
 };
-use atlas_api::dtos::{ApiKeyScope, CreatePersonalApiKeyRequest, LoginRequest};
+use atlas_api::dtos::{
+    ApiKeyScope, CreateAgentApiKeyRequest, CreateAgentRequest, CreatePersonalApiKeyRequest,
+    LoginRequest,
+};
 use atlas_client::{AtlasClient, ClientError};
 use atlas_server::persistence::repos::{NewUser, UserRepo};
 use sea_orm::ConnectionTrait;
@@ -234,6 +237,33 @@ impl World {
             })
             .await
             .expect("create api key");
+
+        (
+            AtlasClient::new(self.server.base_url().to_string()).with_token(created.secret),
+            created.id,
+        )
+    }
+
+    async fn root_key(&self, creator: &AtlasClient) -> (AtlasClient, Uuid) {
+        let agent = creator
+            .custos()
+            .create_agent(CreateAgentRequest {
+                display_name: "root-agent".to_string(),
+            })
+            .await
+            .expect("create agent");
+        let created = creator
+            .custos()
+            .create_agent_api_key(CreateAgentApiKeyRequest {
+                agent_id: agent.id,
+                name: "root-agent-key".to_string(),
+                r#type: None,
+                expires_at: None,
+                initial_grant: None,
+                scopes: Some(vec![ApiKeyScope::TasksRead]),
+            })
+            .await
+            .expect("create agent api key");
 
         (
             AtlasClient::new(self.server.base_url().to_string()).with_token(created.secret),
@@ -624,6 +654,95 @@ async fn api_keys_list_exactly_the_tasks_they_can_open() {
     }
 
     run(world, callers).await;
+}
+
+#[tokio::test]
+async fn full_access_keys_of_privileged_disabled_and_removed_creators_follow_the_creator() {
+    let mut world = World::create().await;
+    let open = world.project("open", "OPN", "workspace").await;
+    let _hidden = world.project("hidden", "HID", "private").await;
+    let every: BTreeSet<String> = world.tasks_of(&world.all_boards());
+
+    let (system_admin, system_admin_id) = world.user("sysadmin", None).await;
+    world
+        .exec(format!(
+            "UPDATE custos.users SET is_system_admin = true WHERE id = '{system_admin_id}'"
+        ))
+        .await;
+    let (system_admin_key, key_id) = world.key(&system_admin).await;
+    world
+        .exec(format!(
+            "UPDATE custos.api_keys SET is_global = true WHERE id = '{key_id}'"
+        ))
+        .await;
+
+    let root = support::login_root_user(&world.server, &world.db).await;
+    let (root_key, key_id) = world.root_key(&root).await;
+    world
+        .exec(format!(
+            "UPDATE custos.api_keys SET is_global = true WHERE id = '{key_id}'"
+        ))
+        .await;
+
+    let (disabled, disabled_id) = world.user("disabled", Some(MemberRole::Member)).await;
+    let (disabled_key, key_id) = world.key(&disabled).await;
+    world
+        .exec(format!(
+            "UPDATE custos.api_keys SET is_global = true WHERE id = '{key_id}'; \
+             UPDATE custos.users SET disabled_at = now() WHERE id = '{disabled_id}'"
+        ))
+        .await;
+
+    let (removed, removed_id) = world.user("removed", Some(MemberRole::Member)).await;
+    let (removed_key, key_id) = world.key(&removed).await;
+    world
+        .exec(format!(
+            "UPDATE custos.api_keys SET is_global = true WHERE id = '{key_id}'"
+        ))
+        .await;
+    world
+        .owner
+        .acta()
+        .remove_member(&world.ws, removed_id)
+        .await
+        .expect("remove member");
+
+    let (guest, guest_id) = world.user("guest", None).await;
+    world.grant("user_id", guest_id, "project", open.id).await;
+    let (guest_key, key_id) = world.key(&guest).await;
+    world
+        .exec(format!(
+            "UPDATE custos.api_keys SET is_global = true WHERE id = '{key_id}'"
+        ))
+        .await;
+
+    for (name, client, expected) in [
+        ("system admin", &system_admin_key, &every),
+        ("root", &root_key, &every),
+    ] {
+        let listed = listed(client, &world.ws, &WorkspaceTaskQueryParams::default(), 200).await;
+        let listed: BTreeSet<String> = listed.into_iter().collect();
+        assert_eq!(&listed, expected, "{name}: workspace task list");
+        let openable = openable(&world, client).await;
+        assert_eq!(&openable, expected, "{name}: openable tasks");
+    }
+
+    for (name, client_) in [
+        ("disabled creator", &disabled_key),
+        ("removed creator", &removed_key),
+        ("project guest", &guest_key),
+    ] {
+        let result = client_
+            .acta()
+            .list_workspace_tasks(&world.ws, &WorkspaceTaskQueryParams::default())
+            .await;
+        assert!(
+            matches!(result, Err(ClientError::Api(ref p)) if p.status == 404 || p.status == 401),
+            "{name}: workspace task list must be denied, got: {result:?}"
+        );
+    }
+
+    world.db.teardown().await;
 }
 
 /// Every workspace and board list row of `readable` shows `expected` sub-tasks.

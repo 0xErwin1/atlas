@@ -67,6 +67,7 @@ use crate::live_ancestors::{
     folder_chain_is_live_sql, live_document_chain, live_folder_chain, live_project,
     live_task_chain, project_is_live_sql, task_chain_is_live_sql,
 };
+use crate::repos::search::key_within_creator;
 use crate::visibility_sql::{VisibleKind, liveness_sql, predicate_to_sql};
 use atlas_postgres::db_err;
 
@@ -82,6 +83,82 @@ fn actor_fields(actor: &Actor) -> (Option<Uuid>, Option<Uuid>) {
 
 fn internal_err(msg: String) -> DomainError {
     DomainError::Internal { message: msg }
+}
+
+fn document_list_membership(id: &str) -> String {
+    format!(
+        "(
+            EXISTS (
+                SELECT 1 FROM acta.workspace_memberships
+                WHERE workspace_id = $1
+                  AND user_id = {id}
+            )
+            OR EXISTS (
+                SELECT 1 FROM custos.users
+                WHERE id = {id}
+                  AND (is_root OR is_system_admin)
+                  AND disabled_at IS NULL
+            )
+        )"
+    )
+}
+
+fn document_list_permission(
+    principal_col: &str,
+    principal_id: &str,
+    membership_clause: &str,
+) -> String {
+    format!(
+        r#"
+(
+                    {membership_clause}
+                    OR EXISTS (
+                        SELECT 1 FROM custos.permission_grants
+                        WHERE workspace_id = $1
+                          AND {principal_col} = {principal_id}
+                          AND resource_ref = 'acta::workspace::' || $1::text
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM custos.permission_grants
+                        WHERE workspace_id = $1
+                          AND {principal_col} = {principal_id}
+                          AND resource_ref = 'acta::document::' || d.id::text
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM custos.permission_grants
+                        WHERE workspace_id = $1
+                          AND {principal_col} = {principal_id}
+                          AND resource_ref = 'acta::project::' || d.project_id::text
+                    )
+                    OR EXISTS (
+                        WITH RECURSIVE ancestors AS (
+                            SELECT f.id, f.parent_folder_id, f.project_id,
+                                   ARRAY[f.id] AS path, 1 AS depth
+                            FROM acta.folders f
+                            WHERE f.id = d.folder_id
+                              AND f.workspace_id = $1
+                            UNION ALL
+                            SELECT pf.id, pf.parent_folder_id, pf.project_id,
+                                   a.path || pf.id, a.depth + 1
+                            FROM acta.folders pf
+                            JOIN ancestors a ON pf.id = a.parent_folder_id
+                            WHERE pf.workspace_id = $1
+                              AND NOT pf.id = ANY(a.path)
+                              AND a.depth < 32
+                        ), ancestor_refs AS (
+                            SELECT 'acta::folder::' || id::text AS resource_ref FROM ancestors
+                            UNION ALL
+                            SELECT 'acta::project::' || project_id::text FROM ancestors
+                            WHERE project_id IS NOT NULL
+                        )
+                        SELECT 1 FROM custos.permission_grants pg
+                        JOIN ancestor_refs ON ancestor_refs.resource_ref = pg.resource_ref
+                        WHERE pg.workspace_id = $1
+                          AND pg.{principal_col} = {principal_id}
+                    )
+               )
+            "#
+    )
 }
 
 fn document_link_from_snapshot_row(
@@ -405,91 +482,23 @@ impl DocumentRepo for PgDocumentRepo {
         let mut values: Vec<sea_orm::Value> = Vec::new();
         values.push(ctx.workspace_id.0.into()); // $1
 
-        let membership_clause;
-        let principal_col;
-
-        match principal {
+        let permission = match principal {
             Principal::User(uid) => {
-                principal_col = "user_id";
                 values.push(uid.0.into()); // $2
-                membership_clause = "(
-                    EXISTS (
-                        SELECT 1 FROM acta.workspace_memberships
-                        WHERE workspace_id = $1
-                          AND user_id = $2
-                    )
-                    OR EXISTS (
-                        SELECT 1 FROM custos.users
-                        WHERE id = $2
-                          AND (is_root OR is_system_admin)
-                          AND disabled_at IS NULL
-                    )
-                )"
-                .to_string();
+                document_list_permission("user_id", "$2", &document_list_membership("$2"))
             }
             Principal::ApiKey(kid) => {
-                principal_col = "api_key_id";
                 values.push(kid.0.into()); // $2
-                membership_clause = "FALSE".to_string();
+                let as_key = document_list_permission("api_key_id", "$2", "FALSE");
+                key_within_creator(&as_key, |creator, _| {
+                    document_list_permission("user_id", creator, &document_list_membership(creator))
+                })
             }
             Principal::Group(_) => {
-                principal_col = "user_id";
                 values.push(uuid::Uuid::nil().into());
-                membership_clause = "FALSE".to_string();
+                document_list_permission("user_id", "$2", "FALSE")
             }
-        }
-
-        let permission = format!(
-            r#"
-(
-                    {membership_clause}
-                    OR EXISTS (
-                        SELECT 1 FROM custos.permission_grants
-                        WHERE workspace_id = $1
-                          AND {principal_col} = $2
-                          AND resource_ref = 'acta::workspace::' || $1::text
-                    )
-                    OR EXISTS (
-                        SELECT 1 FROM custos.permission_grants
-                        WHERE workspace_id = $1
-                          AND {principal_col} = $2
-                          AND resource_ref = 'acta::document::' || d.id::text
-                    )
-                    OR EXISTS (
-                        SELECT 1 FROM custos.permission_grants
-                        WHERE workspace_id = $1
-                          AND {principal_col} = $2
-                          AND resource_ref = 'acta::project::' || d.project_id::text
-                    )
-                    OR EXISTS (
-                        WITH RECURSIVE ancestors AS (
-                            SELECT f.id, f.parent_folder_id, f.project_id,
-                                   ARRAY[f.id] AS path, 1 AS depth
-                            FROM acta.folders f
-                            WHERE f.id = d.folder_id
-                              AND f.workspace_id = $1
-                            UNION ALL
-                            SELECT pf.id, pf.parent_folder_id, pf.project_id,
-                                   a.path || pf.id, a.depth + 1
-                            FROM acta.folders pf
-                            JOIN ancestors a ON pf.id = a.parent_folder_id
-                            WHERE pf.workspace_id = $1
-                              AND NOT pf.id = ANY(a.path)
-                              AND a.depth < 32
-                        ), ancestor_refs AS (
-                            SELECT 'acta::folder::' || id::text AS resource_ref FROM ancestors
-                            UNION ALL
-                            SELECT 'acta::project::' || project_id::text FROM ancestors
-                            WHERE project_id IS NOT NULL
-                        )
-                        SELECT 1 FROM custos.permission_grants pg
-                        JOIN ancestor_refs ON ancestor_refs.resource_ref = pg.resource_ref
-                        WHERE pg.workspace_id = $1
-                          AND pg.{principal_col} = $2
-                    )
-               )
-            "#
-        );
+        };
 
         let liveness = format!(
             "{} AND {}",

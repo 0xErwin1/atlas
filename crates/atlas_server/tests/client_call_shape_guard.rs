@@ -794,6 +794,7 @@ const ATLAS_SERVER_TEST_PINS: &[(&str, usize)] = &[
     ("api_groups.rs", 0),
     ("api_health.rs", 0),
     ("api_integration_configs.rs", 0),
+    ("api_key_family_scope.rs", 0),
     ("api_key_foreign_workspace.rs", 0),
     ("api_key_grant_access.rs", 0),
     ("api_key_revoke_split.rs", 0),
@@ -1547,8 +1548,8 @@ fn api_key_grant_access_namespaced_sites_match_their_declared_home() {
 
     assert_eq!(
         sites.len(),
-        36,
-        "expected 36 namespaced sites in crates/atlas_server/tests/api_key_grant_access.rs \
+        43,
+        "expected 43 namespaced sites in crates/atlas_server/tests/api_key_grant_access.rs \
          (PR11b), found: {sites:?}"
     );
 
