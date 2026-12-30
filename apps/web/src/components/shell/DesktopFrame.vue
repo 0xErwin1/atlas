@@ -38,7 +38,7 @@ import TitleBar from '@/components/shell/TitleBar.vue';
 <style>
 /* An island is a panel floating on the desk. Chamfer comes from
    `.atl-cut-card`; the edge is a pseudo-layer so it paints above the island's
-   own content backgrounds. */
+   own content backgrounds, using the shared edge layers from `.atl-edge*`. */
 .atl-island {
   position: relative;
   display: flex;
@@ -55,6 +55,5 @@ import TitleBar from '@/components/shell/TitleBar.vue';
   inset: 0;
   z-index: 1;
   pointer-events: none;
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-island-edge);
 }
 </style>

@@ -40,8 +40,7 @@ defineEmits<{
 .atl-seg {
   display: inline-flex;
   align-items: center;
-  background: var(--c-input);
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  background-color: var(--c-input);
   padding: 2px;
   gap: 2px;
 }

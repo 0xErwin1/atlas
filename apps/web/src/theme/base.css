@@ -95,9 +95,11 @@ select:focus-visible {
 /* ── Bolt utilities ──────────────────────────────────────────────────── */
 
 /* Chamfer: cut the top-left and bottom-right corners at 45 degrees. clip-path
-   removes anything drawn outside the polygon, so a border or a focus ring has
-   to be an inset box-shadow (see .atl-edge and --shadow-ring), never an
-   outline or an outer shadow. */
+   removes anything drawn outside the polygon, so a border or a focus ring is
+   drawn inside it: the straight sides by an inset shadow and the diagonals by
+   corner background layers that read the same --atl-edge-color and
+   --atl-edge-width variables (see .atl-edge*). Never use an outline, an outer
+   shadow, or a rectangular inset shadow on a chamfered element. */
 .atl-cut-keycap {
   --atl-cut: var(--cut-keycap);
 }
@@ -130,7 +132,13 @@ select:focus-visible {
 .atl-cut-button-lg,
 .atl-cut-overlay,
 .atl-cut-card,
-.atl-cut-modal {
+.atl-cut-modal,
+.atl-kbd,
+.atl-seg,
+.atl-comment-btn,
+.atl-comment-submit,
+.atl-comment-composer,
+.atl-card {
   clip-path: polygon(
     var(--atl-cut) 0,
     100% 0,
@@ -141,25 +149,90 @@ select:focus-visible {
   );
 }
 
-/* Edges drawn inside the box so the chamfer clips nothing. The focus ring
-   replaces the edge while the element is focused. */
+/* Edges drawn inside the box so the chamfer clips nothing. The straight sides
+   are the inset shadow; the two diagonals are corner gradients using the same
+   edge variables, with the perpendicular thickness equal to --atl-edge-width.
+   The corner layers stop where the straight strips begin so they meet without
+   overlap or gap. */
+.atl-edge,
+.atl-edge-quiet,
+.atl-edge-island,
+.atl-edge-focus,
+.atl-gbtn,
+.atl-seg,
+.atl-comment-btn,
+.atl-comment-submit,
+.atl-comment-composer,
+.atl-card,
+.atl-island::after {
+  --atl-edge-width: var(--bw-thin);
+  --atl-edge-diagonal-tl: linear-gradient(
+    to bottom right,
+    transparent 0,
+    transparent calc(var(--atl-cut) * 0.70710678 - var(--atl-edge-width) * 1.41421356),
+    var(--atl-edge-color) calc(var(--atl-cut) * 0.70710678 - var(--atl-edge-width) * 1.41421356),
+    var(--atl-edge-color) calc(var(--atl-cut) * 0.70710678 - var(--atl-edge-width) * 0.41421356),
+    transparent calc(var(--atl-cut) * 0.70710678 - var(--atl-edge-width) * 0.41421356)
+  );
+  --atl-edge-diagonal-br: linear-gradient(
+    to bottom right,
+    transparent 0,
+    transparent calc(var(--atl-cut) * 0.70710678 - var(--atl-edge-width)),
+    var(--atl-edge-color) calc(var(--atl-cut) * 0.70710678 - var(--atl-edge-width)),
+    var(--atl-edge-color) calc(var(--atl-cut) * 0.70710678),
+    transparent calc(var(--atl-cut) * 0.70710678)
+  );
+  box-shadow: inset 0 0 0 var(--atl-edge-width) var(--atl-edge-color);
+  background-image: var(--atl-edge-diagonal-tl), var(--atl-edge-diagonal-br);
+  background-size:
+    var(--atl-cut) var(--atl-cut),
+    calc(var(--atl-cut) - var(--atl-edge-width)) calc(var(--atl-cut) - var(--atl-edge-width));
+  background-position:
+    var(--atl-edge-width) var(--atl-edge-width),
+    right var(--atl-edge-width) bottom var(--atl-edge-width);
+  background-repeat: no-repeat;
+}
 .atl-edge {
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  --atl-edge-color: var(--c-line-2);
 }
 .atl-edge-quiet {
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-border);
+  --atl-edge-color: var(--c-border);
 }
 .atl-edge-island {
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-island-edge);
+  --atl-edge-color: var(--c-island-edge);
 }
+.atl-edge-focus,
+.atl-gbtn,
+.atl-comment-btn,
+.atl-comment-submit {
+  --atl-edge-color: transparent;
+}
+.atl-seg,
+.atl-comment-composer {
+  --atl-edge-color: var(--c-line-2);
+}
+.atl-card {
+  --atl-edge-color: var(--c-border);
+}
+
+/* The focus ring replaces the edge while the element is focused. */
 .atl-edge:focus-visible,
 .atl-edge-quiet:focus-visible,
-.atl-edge-island:focus-visible {
-  box-shadow: var(--shadow-ring);
+.atl-edge-island:focus-visible,
+.atl-edge-focus:focus-visible,
+.atl-gbtn:focus-visible,
+.atl-seg:focus-visible,
+.atl-comment-btn:focus-visible,
+.atl-comment-submit:focus-visible,
+.atl-card:focus-visible {
+  --atl-edge-color: var(--c-ring);
+  --atl-edge-width: var(--bw-focus);
+  box-shadow: inset 0 0 0 var(--atl-edge-width) var(--atl-edge-color);
 }
 
 /* Keycap: a key hint set in mono inside buttons, inputs and menus. */
 .atl-kbd {
+  --atl-cut: var(--cut-keycap);
   display: inline-flex;
   align-items: center;
   height: 18px;
@@ -172,14 +245,6 @@ select:focus-visible {
   color: var(--c-muted);
   background: color-mix(in srgb, var(--c-strong) 8%, transparent);
   box-shadow: inset 0 -1px 0 var(--c-line-2);
-  clip-path: polygon(
-    var(--cut-keycap) 0,
-    100% 0,
-    100% calc(100% - var(--cut-keycap)),
-    calc(100% - var(--cut-keycap)) 100%,
-    0 100%,
-    0 var(--cut-keycap)
-  );
 }
 
 /* Display face: the same Archivo file at its widest axis. */
@@ -220,7 +285,7 @@ select:focus-visible {
   height: var(--h-compact);
   min-width: var(--h-compact);
   padding: 0 6px;
-  background: transparent;
+  background-color: transparent;
   border: none;
   color: var(--c-muted);
   cursor: pointer;
@@ -228,31 +293,22 @@ select:focus-visible {
   font-family: var(--font-ui);
 }
 .atl-gbtn:hover {
-  background: var(--c-hover);
+  background-color: var(--c-hover);
   color: var(--c-strong);
 }
 .atl-gbtn.on {
-  background: var(--c-wash-item);
+  background-color: var(--c-wash-item);
   color: var(--c-primary);
 }
 
 /* Segmented control (editor widen / source / rendered). Pressed = raised tile. */
 .atl-seg {
+  --atl-cut: var(--cut-control);
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  background: var(--c-input);
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  background-color: var(--c-input);
   padding: 2px;
-  --atl-cut: var(--cut-control);
-  clip-path: polygon(
-    var(--atl-cut) 0,
-    100% 0,
-    100% calc(100% - var(--atl-cut)),
-    calc(100% - var(--atl-cut)) 100%,
-    0 100%,
-    0 var(--atl-cut)
-  );
 }
 .atl-segb {
   display: inline-flex;
@@ -283,24 +339,16 @@ select:focus-visible {
   --atl-cut: var(--cut-control);
   height: var(--h-button);
   padding: 0 12px;
-  background: var(--c-secondary);
+  background-color: var(--c-secondary);
   border: none;
   color: var(--c-strong);
   font-family: var(--font-ui);
   font-size: var(--fs-sm);
   font-weight: var(--fw-medium);
   cursor: pointer;
-  clip-path: polygon(
-    var(--atl-cut) 0,
-    100% 0,
-    100% calc(100% - var(--atl-cut)),
-    calc(100% - var(--atl-cut)) 100%,
-    0 100%,
-    0 var(--atl-cut)
-  );
 }
 .atl-comment-btn:hover {
-  background: var(--c-secondary-hover);
+  background-color: var(--c-secondary-hover);
 }
 .atl-comment-submit {
   --atl-cut: var(--cut-control);
@@ -309,24 +357,16 @@ select:focus-visible {
   gap: 8px;
   height: var(--h-button);
   padding: 0 12px;
-  background: var(--c-primary-fill);
+  background-color: var(--c-primary-fill);
   border: none;
   color: var(--c-primary-fg);
   font-family: var(--font-ui);
   font-size: var(--fs-sm);
   font-weight: var(--fw-semibold);
   cursor: pointer;
-  clip-path: polygon(
-    var(--atl-cut) 0,
-    100% 0,
-    100% calc(100% - var(--atl-cut)),
-    calc(100% - var(--atl-cut)) 100%,
-    0 100%,
-    0 var(--atl-cut)
-  );
 }
 .atl-comment-submit:hover:not(:disabled) {
-  background: var(--c-primary-fill-hover);
+  background-color: var(--c-primary-fill-hover);
 }
 .atl-comment-submit:disabled {
   opacity: var(--opacity-disabled);
@@ -337,20 +377,12 @@ select:focus-visible {
   margin-top: 16px;
   padding: 10px;
   border: none;
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
-  background: var(--c-input);
+  background-color: var(--c-input);
   cursor: text;
-  clip-path: polygon(
-    var(--atl-cut) 0,
-    100% 0,
-    100% calc(100% - var(--atl-cut)),
-    calc(100% - var(--atl-cut)) 100%,
-    0 100%,
-    0 var(--atl-cut)
-  );
 }
 .atl-comment-composer:focus-within {
-  box-shadow: var(--shadow-ring);
+  --atl-edge-color: var(--c-ring);
+  --atl-edge-width: var(--bw-focus);
 }
 
 /* Dropdown trigger (view switcher, project picker). */
@@ -463,24 +495,28 @@ select:focus-visible {
 .atl-card {
   --atl-cut: var(--cut-input);
   position: relative;
-  background: var(--c-raised);
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-border);
-  clip-path: polygon(
-    var(--atl-cut) 0,
-    100% 0,
-    100% calc(100% - var(--atl-cut)),
-    calc(100% - var(--atl-cut)) 100%,
-    0 100%,
-    0 var(--atl-cut)
-  );
+  background-color: var(--c-raised);
   transition: box-shadow 0.12s;
 }
 .atl-card:hover {
-  box-shadow: inset 0 0 0 var(--bw-thin) var(--c-line-2);
+  --atl-edge-color: var(--c-line-2);
 }
 .atl-card.on {
-  background: linear-gradient(var(--c-wash-item), var(--c-wash-item)), var(--c-raised);
-  box-shadow: inset 0 0 0 var(--bw-thin) color-mix(in srgb, var(--c-primary) 55%, transparent);
+  --atl-edge-color: color-mix(in srgb, var(--c-primary) 55%, transparent);
+  background-color: var(--c-raised);
+  background-image:
+    var(--atl-edge-diagonal-tl),
+    var(--atl-edge-diagonal-br),
+    linear-gradient(var(--c-wash-item), var(--c-wash-item));
+  background-size:
+    var(--atl-cut) var(--atl-cut),
+    calc(var(--atl-cut) - var(--atl-edge-width)) calc(var(--atl-cut) - var(--atl-edge-width)),
+    auto;
+  background-position:
+    var(--atl-edge-width) var(--atl-edge-width),
+    right var(--atl-edge-width) bottom var(--atl-edge-width),
+    0 0;
+  background-repeat: no-repeat, no-repeat, repeat;
 }
 .atl-card.on::before {
   content: '';

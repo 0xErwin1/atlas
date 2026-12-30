@@ -403,9 +403,14 @@ describe('Bolt utilities', () => {
     );
   });
 
-  it('draws edges and the focus ring as inset shadows that a clip-path keeps', () => {
-    expect(baseCss).toMatch(/\.atl-edge \{\s*box-shadow: inset 0 0 0 var\(--bw-thin\) var\(--c-line-2\)/);
-    expect(baseCss).toMatch(/\.atl-edge:focus-visible[^{]*\{\s*box-shadow: var\(--shadow-ring\)/);
+  it('draws straight edges and diagonals from the shared edge variables', () => {
+    expect(baseCss).toMatch(/\.atl-edge \{\s*--atl-edge-color: var\(--c-line-2\);/);
+    expect(baseCss).toMatch(/box-shadow: inset 0 0 0 var\(--atl-edge-width\) var\(--atl-edge-color\)/);
+    expect(baseCss).toMatch(/--atl-edge-diagonal-tl: linear-gradient\(/);
+    expect(baseCss).toMatch(/--atl-edge-diagonal-br: linear-gradient\(/);
+    expect(baseCss).toMatch(
+      /\.atl-edge:focus-visible[^{]*\{[^}]*--atl-edge-color: var\(--c-ring\);[^}]*--atl-edge-width: var\(--bw-focus\);/,
+    );
   });
 
   it('sets the keycap in mono at the keycap token size', () => {
@@ -429,7 +434,7 @@ describe('Bolt utilities', () => {
 
   it('fills the comment submit button with the accent fill under on-accent text', () => {
     expect(baseCss).toMatch(
-      /\.atl-comment-submit \{[^}]*background: var\(--c-primary-fill\)[^}]*color: var\(--c-primary-fg\)/,
+      /\.atl-comment-submit \{[^}]*background-color: var\(--c-primary-fill\)[^}]*color: var\(--c-primary-fg\)/,
     );
   });
 });

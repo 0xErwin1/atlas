@@ -252,8 +252,8 @@ async function confirmDelete(): Promise<void> {
         type="button"
         aria-label="Comment actions"
         title="Comment actions"
-        class="atl-cut-keycap shrink-0 cursor-pointer opacity-0 group-hover:opacity-100 focus-visible:opacity-100 flex items-center justify-center"
-        style="width: 22px; height: 22px; border: none; background: var(--c-secondary); color: var(--c-muted);"
+        class="atl-cut-keycap atl-edge-focus shrink-0 cursor-pointer opacity-0 group-hover:opacity-100 focus-visible:opacity-100 flex items-center justify-center"
+        style="width: 22px; height: 22px; border: none; background-color: var(--c-secondary); color: var(--c-muted);"
         @click="menu.openAt($event)"
       >
         <Icon name="ellipsis" :size="13" />

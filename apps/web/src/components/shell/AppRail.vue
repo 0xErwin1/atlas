@@ -104,7 +104,7 @@ async function confirmHardRefresh(): Promise<void> {
       type="button"
       :title="sidebarToggleLabel"
       :aria-label="sidebarToggleLabel"
-      class="atl-rail-btn atl-cut-input"
+      class="atl-rail-btn atl-cut-input atl-edge-focus"
       @click="ui.toggleSidebar()"
     >
       <Icon name="panel-left" :size="18" />
@@ -117,7 +117,7 @@ async function confirmHardRefresh(): Promise<void> {
       :title="item.label"
       :aria-label="item.label"
       :aria-current="isActive(item) ? 'page' : undefined"
-      class="atl-rail-btn atl-cut-input"
+      class="atl-rail-btn atl-cut-input atl-edge-focus"
       :class="{ on: isActive(item) }"
       @click="navigate(item)"
     >
@@ -129,7 +129,7 @@ async function confirmHardRefresh(): Promise<void> {
       type="button"
       :title="discovery.error ?? 'Navigation unavailable'"
       aria-label="Retry loading navigation"
-      class="atl-rail-btn atl-cut-input danger"
+      class="atl-rail-btn atl-cut-input atl-edge-focus danger"
       @click="discovery.retry()"
     >
       <Icon name="alert-triangle" :size="18" />
@@ -139,7 +139,7 @@ async function confirmHardRefresh(): Promise<void> {
       type="button"
       title="Settings"
       aria-label="Settings"
-      class="atl-rail-btn atl-cut-input"
+      class="atl-rail-btn atl-cut-input atl-edge-focus"
       :class="{ on: route.name === 'settings' }"
       :aria-current="route.name === 'settings' ? 'page' : undefined"
       @click="openSettings()"
@@ -220,18 +220,18 @@ async function confirmHardRefresh(): Promise<void> {
   width: var(--shell-rail-button);
   height: var(--shell-rail-button);
   border: none;
-  background: transparent;
+  background-color: transparent;
   color: var(--c-muted);
   cursor: pointer;
 }
 
 .atl-rail-btn:hover {
-  background: var(--c-hover);
+  background-color: var(--c-hover);
   color: var(--c-strong);
 }
 
 .atl-rail-btn.on {
-  background: var(--c-wash-item);
+  background-color: var(--c-wash-item);
   color: var(--c-primary);
 }
 
@@ -245,7 +245,7 @@ async function confirmHardRefresh(): Promise<void> {
 }
 
 .atl-rail-logo:hover {
-  background: transparent;
+  background-color: transparent;
   color: var(--c-primary);
 }
 

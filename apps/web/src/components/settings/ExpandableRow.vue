@@ -40,7 +40,7 @@ function onRowClick(): void {
       <button
         v-if="clickable"
         type="button"
-        class="atl-rowact"
+        class="atl-rowact atl-cut-control atl-edge-focus"
         data-action="manage"
         @click="emit('toggle')"
       >
@@ -108,8 +108,7 @@ function onRowClick(): void {
   height: var(--h-compact);
   padding: 0 9px;
   border: none;
-  background: var(--c-secondary);
-  clip-path: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
+  background-color: var(--c-secondary);
   color: var(--c-strong);
   cursor: pointer;
   font-size: var(--fs-xs);
@@ -117,7 +116,7 @@ function onRowClick(): void {
 }
 
 .atl-rowact:hover {
-  background: var(--c-secondary-hover);
+  background-color: var(--c-secondary-hover);
 }
 
 .atl-erow-panel {

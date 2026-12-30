@@ -35,6 +35,7 @@ defineEmits<{
       `atl-btn--${variant}`,
       `atl-btn--${size}`,
       size === 'lg' ? 'atl-cut-button-lg' : 'atl-cut-control',
+      'atl-edge-focus',
       { 'atl-btn--icon': icon },
     ]"
     @click="!disabled && $emit('click', $event)"
@@ -55,7 +56,7 @@ defineEmits<{
   height: var(--h-button);
   padding: 0 12px;
   border: none;
-  background: var(--c-secondary);
+  background-color: var(--c-secondary);
   color: var(--c-strong);
   font-family: var(--font-ui);
   font-size: var(--fs-sm);
@@ -68,7 +69,7 @@ defineEmits<{
 }
 
 .atl-btn:hover {
-  background: var(--c-secondary-hover);
+  background-color: var(--c-secondary-hover);
 }
 
 .atl-btn--sm {
@@ -99,37 +100,37 @@ defineEmits<{
 }
 
 .atl-btn--primary {
-  background: var(--c-primary-fill);
+  background-color: var(--c-primary-fill);
   color: var(--c-primary-fg);
   font-weight: var(--fw-semibold);
 }
 
 .atl-btn--primary:hover {
-  background: var(--c-primary-fill-hover);
+  background-color: var(--c-primary-fill-hover);
 }
 
 .atl-btn--primary:active {
-  background: var(--c-primary-fill-active);
+  background-color: var(--c-primary-fill-active);
 }
 
 .atl-btn--ghost {
-  background: transparent;
+  background-color: transparent;
   color: var(--c-muted);
 }
 
 .atl-btn--ghost:hover {
-  background: var(--c-hover);
+  background-color: var(--c-hover);
   color: var(--c-strong);
 }
 
 .atl-btn--danger {
-  background: var(--c-danger);
+  background-color: var(--c-danger);
   color: var(--c-on-semantic);
   font-weight: var(--fw-semibold);
 }
 
 .atl-btn--danger:hover {
-  background: color-mix(in srgb, var(--c-danger) 88%, var(--c-strong));
+  background-color: color-mix(in srgb, var(--c-danger) 88%, var(--c-strong));
 }
 
 .atl-btn:disabled {
