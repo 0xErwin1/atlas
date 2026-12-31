@@ -39,8 +39,9 @@ use atlas_custos::capability::CapabilityFamily;
 
 use crate::{
     authz::{
-        WorkspaceAccess, WorkspaceMember, build_board_chain, build_document_chain,
-        enforce_api_key_scope, resolve_effective_role,
+        WorkspaceAccess, WorkspaceMember, acta_core_action, acta_core_ref, authorize_secondary,
+        authorized::may_moderate_comment, build_board_chain, build_document_chain,
+        enforce_api_key_scope,
     },
     error::ApiError,
     persistence::repos::{ApiKeyRepo, PgAttachmentRepo, PgWorkspaceAttachmentRepo, UserRepo},
@@ -554,7 +555,7 @@ pub(crate) async fn authorize_attachment(
         .map_err(ApiError::Domain)?
         .ok_or(ApiError::NotFound)?;
 
-    let chain = match owner.kind {
+    let (chain, target, action) = match owner.kind {
         AttachmentOwnerKind::Document => {
             let document_id = owner.document_id.ok_or(ApiError::NotFound)?;
             let document = PgDocumentRepo::new((*state.db).clone(), state.anchor_interval)
@@ -563,7 +564,11 @@ pub(crate) async fn authorize_attachment(
                 .map_err(ApiError::Domain)?
                 .ok_or(ApiError::NotFound)?;
 
-            build_document_chain(&state.db, &member.workspace, &document).await?
+            (
+                build_document_chain(&state.db, &member.workspace, &document).await?,
+                acta_core_ref("document", document.id.0)?,
+                acta_core_action("document", "read")?,
+            )
         }
         AttachmentOwnerKind::Task => {
             let task_id = owner.task_id.ok_or(ApiError::NotFound)?;
@@ -575,23 +580,26 @@ pub(crate) async fn authorize_attachment(
             .map_err(ApiError::Domain)?
             .ok_or(ApiError::NotFound)?;
 
-            build_board_chain(&state.db, &member.workspace, task.board_id, task.project_id).await?
+            (
+                build_board_chain(&state.db, &member.workspace, task.board_id, task.project_id)
+                    .await?,
+                acta_core_ref("task", task.id.0)?,
+                acta_core_action("task", "read")?,
+            )
         }
     };
 
-    let effective = resolve_effective_role(
-        &state.db,
+    authorize_secondary(
+        state,
         &member_to_principal(member),
         member.membership.as_ref().map(|m| m.role.clone()),
         &member.workspace,
         &chain,
+        &target,
+        &action,
+        min_role,
     )
-    .await?
-    .ok_or(ApiError::NotFound)?;
-
-    if effective < min_role {
-        return Err(ApiError::NotFound);
-    }
+    .await?;
 
     if min_role > ResourceRole::Viewer
         && let Some(comment_id) = owner.comment_id
@@ -610,7 +618,6 @@ async fn require_comment_authorship(
     comment_id: CommentId,
 ) -> Result<(), ApiError> {
     use atlas_acta::entities::comments::CommentOwner;
-    use atlas_acta::entities::identity::MemberRole;
 
     let comment_owner = match owner.kind {
         AttachmentOwnerKind::Document => {
@@ -624,10 +631,13 @@ async fn require_comment_authorship(
         .await
         .map_err(ApiError::Domain)?;
 
-    let can_moderate = matches!(
-        member.membership.as_ref().map(|m| &m.role),
-        Some(MemberRole::Owner) | Some(MemberRole::Admin)
-    );
+    let can_moderate = may_moderate_comment(
+        state,
+        &member_to_principal(member),
+        member.membership.as_ref().map(|m| m.role.clone()),
+        comment.id,
+    )
+    .await?;
 
     if comment.created_by != ctx.actor && !can_moderate {
         return Err(ApiError::Domain(

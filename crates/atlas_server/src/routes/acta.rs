@@ -1452,11 +1452,25 @@ mod v2_declaration_tests {
             let child_on_parent = matches!(target.action.action(), "create" | "read");
             let batch_move = route.operation_id == "move_documents_batch"
                 && target.action.to_string() == "acta::document::move";
+            // S20: status-template routes keep their V1 boards scope and ask
+            // board actions even though the target is the workspace.
+            let status_template_board_action = target.kind == "workspace"
+                && target.action.kind() == "board"
+                && matches!(
+                    route.operation_id.as_str(),
+                    "list_status_templates"
+                        | "create_status_template"
+                        | "update_status_template"
+                        | "delete_status_template"
+                );
             assert!(
-                target.action.kind() == target.kind || child_on_parent || batch_move,
+                target.action.kind() == target.kind
+                    || child_on_parent
+                    || batch_move
+                    || status_template_board_action,
                 "{}: `{}` is evaluated on a `{}` target; only a child's `create` (creation on \
-                 the container) or `read` (a kind-specific list on its container) or the \
-                 documented batch move may cross kinds",
+                 the container) or `read` (a kind-specific list on its container), the \
+                 documented batch move, or a status-template board action may cross kinds",
                 route.operation_id,
                 target.action,
                 target.kind

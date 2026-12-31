@@ -17,11 +17,13 @@ use atlas_acta::entities::identity::MemberRole;
 use atlas_acta::entities::identity::Workspace;
 use atlas_acta::entities::identity::WorkspaceMembership;
 use atlas_acta::entities::workspace_core::Project;
+use atlas_acta::ids::CommentId;
 use atlas_acta::ids::DocumentId;
 use atlas_acta::ids::FolderId;
 use atlas_acta::ids::ProjectId;
 use atlas_acta::permissions::ResourceRef;
 use atlas_acta::permissions::Visibility;
+use atlas_core::ids::{ActionId as CoreActionId, ResourceRef as CoreResourceRef};
 use atlas_core::principal::ApiKeyId;
 use atlas_core::principal::Principal;
 use atlas_core::principal::UserId;
@@ -30,10 +32,13 @@ use atlas_custos::capability::CapabilityAction;
 use atlas_custos::capability::CapabilityFamily;
 use atlas_custos::entities::identity::ApiKey;
 use atlas_custos::entities::identity::User;
+use atlas_custos::eval::Decision;
 
 use super::batch_authorization::ProjectionAuthContext;
 use super::policy::{ChainSegment, ResolutionInput, ResolutionQuery, ResourceChain, resolve};
+use crate::authz::v2_enforce::{effective_authority, enforce, required_question, resolve_target};
 use crate::authz::v2_shadow::{ShadowProbe, V1Outcome, acta_ref, observe};
+use crate::config::EnforcementMode;
 use crate::{
     auth::middleware::Principal as MiddlewarePrincipal,
     error::ApiError,
@@ -898,19 +903,44 @@ pub async fn resolve_folder_ancestry(
 }
 
 /// Authorizes `principal` for at least `min` on the destination `folder`'s
-/// permission chain (folder ancestry → project → workspace). Used by document
-/// move to prevent relocating a document into a folder the caller cannot edit.
-/// Rejects with NotFound when the folder is absent from the workspace or the
-/// principal lacks the role, to avoid disclosing the folder's existence.
+/// permission chain (folder ancestry → project → workspace). Under enforcement
+/// asks V2 about the destination folder; with the switch off keeps the V1
+/// resolution unchanged. Rejects with NotFound when the folder is absent from
+/// the workspace or the principal lacks access/role, to avoid disclosing the
+/// folder's existence.
 pub async fn authorize_folder_destination(
-    db: &sea_orm::DatabaseConnection,
+    state: &AppState,
     principal: &Principal,
     membership: Option<atlas_acta::entities::identity::MemberRole>,
     workspace: &Workspace,
     folder_id: FolderId,
     min: ResourceRole,
 ) -> Result<(), ApiError> {
-    let ancestry = resolve_folder_ancestry(db, workspace.id, folder_id).await?;
+    let action = acta_core_action("folder", "read")?;
+    authorize_folder_action(
+        state, principal, membership, workspace, folder_id, &action, min,
+    )
+    .await
+}
+
+/// Authorizes `principal` for `action` and at least `min` on the destination
+/// `folder`'s permission chain (folder ancestry → project → workspace). Under
+/// enforcement asks V2 about the destination folder with `action`; with the
+/// switch off keeps the V1 resolution unchanged.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the destination helper mirrors the V1 resolver signature plus its V2 action and minimum role"
+)]
+pub async fn authorize_folder_action(
+    state: &AppState,
+    principal: &Principal,
+    membership: Option<atlas_acta::entities::identity::MemberRole>,
+    workspace: &Workspace,
+    folder_id: FolderId,
+    action: &CoreActionId,
+    min: ResourceRole,
+) -> Result<(), ApiError> {
+    let ancestry = resolve_folder_ancestry(&state.db, workspace.id, folder_id).await?;
 
     if ancestry.is_empty() {
         return Err(ApiError::NotFound);
@@ -927,7 +957,9 @@ pub async fn authorize_folder_destination(
 
     let effective_project_id = ancestry.last().and_then(|f| f.project_id);
     if let Some(project_id) = effective_project_id {
-        let repo = PgProjectRepo { conn: db.clone() };
+        let repo = PgProjectRepo {
+            conn: (*state.db).clone(),
+        };
         let ctx = atlas_acta::actor::WorkspaceCtx::new(
             workspace.id,
             atlas_acta::actor::Actor::User(atlas_acta::actor::UserAttributionId(UserId::new().0)),
@@ -953,27 +985,22 @@ pub async fn authorize_folder_destination(
     });
 
     let chain = ResourceChain { segments };
-
-    let effective = resolve_effective_role(db, principal, membership, workspace, &chain)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-
-    if effective < min {
-        return Err(ApiError::NotFound);
-    }
-
-    Ok(())
+    let target = acta_core_ref("folder", folder_id.0)?;
+    authorize_secondary(
+        state, principal, membership, workspace, &chain, &target, action, min,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Authorizes `principal` for at least `min` on the board that owns the
-/// destination `column`'s permission chain (board → project → workspace). Used
-/// by task move to prevent relocating a task into a board the caller cannot
-/// edit, even when they can edit the task's current board.
-///
-/// Rejects with NotFound when the column or its board is absent from the
-/// workspace, or the principal lacks the role, to avoid disclosing existence.
+/// destination `column`'s permission chain (board → project → workspace). Under
+/// enforcement asks V2 about the destination board; with the switch off keeps
+/// the V1 resolution unchanged. Rejects with NotFound when the column or its
+/// board is absent from the workspace, or the principal lacks the role, to avoid
+/// disclosing existence.
 pub async fn authorize_board_destination(
-    db: &sea_orm::DatabaseConnection,
+    state: &AppState,
     principal: &Principal,
     membership: Option<atlas_acta::entities::identity::MemberRole>,
     workspace: &Workspace,
@@ -986,7 +1013,7 @@ pub async fn authorize_board_destination(
     let column = board_column::Entity::find_by_id(column_id.0)
         .filter(board_column::Column::WorkspaceId.eq(workspace.id.0))
         .filter(board_column::Column::DeletedAt.is_null())
-        .one(db)
+        .one(state.db.as_ref())
         .await
         .map_err(|e| ApiError::Internal {
             message: e.to_string(),
@@ -996,7 +1023,7 @@ pub async fn authorize_board_destination(
     let board = board::Entity::find_by_id(column.board_id)
         .filter(board::Column::WorkspaceId.eq(workspace.id.0))
         .filter(board::Column::DeletedAt.is_null())
-        .one(db)
+        .one(state.db.as_ref())
         .await
         .map_err(|e| ApiError::Internal {
             message: e.to_string(),
@@ -1004,17 +1031,217 @@ pub async fn authorize_board_destination(
         .ok_or(ApiError::NotFound)?;
 
     let board = board_from(board);
-    let chain = build_board_chain(db, workspace, board.id, board.project_id).await?;
+    let chain = build_board_chain(&state.db, workspace, board.id, board.project_id).await?;
+    let target = acta_core_ref("board", board.id.0)?;
+    let action = acta_core_action("board", "read")?;
+    authorize_secondary(
+        state, principal, membership, workspace, &chain, &target, &action, min,
+    )
+    .await
+    .map(|_| ())
+}
 
-    let effective = resolve_effective_role(db, principal, membership, workspace, &chain)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+/// Builds the canonical V2 ref of an Acta resource.
+pub fn acta_core_ref(kind: &str, id: uuid::Uuid) -> Result<CoreResourceRef, ApiError> {
+    CoreResourceRef::new("acta", kind, &id.to_string()).map_err(|error| ApiError::Internal {
+        message: format!("invalid acta `{kind}` ref: {error}"),
+    })
+}
 
+/// Builds a V2 action id for Acta.
+pub fn acta_core_action(kind: &str, action: &str) -> Result<CoreActionId, ApiError> {
+    CoreActionId::new("acta", kind, action).map_err(|error| ApiError::Internal {
+        message: format!("invalid acta action `{kind}::{action}`: {error}"),
+    })
+}
+
+/// Whether `principal` may moderate the comment `comment_id`: with the switch
+/// off the caller's workspace owner/admin role decides, as before; with it on
+/// V2 answers `acta::comment::moderate` on the comment itself.
+pub async fn may_moderate_comment(
+    state: &AppState,
+    principal: &Principal,
+    membership: Option<MemberRole>,
+    comment_id: CommentId,
+) -> Result<bool, ApiError> {
+    if state.enforce_authorize == EnforcementMode::Off {
+        return Ok(matches!(
+            membership,
+            Some(MemberRole::Owner) | Some(MemberRole::Admin)
+        ));
+    }
+
+    let middleware_principal = match principal {
+        Principal::User(user_id) => MiddlewarePrincipal::User(*user_id),
+        Principal::ApiKey(key_id) => MiddlewarePrincipal::ApiKey(*key_id),
+        Principal::Group(_) => return Ok(false),
+    };
+    let target = acta_core_ref("comment", comment_id.0)?;
+    let action = acta_core_action("comment", "moderate")?;
+    let (decision, _) =
+        crate::authz::v2_enforce::evaluate(state, middleware_principal, &action, &target).await?;
+
+    Ok(decision == Decision::Allowed)
+}
+
+/// Batch form of [`can_secondary_see`] over explicit `(action, target)` pairs,
+/// grouped by action so one operation asks a few bulk questions instead of one
+/// per item. Items without an allow answer are `false`.
+pub async fn can_secondary_see_batch(
+    state: &AppState,
+    principal: &Principal,
+    items: &[(CoreActionId, CoreResourceRef)],
+) -> Result<Vec<bool>, ApiError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if state.enforce_authorize == EnforcementMode::Off {
+        return Ok(vec![true; items.len()]);
+    }
+
+    let middleware_principal = match principal {
+        Principal::User(user_id) => MiddlewarePrincipal::User(*user_id),
+        Principal::ApiKey(key_id) => MiddlewarePrincipal::ApiKey(*key_id),
+        Principal::Group(_) => return Ok(vec![false; items.len()]),
+    };
+    let actor = crate::authz::v2_caller::secondary_actor(state, middleware_principal).await?;
+    let mut decisions = vec![false; items.len()];
+    let mut groups: Vec<(CoreActionId, Vec<(usize, CoreResourceRef)>)> = Vec::new();
+
+    for (index, (action, target)) in items.iter().enumerate() {
+        if let Some((_, entries)) = groups.iter_mut().find(|(grouped, _)| grouped == action) {
+            entries.push((index, target.clone()));
+        } else {
+            groups.push((action.clone(), vec![(index, target.clone())]));
+        }
+    }
+
+    for (action, entries) in groups {
+        let targets: Vec<CoreResourceRef> =
+            entries.iter().map(|(_, target)| target.clone()).collect();
+        let answers = state
+            .authorization
+            .authorize_batch(&actor, &action, &targets)
+            .await
+            .map_err(crate::authz::v2_caller::unavailable)?;
+        for ((index, _), answer) in entries.into_iter().zip(answers) {
+            let answer = answer.map_err(crate::authz::v2_caller::unavailable)?;
+            if let Some(slot) = decisions.get_mut(index) {
+                *slot = answer.decision == Decision::Allowed;
+            }
+        }
+    }
+
+    Ok(decisions)
+}
+
+/// Refuses a tree delete with one generic 403 when any item's delete action is
+/// not allowed. With the switch off V1 keeps deciding, unchanged.
+pub async fn authorize_tree_delete(
+    state: &AppState,
+    principal: &Principal,
+    items: &[(CoreActionId, CoreResourceRef)],
+) -> Result<(), ApiError> {
+    if state.enforce_authorize == EnforcementMode::Off {
+        return Ok(());
+    }
+    let decisions = can_secondary_see_batch(state, principal, items).await?;
+    if decisions.into_iter().all(|allowed| allowed) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden {
+            message: "insufficient permissions for this resource".into(),
+        })
+    }
+}
+
+/// Shared secondary-resource authorization: with enforcement on it asks V2
+/// about `target`/`action` and derives the effective V1 role there; with the
+/// switch off it runs the original V1 resolution over `chain`. Handlers must
+/// call this (or a helper built on it) instead of the V1 resolver directly.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the shared helper mirrors the V1 resolver signature plus its explicit V2 target, action and minimum role"
+)]
+pub async fn authorize_secondary(
+    state: &AppState,
+    principal: &Principal,
+    membership: Option<atlas_acta::entities::identity::MemberRole>,
+    workspace: &Workspace,
+    chain: &ResourceChain,
+    target: &CoreResourceRef,
+    action: &CoreActionId,
+    min: ResourceRole,
+) -> Result<ResourceRole, ApiError> {
+    if state.enforce_authorize == EnforcementMode::Off {
+        let effective = resolve_effective_role(&state.db, principal, membership, workspace, chain)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+
+        return if effective >= min {
+            Ok(effective)
+        } else {
+            Err(ApiError::NotFound)
+        };
+    }
+
+    let middleware_principal = match principal {
+        Principal::User(user_id) => MiddlewarePrincipal::User(*user_id),
+        Principal::ApiKey(key_id) => MiddlewarePrincipal::ApiKey(*key_id),
+        Principal::Group(_) => {
+            return Err(ApiError::NotFound);
+        }
+    };
+    let (decision, actor) =
+        crate::authz::v2_enforce::evaluate_secondary(state, middleware_principal, action, target)
+            .await?;
+
+    match decision {
+        Decision::Allowed => {}
+        Decision::Denied { .. } => {
+            return Err(ApiError::Forbidden {
+                message: "insufficient permissions for this resource".into(),
+            });
+        }
+        Decision::NotFound => return Err(ApiError::NotFound),
+    }
+
+    let (effective, _) =
+        crate::authz::v2_enforce::effective_authority(state, &actor, target).await?;
     if effective < min {
         return Err(ApiError::NotFound);
     }
 
-    Ok(())
+    Ok(effective)
+}
+
+/// Boolean form of [`authorize_secondary`] for visibility checks: no access or
+/// insufficient role is `false`; unavailable facts still surface as an error.
+pub async fn can_secondary_see(
+    state: &AppState,
+    principal: &Principal,
+    membership: Option<atlas_acta::entities::identity::MemberRole>,
+    workspace: &Workspace,
+    chain: &ResourceChain,
+    target: &CoreResourceRef,
+    action: &CoreActionId,
+) -> Result<bool, ApiError> {
+    match authorize_secondary(
+        state,
+        principal,
+        membership,
+        workspace,
+        chain,
+        target,
+        action,
+        ResourceRole::Viewer,
+    )
+    .await
+    {
+        Ok(_) => Ok(true),
+        Err(ApiError::NotFound) | Err(ApiError::Forbidden { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn project_visibility(vis: &atlas_acta::permissions::Visibility) -> Visibility {
@@ -1072,6 +1299,10 @@ where
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if state.enforce_authorize == EnforcementMode::On {
+            return Self::decide_enforced(parts, state).await;
+        }
+
         let mut probe = ShadowProbe::new(state, parts);
         let outcome = Self::decide(parts, state, &mut probe).await;
         observe(state, &probe, V1Outcome::of(&outcome)).await;
@@ -1086,6 +1317,95 @@ where
     M: MinRole + 'static,
     S: RequiredScope + 'static,
 {
+    async fn decide_enforced(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let middleware_principal = parts
+            .extensions
+            .get::<MiddlewarePrincipal>()
+            .cloned()
+            .ok_or(ApiError::Unauthorized)?;
+        let path_params: Path<HashMap<String, String>> = Path::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::NotFound)?;
+        let ws_slug = path_params.get("ws").ok_or(ApiError::NotFound)?.clone();
+        let ws_repo = PgWorkspaceRepo {
+            conn: (*state.db).clone(),
+        };
+        let workspace = ws_repo
+            .find_by_slug(&ws_slug)
+            .await
+            .map_err(|e| ApiError::Internal {
+                message: e.to_string(),
+            })?
+            .ok_or(ApiError::NotFound)?;
+
+        let path_map_value =
+            serde_json::to_value(&path_params.0).map_err(|e| ApiError::Internal {
+                message: e.to_string(),
+            })?;
+        let params: R::PathParams = serde_json::from_value(path_map_value)
+            .or_else(|_| serde_json::from_value(serde_json::Value::Null))
+            .map_err(|e| ApiError::Internal {
+                message: e.to_string(),
+            })?;
+        let (resource, chain) = R::resolve(&state.db, &workspace, params).await?;
+
+        let question = required_question(state, parts)?;
+        let principal = match middleware_principal.clone() {
+            MiddlewarePrincipal::User(uid) => Principal::User(uid),
+            MiddlewarePrincipal::ApiKey(kid) => Principal::ApiKey(kid),
+        };
+        let target = resolve_target(&question.declared, &path_params.0, &workspace, || {
+            resource.v2_target()
+        })
+        .ok_or(ApiError::NotFound)?;
+        let api_key_id = match &middleware_principal {
+            MiddlewarePrincipal::User(_) => None,
+            MiddlewarePrincipal::ApiKey(key_id) => Some(*key_id),
+        };
+        let enforced = enforce(state, middleware_principal, question, target).await?;
+        if let Some(key_id) = api_key_id
+            && let Some(required) = S::CAPABILITY
+        {
+            enforce_api_key_scope(&state.db, key_id, required).await?;
+        }
+        if !R::ALLOWS_ARCHIVED_WRITES && is_mutating(&parts.method) {
+            reject_archived_board(&state.db, &chain).await?;
+        }
+        let (effective, _) = effective_authority(state, &enforced.actor, &enforced.target).await?;
+        let read_scopes = match api_key_id {
+            None => None,
+            Some(kid) => {
+                let key = PgApiKeyRepo {
+                    conn: (*state.db).clone(),
+                }
+                .get_by_id(kid)
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, "an api key lookup failed during scope enforcement");
+                    ApiError::AuthorizationUnavailable
+                })?;
+                key.as_ref()
+                    .map(|key| ReadScopeSet::from_scopes(&key.scopes))
+            }
+        };
+
+        Ok(Authorized {
+            principal: principal.clone(),
+            projection_context: ProjectionAuthContext::from_enforced(
+                workspace.id,
+                principal,
+                state.authorization.clone(),
+                enforced.actor.clone(),
+            ),
+            workspace,
+            resource,
+            effective,
+            membership: None,
+            read_scopes,
+            _min: PhantomData,
+        })
+    }
+
     async fn decide(
         parts: &mut Parts,
         state: &AppState,
@@ -1282,8 +1602,9 @@ pub async fn enforce_api_key_scope(
     let key = key_repo
         .get_by_id(key_id)
         .await
-        .map_err(|e| ApiError::Internal {
-            message: e.to_string(),
+        .map_err(|error| {
+            tracing::error!(%error, "an api key lookup failed during scope enforcement");
+            ApiError::AuthorizationUnavailable
         })?
         .ok_or(ApiError::NotFound)?;
 
@@ -1366,6 +1687,36 @@ pub async fn resolve_effective_role(
     }
 
     resolve_grant_role(db, principal, membership, workspace, chain).await
+}
+
+/// Whether a project is reachable for a principal under the V1 resolver
+/// with an already-loaded grant list. Kept in the authz layer so route
+/// handlers never call the V1 resolver directly.
+pub fn project_accessible_v1(
+    principal: &Principal,
+    membership: Option<MemberRole>,
+    project: &Project,
+    grants: &[(ResourceRef, ResourceRole)],
+) -> bool {
+    let chain = ResourceChain {
+        segments: vec![
+            ChainSegment {
+                resource: ResourceRef::Project(project.id),
+                visibility: Some(project_visibility(&project.visibility)),
+            },
+            ChainSegment {
+                resource: ResourceRef::Workspace,
+                visibility: None,
+            },
+        ],
+    };
+    resolve(&ResolutionInput {
+        principal,
+        membership,
+        chain: &chain,
+        grants,
+    })
+    .is_some()
 }
 
 /// Resolves a principal's role purely from its own grants, group grants,
@@ -1734,4 +2085,45 @@ async fn build_resolution_query(
         group_ids,
         resource_refs,
     })
+}
+
+#[cfg(test)]
+mod secondary_authorization_guard {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use std::path::Path;
+
+    fn scan(dir: &Path, violations: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan(&path, violations);
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            for (index, line) in source.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains("resolve_effective_role(")
+                    || code.contains("ResolutionInput")
+                    || code.contains("policy::resolve")
+                {
+                    violations.push(format!("{}:{}: {}", path.display(), index + 1, line.trim()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn route_handlers_do_not_call_the_v1_resolver_directly() {
+        let routes = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/routes");
+        let mut violations = Vec::new();
+        scan(&routes, &mut violations);
+        assert!(
+            violations.is_empty(),
+            "route handlers must use authorize_secondary/can_secondary_see instead of the V1 resolver: {violations:#?}"
+        );
+    }
 }

@@ -139,6 +139,9 @@ pub(crate) async fn create_workspace(
     )
     .await?;
 
+    v2_access::workspace_members_grant_written(&txn, workspace.id, PrincipalId::from(user_id))
+        .await?;
+
     let project = seed_default_project_in(&txn, &ctx, PrincipalId::from(user_id)).await?;
 
     txn.commit().await.map_err(|e| ApiError::Internal {

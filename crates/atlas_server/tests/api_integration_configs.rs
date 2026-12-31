@@ -17,7 +17,7 @@ use atlas_acta::actor::Actor;
 use atlas_acta::actor::WorkspaceCtx;
 use atlas_acta::entities::identity::MemberRole;
 use atlas_acta::ids::WorkspaceId;
-use atlas_acta_postgres::repos::identity::{MembershipRepo, PgMembershipRepo};
+use atlas_acta_postgres::repos::identity::MembershipRepo;
 use atlas_custos::capability::Capability;
 use atlas_custos::entities::identity::ApiKeyType;
 use atlas_custos_postgres::repos::identity::{PgApiKeyRepo, PgUserRepo};
@@ -56,9 +56,7 @@ async fn add_member_and_login(
     let user_repo = PgUserRepo {
         conn: db.conn().clone(),
     };
-    let membership_repo = PgMembershipRepo {
-        conn: db.conn().clone(),
-    };
+    let membership_repo = db.membership_repo();
 
     let user = user_repo
         .create(NewUser {
@@ -272,7 +270,17 @@ async fn non_admin_rejected_on_integration_config_endpoints() {
         .send()
         .await
         .unwrap();
-    assert_eq!(list_resp.status(), 404, "non-admin list must be 404");
+    let workspace_target_expected =
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            403
+        } else {
+            404
+        };
+    assert_eq!(
+        list_resp.status(),
+        workspace_target_expected,
+        "non-admin list must be rejected"
+    );
 
     let get_resp = http()
         .get(support::path::api_url(
@@ -297,7 +305,11 @@ async fn non_admin_rejected_on_integration_config_endpoints() {
         .send()
         .await
         .unwrap();
-    assert_eq!(post_resp.status(), 404, "non-admin create must be 404");
+    assert_eq!(
+        post_resp.status(),
+        workspace_target_expected,
+        "non-admin create must be rejected"
+    );
 
     let delete_resp = http()
         .delete(support::path::api_url(

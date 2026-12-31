@@ -10,6 +10,7 @@
 //! `custos::grants::read` never becomes a grantable action, and its
 //! versioned built-in roles come from `role_definitions_v2` verbatim.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection};
 
 use atlas_acta::provider::ActaResourceProvider;
 use atlas_acta_postgres::repos::resource_store::PgActaResourceStore;
+use atlas_core::ids::ActionId;
 use atlas_core::registry::{ComponentId, Registry};
 use atlas_custos::authorize::{AuthorizationService, AuthorizationSettings, ProviderSet, Sleeper};
 use atlas_custos::entities::authorization::{CustomRole, GrantAuthority, GrantRecord};
@@ -89,6 +91,48 @@ pub fn product_specs(registry: &Registry) -> Vec<ProductSpec> {
 /// The validation catalog built from [`product_specs`].
 pub fn validation_catalog(registry: &Registry) -> Result<Catalog, CatalogError> {
     Catalog::new(product_specs(registry))
+}
+
+/// The action set of Acta's latest built-in `editor` role plus the
+/// editor-floor webhook actions (whose human floor is admin): the cap every
+/// API key and every agent share recipient is bounded by. A missing or
+/// unusable role is logged and fails closed as 503.
+pub(crate) fn agent_editor_cap(registry: &Registry) -> Result<ActionSet, ApiError> {
+    let unavailable = |message: String| {
+        tracing::error!(target: "authz.v2_caller", "{message}");
+        ApiError::AuthorizationUnavailable
+    };
+    let component = ComponentId::new("acta")
+        .map_err(|error| unavailable(format!("invalid acta component id: {error}")))?;
+    let entry = registry.get(&component).ok_or_else(|| {
+        unavailable("the registry declares no acta component for the editor cap".into())
+    })?;
+    let role = entry
+        .authorization
+        .role_definitions_v2
+        .iter()
+        .filter(|role| role.name == "editor")
+        .max_by_key(|role| role.version)
+        .ok_or_else(|| {
+            unavailable("the registry declares no acta editor role for the editor cap".into())
+        })?;
+    let mut actions: BTreeSet<ActionId> = role.actions.iter().cloned().collect();
+    for raw in [
+        "acta::webhook::create",
+        "acta::webhook::update",
+        "acta::webhook::delete",
+    ] {
+        let action = raw
+            .parse::<ActionId>()
+            .map_err(|error| unavailable(format!("invalid editor cap action `{raw}`: {error}")))?;
+        actions.insert(action);
+    }
+
+    ActionSet::new(actions).map_err(|error| {
+        unavailable(format!(
+            "the editor cap does not form an action set: {error}"
+        ))
+    })
 }
 
 /// Resolves `candidate` through `catalog` exactly as the evaluator would
@@ -208,9 +252,19 @@ mod tests {
             .iter()
             .map(|role| (role.name.as_str(), role.version))
             .collect();
-        assert_eq!(names, [("viewer", 1), ("editor", 1), ("admin", 1)]);
+        assert_eq!(
+            names,
+            [
+                ("viewer", 1),
+                ("viewer", 2),
+                ("editor", 1),
+                ("editor", 2),
+                ("admin", 1),
+                ("admin", 2),
+            ]
+        );
 
-        let editor = &acta.roles[1];
+        let editor = &acta.roles[3];
         assert!(
             editor
                 .actions

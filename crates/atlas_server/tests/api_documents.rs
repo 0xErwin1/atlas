@@ -23,7 +23,7 @@ use atlas_api::dtos::{
     },
 };
 use atlas_client::ClientError;
-use atlas_server::persistence::repos::{FolderRepo, NewUser, PermissionGrantRepo, UserRepo};
+use atlas_server::persistence::repos::{FolderRepo, NewUser, UserRepo};
 
 fn doc_req(title: &str) -> CreateDocumentRequest {
     CreateDocumentRequest {
@@ -3465,11 +3465,9 @@ async fn member_client_with_document_grant(
         .add(&ctx, user.id, MemberRole::Member)
         .await
         .expect("add membership");
-    let grant_repo = atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: Some(user.id),
             api_key_id: None,
@@ -3481,11 +3479,12 @@ async fn member_client_with_document_grant(
             role: atlas_server::authz::ResourceRole::Viewer,
             created_by_user_id: None,
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("upsert workspace viewer grant");
-    grant_repo
-        .upsert(NewPermissionGrant {
+        },
+    )
+    .await;
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: Some(user.id),
             api_key_id: None,
@@ -3499,9 +3498,9 @@ async fn member_client_with_document_grant(
             role,
             created_by_user_id: None,
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("upsert document grant");
+        },
+    )
+    .await;
 
     let mut client = atlas_client::AtlasClient::new(server.base_url().to_string());
     client
@@ -3702,11 +3701,9 @@ async fn viewer_cannot_create_document() {
     use atlas_acta::ids::ProjectId;
     use atlas_server::authz::ResourceRole;
     use atlas_server::authz::policy::NewPermissionGrant;
-    let grant_repo = atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: Some(viewer_user.id),
             api_key_id: None,
@@ -3718,9 +3715,9 @@ async fn viewer_cannot_create_document() {
             role: ResourceRole::Viewer,
             created_by_user_id: None,
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("grant viewer role");
+        },
+    )
+    .await;
 
     let mut viewer_client = atlas_client::AtlasClient::new(server.base_url().to_string());
     viewer_client
@@ -3792,11 +3789,9 @@ async fn api_key_actor_write_sets_actor_type_api_key() {
     use atlas_core::principal::ApiKeyId;
     use atlas_server::authz::ResourceRole;
     use atlas_server::authz::policy::NewPermissionGrant;
-    let grant_repo = atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: None,
             api_key_id: Some(ApiKeyId(key_created.id)),
@@ -3808,9 +3803,9 @@ async fn api_key_actor_write_sets_actor_type_api_key() {
             role: ResourceRole::Editor,
             created_by_user_id: Some(owner_user.id),
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("grant api key editor role");
+        },
+    )
+    .await;
 
     let agent_client =
         atlas_client::AtlasClient::new(server.base_url()).with_token(key_created.secret.clone());
@@ -3887,11 +3882,9 @@ async fn member_client_with_optional_project_grant(
         .expect("add membership");
 
     if let (Some(pid), Some(role)) = (project_id, role) {
-        let grant_repo = atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo {
-            conn: db.conn().clone(),
-        };
-        grant_repo
-            .upsert(NewPermissionGrant {
+        support::seed_permission_grant(
+            db,
+            NewPermissionGrant {
                 workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
                 user_id: Some(user.id),
                 api_key_id: None,
@@ -3903,9 +3896,9 @@ async fn member_client_with_optional_project_grant(
                 role,
                 created_by_user_id: None,
                 created_by_api_key_id: None,
-            })
-            .await
-            .expect("upsert grant");
+            },
+        )
+        .await;
     }
 
     let mut client = atlas_client::AtlasClient::new(server.base_url().to_string());

@@ -22,9 +22,11 @@ use atlas_core::principal::Principal;
 use crate::{
     authz::{
         Authorized, EditorMin, FolderRes, FoldersCreate, FoldersDelete, FoldersRead, FoldersUpdate,
-        MinRole, ViewerMin, authorize_folder_destination, authorized::ProjectRes,
-        resolve_folder_ancestry,
+        MinRole, ViewerMin, acta_core_action, acta_core_ref, authorize_folder_action,
+        authorize_tree_delete, authorized::ProjectRes, can_secondary_see_batch,
+        resolve_folder_ancestry, tree,
     },
+    config::EnforcementMode,
     error::ApiError,
     persistence::repos::{FolderRepo, PgFolderRepo},
     routes::{documents::copy_document_into, validation::validate_name},
@@ -107,6 +109,19 @@ pub(crate) async fn create_folder(
             return Err(ApiError::InvalidInput {
                 message: "parent folder does not belong to this project".into(),
             });
+        }
+        if state.enforce_authorize == EnforcementMode::On {
+            let action = acta_core_action("folder", "create")?;
+            authorize_folder_action(
+                &state,
+                &auth.principal,
+                auth.membership.clone(),
+                &auth.workspace,
+                parent_fid,
+                &action,
+                EditorMin::ROLE,
+            )
+            .await?;
         }
     }
 
@@ -312,12 +327,14 @@ pub(crate) async fn move_folder(
             });
         }
 
-        authorize_folder_destination(
-            &state.db,
+        let action = acta_core_action("folder", "move")?;
+        authorize_folder_action(
+            &state,
             &auth.principal,
             auth.membership.clone(),
             &auth.workspace,
             new_parent,
+            &action,
             EditorMin::ROLE,
         )
         .await?;
@@ -384,16 +401,77 @@ pub(crate) async fn copy_folder(
     };
 
     if let Some(pid) = body.parent_folder_id {
-        authorize_folder_destination(
-            &state.db,
+        let action = acta_core_action("folder", "create")?;
+        authorize_folder_action(
+            &state,
             &auth.principal,
             auth.membership.clone(),
             &auth.workspace,
             FolderId(pid),
+            &action,
             EditorMin::ROLE,
         )
         .await?;
     }
+
+    let filter = if state.enforce_authorize == EnforcementMode::On {
+        let items = tree::folder_tree(&state.db, auth.workspace.id, source.id).await?;
+        let mut candidates = Vec::new();
+        for item in &items {
+            if matches!(item.kind.as_str(), "folder" | "document" | "board") {
+                // A copied folder or document is re-created, so it is gated by
+                // its own `copy` action besides `read`; a board has no copy
+                // action (it is copied structurally), so `read` alone gates it.
+                let copy = match item.kind.as_str() {
+                    "folder" | "document" => Some(acta_core_action(&item.kind, "copy")?),
+                    _ => None,
+                };
+                candidates.push((
+                    item.kind.clone(),
+                    item.id,
+                    acta_core_action(&item.kind, "read")?,
+                    copy,
+                    acta_core_ref(&item.kind, item.id)?,
+                ));
+            }
+        }
+        let mut questions = Vec::new();
+        for (_, _, read, copy, target) in &candidates {
+            questions.push((read.clone(), target.clone()));
+            if let Some(copy) = copy {
+                questions.push((copy.clone(), target.clone()));
+            }
+        }
+        let decisions = can_secondary_see_batch(&state, &auth.principal, &questions).await?;
+        let mut allowed = decisions.into_iter();
+        let mut filter = CopyFilter::default();
+        for (kind, id, _, copy, _) in &candidates {
+            let read_allowed = allowed.next().unwrap_or(false);
+            let copy_allowed = if copy.is_some() {
+                allowed.next().unwrap_or(false)
+            } else {
+                true
+            };
+            if !read_allowed || !copy_allowed {
+                continue;
+            }
+            match kind.as_str() {
+                "folder" => {
+                    filter.folders.insert(*id);
+                }
+                "document" => {
+                    filter.documents.insert(*id);
+                }
+                "board" => {
+                    filter.boards.insert(*id);
+                }
+                _ => {}
+            }
+        }
+        Some(filter)
+    } else {
+        None
+    };
 
     let folder_repo = PgFolderRepo {
         conn: (*state.db).clone(),
@@ -423,6 +501,7 @@ pub(crate) async fn copy_folder(
         doc_repo: &doc_repo,
         board_repo: &board_repo,
         doc_svc: &doc_svc,
+        filter: filter.as_ref(),
     };
     copy_folder_subtree(&copy_deps, &source, &new_top, 0).await?;
 
@@ -440,6 +519,13 @@ pub(crate) async fn copy_folder(
 /// entities (readable ids, comments, attachments, references). Bounded by
 /// `MAX_COPY_DEPTH` to guard against cyclic trees.
 /// Borrowed handles threaded through the recursive folder copy.
+#[derive(Default)]
+struct CopyFilter {
+    folders: std::collections::HashSet<uuid::Uuid>,
+    documents: std::collections::HashSet<uuid::Uuid>,
+    boards: std::collections::HashSet<uuid::Uuid>,
+}
+
 struct CopyDeps<'a> {
     state: &'a AppState,
     ctx: &'a WorkspaceCtx,
@@ -447,6 +533,7 @@ struct CopyDeps<'a> {
     doc_repo: &'a PgDocumentRepo,
     board_repo: &'a PgBoardRepo,
     doc_svc: &'a DocumentService,
+    filter: Option<&'a CopyFilter>,
 }
 
 async fn copy_folder_subtree(
@@ -468,6 +555,12 @@ async fn copy_folder_subtree(
         .map_err(ApiError::Domain)?;
 
     for doc in &documents {
+        if deps
+            .filter
+            .is_some_and(|filter| !filter.documents.contains(&doc.id.0))
+        {
+            continue;
+        }
         copy_document_into(
             deps.state,
             deps.ctx,
@@ -486,6 +579,12 @@ async fn copy_folder_subtree(
         .map_err(ApiError::Domain)?;
 
     for board in &boards {
+        if deps
+            .filter
+            .is_some_and(|filter| !filter.boards.contains(&board.id.0))
+        {
+            continue;
+        }
         deps.board_repo
             .copy_board(deps.ctx, board.id, Some(dest.id))
             .await
@@ -499,6 +598,12 @@ async fn copy_folder_subtree(
         .map_err(ApiError::Domain)?;
 
     for child in &children {
+        if deps
+            .filter
+            .is_some_and(|filter| !filter.folders.contains(&child.id.0))
+        {
+            continue;
+        }
         let new_child = deps
             .folder_repo
             .create(
@@ -545,6 +650,12 @@ pub(crate) async fn delete_folder(
     let actor = principal_to_actor(&auth.principal);
     let ctx = WorkspaceCtx::new(auth.workspace.id, actor);
     let folder_id = auth.resource.0.id;
+
+    if state.enforce_authorize == EnforcementMode::On {
+        let items = tree::folder_tree(&state.db, auth.workspace.id, folder_id).await?;
+        let questions = tree::delete_questions(&items)?;
+        authorize_tree_delete(&state, &auth.principal, &questions).await?;
+    }
 
     let repo = PgFolderRepo {
         conn: (*state.db).clone(),

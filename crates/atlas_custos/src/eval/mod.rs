@@ -69,7 +69,8 @@ mod visibility;
 pub use batch::{BatchRequest, BatchTarget, evaluate_batch};
 pub use catalog::{
     ACTA_PRODUCT, BuiltinRole, Catalog, CatalogError, CustomRole, GrantSpec, ProductSpec, RoleRef,
-    RoleSpec, SHARING_CUSTOS_ACTIONS, WORKSPACE_ADMIN_ROLE, WORKSPACE_OWNER_ROLE, is_sharing_role,
+    RoleSpec, SHARING_CUSTOS_ACTIONS, WORKSPACE_ADMIN_ROLE, WORKSPACE_MEMBER_ROLE,
+    WORKSPACE_OWNER_ROLE, is_membership_role, is_sharing_role,
 };
 pub use delegation::{
     DelegationRefused, EffectiveActions, EffectiveRequest, can_delegate, effective_actions,

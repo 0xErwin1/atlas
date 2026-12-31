@@ -11,6 +11,7 @@ use super::env_var_nonempty;
 const EXPLICIT_DENY_MODE_VAR: &str = "ATLAS_EXPLICIT_DENY_MODE";
 const AUTHORIZE_TIMEOUT_VAR: &str = "ATLAS_CUSTOS_AUTHORIZE_TIMEOUT_MS";
 const SHADOW_AUTHORIZE_VAR: &str = "ATLAS_CUSTOS_SHADOW_AUTHORIZE";
+const ENFORCE_AUTHORIZE_VAR: &str = "ATLAS_CUSTOS_ENFORCE_AUTHORIZE";
 
 /// Whether V1 decisions on declared Acta routes are shadowed by the V2
 /// authorization service (`ATLAS_CUSTOS_SHADOW_AUTHORIZE`). `off` costs
@@ -36,6 +37,30 @@ impl std::str::FromStr for ShadowMode {
         }
     }
 }
+
+/// Whether V2 decisions replace V1 on every route behind the shadowed
+/// extractors (`ATLAS_CUSTOS_ENFORCE_AUTHORIZE`). Off by default. `On` is
+/// recognized but refused at configuration load until slice F moves lists,
+/// search and the other V1 filters to V2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnforcementMode {
+    #[default]
+    Off,
+    On,
+}
+
+impl std::str::FromStr for EnforcementMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "off" => Ok(EnforcementMode::Off),
+            "on" => Ok(EnforcementMode::On),
+            other => Err(format!("unknown enforcement mode: {other}")),
+        }
+    }
+}
+
 const DEFAULT_AUTHORIZE_TIMEOUT: Duration = Duration::from_millis(2000);
 
 /// How explicit deny rules take part in authorization
@@ -80,6 +105,9 @@ pub struct CustosConfig {
     /// Shadow authorization mode (`ATLAS_CUSTOS_SHADOW_AUTHORIZE`), `off`
     /// when unset.
     pub shadow_authorize: ShadowMode,
+    /// V2 enforcement mode (`ATLAS_CUSTOS_ENFORCE_AUTHORIZE`), `off` when
+    /// unset; `on` is refused at load until slice F.
+    pub enforce_authorize: EnforcementMode,
 }
 
 impl ComponentConfig for CustosConfig {
@@ -89,6 +117,7 @@ impl ComponentConfig for CustosConfig {
             explicit_deny_mode: read_explicit_deny_mode(source)?,
             authorize_timeout: read_authorize_timeout(source)?,
             shadow_authorize: read_shadow_mode(source)?,
+            enforce_authorize: read_enforcement_mode(source)?,
         })
     }
 }
@@ -115,6 +144,26 @@ fn read_shadow_mode(source: &dyn EnvSource) -> Result<ShadowMode, ConfigError> {
     raw.parse::<ShadowMode>().map_err(|_| {
         ConfigError::invalid(SHADOW_AUTHORIZE_VAR, "must be 'off', 'log' or 'metrics'")
     })
+}
+
+fn read_enforcement_mode(source: &dyn EnvSource) -> Result<EnforcementMode, ConfigError> {
+    let Some(raw) = env_var_nonempty(source, ENFORCE_AUTHORIZE_VAR) else {
+        return Ok(EnforcementMode::default());
+    };
+
+    let mode = raw
+        .parse::<EnforcementMode>()
+        .map_err(|_| ConfigError::invalid(ENFORCE_AUTHORIZE_VAR, "must be 'off' or 'on'"))?;
+
+    if mode == EnforcementMode::On {
+        return Err(ConfigError::invalid(
+            ENFORCE_AUTHORIZE_VAR,
+            "V2 authorization cannot decide requests while lists and search still filter with \
+             V1; enforcement stays off until slice F moves them",
+        ));
+    }
+
+    Ok(mode)
 }
 
 fn read_explicit_deny_mode(source: &dyn EnvSource) -> Result<DenyModeConfig, ConfigError> {
@@ -303,5 +352,47 @@ mod tests {
                 "case {pairs:?}: the message must not echo the value: {error}"
             );
         }
+    }
+    #[test]
+    fn enforcement_mode_defaults_to_off_and_parses_every_spelling() {
+        let unset = CustosConfig::from_env(&env(&[])).expect("expected Ok");
+        assert_eq!(unset.enforce_authorize, EnforcementMode::Off);
+
+        let off = CustosConfig::from_env(&env(&[("ATLAS_CUSTOS_ENFORCE_AUTHORIZE", "off")]))
+            .expect("expected Ok");
+        assert_eq!(off.enforce_authorize, EnforcementMode::Off);
+        assert_eq!(
+            "on".parse::<EnforcementMode>().unwrap(),
+            EnforcementMode::On
+        );
+        assert!("yes".parse::<EnforcementMode>().is_err());
+    }
+
+    #[test]
+    fn enforcement_mode_on_is_refused_at_load_with_the_reason() {
+        let error = CustosConfig::from_env(&env(&[("ATLAS_CUSTOS_ENFORCE_AUTHORIZE", "on")]))
+            .expect_err("enforcement on must not load");
+
+        assert!(
+            matches!(&error, ConfigError::Invalid { name, .. } if name == "ATLAS_CUSTOS_ENFORCE_AUTHORIZE"),
+            "got: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("lists and search"),
+            "the refusal must say why: {error}"
+        );
+    }
+
+    #[test]
+    fn enforcement_mode_garbage_is_rejected_without_echoing_the_value() {
+        let error =
+            CustosConfig::from_env(&env(&[("ATLAS_CUSTOS_ENFORCE_AUTHORIZE", "sometimes")]))
+                .expect_err("garbage must not load");
+
+        assert!(
+            matches!(&error, ConfigError::Invalid { name, .. } if name == "ATLAS_CUSTOS_ENFORCE_AUTHORIZE"),
+            "got: {error:?}"
+        );
+        assert!(!error.to_string().contains("sometimes"), "got: {error}");
     }
 }

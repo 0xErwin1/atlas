@@ -42,7 +42,6 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::authz::ResourceRole;
 use atlas_acta::actor::Actor;
 use atlas_acta::actor::WorkspaceCtx;
 use atlas_acta::entities::identity::MemberRole;
@@ -57,12 +56,13 @@ use atlas_custos::capability::CapabilityFamily;
 use crate::{
     authz::{
         authorized::{
-            ReadScopeSet, build_board_chain, build_document_chain, resolve_effective_role,
-            resolve_folder_ancestry,
+            ReadScopeSet, acta_core_action, acta_core_ref, build_board_chain, build_document_chain,
+            can_secondary_see, resolve_folder_ancestry,
         },
         extractors::WorkspaceAccess,
         policy::{ChainSegment, ResourceChain},
     },
+    config::EnforcementMode,
     error::ApiError,
     live::LiveEvent,
     persistence::repos::{PgProjectRepo, ProjectRepo},
@@ -107,6 +107,7 @@ pub(crate) async fn stream_events(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let connection = ConnectionState {
+        app: state.clone(),
         receiver: state.live.subscribe(),
         db: state.db.clone(),
         principal: access.principal,
@@ -121,6 +122,7 @@ pub(crate) async fn stream_events(
 
 /// Per-connection state threaded through the event stream.
 struct ConnectionState {
+    app: AppState,
     receiver: broadcast::Receiver<LiveEvent>,
     db: Arc<DatabaseConnection>,
     principal: Principal,
@@ -354,23 +356,77 @@ fn event_allowed_by_read_scopes(read_scopes: &ReadScopeSet, event: &LiveEvent) -
 /// Resolves the principal's effective role on the event's most-specific resource
 /// and returns whether it is at least Viewer. Any resolution failure — a deleted
 /// or unresolvable resource, or a database error — is treated as "not viewable"
-/// (fail closed).
+/// (fail closed). Under enforcement a deletion event is decided on its closest
+/// live container, because V2 treats the deleted row as missing.
 async fn resolve_event_access(state: &ConnectionState, event: &LiveEvent) -> bool {
+    let Some(key) = event_decision_key(event) else {
+        return true;
+    };
+    let deletion = event_is_deletion(event);
+    let enforced = state.app.enforce_authorize == EnforcementMode::On;
+
     let chain = match build_event_chain(&state.db, &state.workspace, event).await {
         Ok(Some(chain)) => chain,
+        Ok(None) if enforced && deletion && matches!(key.kind, EventResourceKind::Project) => {
+            ResourceChain {
+                segments: vec![ChainSegment {
+                    resource: ResourceRef::Workspace,
+                    visibility: None,
+                }],
+            }
+        }
         Ok(None) | Err(_) => return false,
     };
 
-    let effective = resolve_effective_role(
-        &state.db,
-        &state.principal,
-        state.membership.clone(),
-        &state.workspace,
-        &chain,
-    )
-    .await;
+    let (kind, id) = if enforced && deletion {
+        // `task.deleted` and `column.deleted` key the live board, which V2
+        // still sees, so the board itself is the closest live container; the
+        // other deletion events key the deleted row, whose closest live
+        // container is the next chain segment.
+        let segment = if matches!(event.event_type.as_str(), "task.deleted" | "column.deleted") {
+            chain.segments.first()
+        } else {
+            chain.segments.get(1).or_else(|| chain.segments.first())
+        };
+        let Some(segment) = segment else {
+            return false;
+        };
+        match segment.resource {
+            ResourceRef::Workspace => ("workspace", state.workspace.id.0),
+            ResourceRef::Project(id) => ("project", id.0),
+            ResourceRef::Folder(id) => ("folder", id.0),
+            ResourceRef::Document(id) => ("document", id.0),
+            ResourceRef::Board(id) => ("board", id.0),
+        }
+    } else {
+        let kind = match key.kind {
+            EventResourceKind::Document => "document",
+            EventResourceKind::Folder => "folder",
+            EventResourceKind::Board => "board",
+            EventResourceKind::Project => "project",
+        };
+        (kind, key.id)
+    };
+    let Ok(target) = acta_core_ref(kind, id) else {
+        return false;
+    };
+    let Ok(action) = acta_core_action(kind, "read") else {
+        return false;
+    };
 
-    matches!(effective, Ok(Some(role)) if role >= ResourceRole::Viewer)
+    matches!(
+        can_secondary_see(
+            &state.app,
+            &state.principal,
+            state.membership.clone(),
+            &state.workspace,
+            &chain,
+            &target,
+            &action,
+        )
+        .await,
+        Ok(true)
+    )
 }
 
 /// Builds the permission chain for the event's most-specific resource, reusing

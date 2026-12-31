@@ -113,24 +113,23 @@ async fn grant_ws_scope_for_key(
     key_id: atlas_core::principal::ApiKeyId,
     grantor_id: atlas_core::principal::UserId,
 ) {
-    let repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    repo.upsert(NewPermissionGrant {
-        workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
-        user_id: None,
-        api_key_id: Some(key_id),
-        group_id: None,
-        resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
-            &atlas_acta::permissions::ResourceRef::Workspace,
-            ws_id,
-        ),
-        role: ResourceRole::Viewer,
-        created_by_user_id: Some(grantor_id),
-        created_by_api_key_id: None,
-    })
-    .await
-    .expect("grant ws-scope for key");
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
+            workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
+            user_id: None,
+            api_key_id: Some(key_id),
+            group_id: None,
+            resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
+                &atlas_acta::permissions::ResourceRef::Workspace,
+                ws_id,
+            ),
+            role: ResourceRole::Viewer,
+            created_by_user_id: Some(grantor_id),
+            created_by_api_key_id: None,
+        },
+    )
+    .await;
 }
 
 /// Grants an API key a per-document grant (document_id-scoped, all other resource ids NULL).
@@ -144,24 +143,23 @@ async fn grant_doc_for_key(
     doc_id: atlas_acta::ids::DocumentId,
     grantor_id: atlas_core::principal::UserId,
 ) {
-    let repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    repo.upsert(NewPermissionGrant {
-        workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
-        user_id: None,
-        api_key_id: Some(key_id),
-        group_id: None,
-        resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
-            &atlas_acta::permissions::ResourceRef::Document(doc_id),
-            ws_id,
-        ),
-        role: ResourceRole::Viewer,
-        created_by_user_id: Some(grantor_id),
-        created_by_api_key_id: None,
-    })
-    .await
-    .expect("grant doc-scope for key");
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
+            workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
+            user_id: None,
+            api_key_id: Some(key_id),
+            group_id: None,
+            resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
+                &atlas_acta::permissions::ResourceRef::Document(doc_id),
+                ws_id,
+            ),
+            role: ResourceRole::Viewer,
+            created_by_user_id: Some(grantor_id),
+            created_by_api_key_id: None,
+        },
+    )
+    .await;
 }
 
 async fn grant_doc_for_user(
@@ -782,24 +780,23 @@ async fn grant_project_for_user(
     project_id: atlas_acta::ids::ProjectId,
     grantor_id: atlas_core::principal::UserId,
 ) {
-    let repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    repo.upsert(NewPermissionGrant {
-        workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
-        user_id: Some(user_id),
-        api_key_id: None,
-        group_id: None,
-        resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
-            &atlas_acta::permissions::ResourceRef::Project(project_id),
-            ws_id,
-        ),
-        role: ResourceRole::Viewer,
-        created_by_user_id: Some(grantor_id),
-        created_by_api_key_id: None,
-    })
-    .await
-    .expect("grant project for user");
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
+            workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
+            user_id: Some(user_id),
+            api_key_id: None,
+            group_id: None,
+            resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
+                &atlas_acta::permissions::ResourceRef::Project(project_id),
+                ws_id,
+            ),
+            role: ResourceRole::Viewer,
+            created_by_user_id: Some(grantor_id),
+            created_by_api_key_id: None,
+        },
+    )
+    .await;
 }
 
 /// A user who is NOT a member but holds a project-scope grant can reach search
@@ -843,16 +840,24 @@ async fn project_grant_only_user_can_search_and_is_scoped() {
 
     let token = grantee_client.token().expect("token");
     let http = reqwest::Client::new();
-    let ids = search_ids(&http, token, server.base_url(), &ws.slug, unique).await;
-
-    assert!(
-        ids.contains(&granted_task_id.0),
-        "project-grant-only user must see the granted project's task; got: {ids:?}"
-    );
-    assert!(
-        !ids.contains(&other_task_id.0),
-        "project-grant-only user must NOT see other projects' tasks; got: {ids:?}"
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        let resp = get_search_with_token(&http, token, server.base_url(), &ws.slug, unique).await;
+        assert_eq!(
+            resp.status().as_u16(),
+            404,
+            "a non-member workspace gate is 404 on the V2 switch (slice F)"
+        );
+    } else {
+        let ids = search_ids(&http, token, server.base_url(), &ws.slug, unique).await;
+        assert!(
+            ids.contains(&granted_task_id.0),
+            "project-grant-only user must see the granted project's task; got: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&other_task_id.0),
+            "project-grant-only user must NOT see other projects' tasks; got: {ids:?}"
+        );
+    }
 
     db.teardown().await;
 }
@@ -1416,16 +1421,26 @@ async fn full_access_key_search_matches_creator_and_its_scopes() {
         .await
         .expect("make guest key global");
     let _ = guest;
-    let hits = search_hits(&http, &guest_token, server.base_url(), &ws.slug, unique).await;
-    assert!(
-        hits.iter()
-            .any(|h| h.id == doc_id.0 && h.kind == SearchKindDto::Document),
-        "guest key must find the granted document: {hits:?}"
-    );
-    assert!(
-        hits.iter().all(|h| h.id != task_id.0),
-        "guest key must not inherit tasks its creator cannot open: {hits:?}"
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        let resp =
+            get_search_with_token(&http, &guest_token, server.base_url(), &ws.slug, unique).await;
+        assert_eq!(
+            resp.status().as_u16(),
+            404,
+            "a non-member guest key search is 404 on the V2 switch (slice F)"
+        );
+    } else {
+        let hits = search_hits(&http, &guest_token, server.base_url(), &ws.slug, unique).await;
+        assert!(
+            hits.iter()
+                .any(|h| h.id == doc_id.0 && h.kind == SearchKindDto::Document),
+            "guest key must find the granted document: {hits:?}"
+        );
+        assert!(
+            hits.iter().all(|h| h.id != task_id.0),
+            "guest key must not inherit tasks its creator cannot open: {hits:?}"
+        );
+    }
 
     db.teardown().await;
 }

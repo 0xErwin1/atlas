@@ -237,6 +237,7 @@ pub struct Grant {
     subject: Subject,
     target: GrantTarget,
     actions: ActionSet,
+    membership_override: bool,
 }
 
 impl Grant {
@@ -251,7 +252,21 @@ impl Grant {
             subject,
             target,
             actions,
+            membership_override: false,
         })
+    }
+
+    /// Marks a workspace membership role grant (owner or admin), whose
+    /// authority applies across the workspace's descendants as V1's implicit
+    /// workspace-admin rule does, instead of being shadowed by a nearer
+    /// grant such as project visibility.
+    pub fn with_membership_override(mut self) -> Self {
+        self.membership_override = true;
+        self
+    }
+
+    pub fn is_membership_override(&self) -> bool {
+        self.membership_override
     }
 
     pub fn subject(&self) -> &Subject {

@@ -12,12 +12,9 @@ use atlas_acta::actor::WorkspaceCtx;
 use atlas_acta::entities::identity::MemberRole;
 use atlas_acta_postgres::repos::identity::MembershipRepo;
 use atlas_client::{AtlasClient, ClientError};
-use atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo;
 use atlas_server::authz::ResourceRole;
 use atlas_server::authz::policy::NewPermissionGrant;
-use atlas_server::persistence::repos::{
-    ApiKeyRepo, NewApiKey, NewUser, PermissionGrantRepo, UserRepo,
-};
+use atlas_server::persistence::repos::{ApiKeyRepo, NewApiKey, NewUser, UserRepo};
 use support::{TestDb, TestServer, login_user_with_workspace};
 
 async fn add_member(
@@ -88,11 +85,9 @@ async fn list_members_returns_users_and_agents() {
     let agent = add_agent(&db, ws.id, owner_user.id, "ci-bot").await;
 
     // Keys now appear in the members list only when they hold a workspace grant.
-    let grant_repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: None,
             api_key_id: Some(agent.id),
@@ -104,9 +99,9 @@ async fn list_members_returns_users_and_agents() {
             role: ResourceRole::Editor,
             created_by_user_id: Some(owner_user.id),
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("grant agent workspace access");
+        },
+    )
+    .await;
 
     let members = owner
         .acta()
@@ -209,13 +204,11 @@ async fn list_members_returns_role_for_user_members_and_no_role_for_api_key_prin
     let member = add_member(&db, ws.id, "members-role-member", MemberRole::Admin).await;
 
     let agent = add_agent(&db, ws.id, owner_user.id, "role-ci-bot").await;
-    let grant_repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
     use atlas_server::authz::ResourceRole;
     use atlas_server::authz::policy::NewPermissionGrant;
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: None,
             api_key_id: Some(agent.id),
@@ -227,9 +220,9 @@ async fn list_members_returns_role_for_user_members_and_no_role_for_api_key_prin
             role: ResourceRole::Editor,
             created_by_user_id: Some(owner_user.id),
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("grant agent workspace access");
+        },
+    )
+    .await;
 
     let members = owner_client
         .acta()
@@ -396,6 +389,17 @@ fn assert_forbidden(result: Result<impl std::fmt::Debug, ClientError>, context: 
             p.status, p.title
         ),
         other => panic!("{context}: expected 403 ClientError, got {other:?}"),
+    }
+}
+
+fn assert_sysadmin_refused_per_mode(
+    result: Result<impl std::fmt::Debug, ClientError>,
+    context: &str,
+) {
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert_not_found(result, context);
+    } else {
+        assert_forbidden(result, context);
     }
 }
 
@@ -585,10 +589,14 @@ async fn workspace_owner_or_admin_non_member_sysadmin_passes() {
         .update_member_role(&ws.slug, target_user.id.0, "admin")
         .await;
 
-    assert!(
-        result.is_ok(),
-        "non-member sysadmin must be able to update roles, got: {result:?}"
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert_not_found(result, "non-member sysadmin without a grant under V2");
+    } else {
+        assert!(
+            result.is_ok(),
+            "non-member sysadmin must be able to update roles, got: {result:?}"
+        );
+    }
 
     let _ = another_member;
     db.teardown().await;
@@ -1666,7 +1674,7 @@ async fn patch_sysadmin_on_root_target_returns_403() {
         .update_member_role(&ws.slug, root_target.id.0, "admin")
         .await;
 
-    assert_forbidden(result, "sysadmin PATCH on root target");
+    assert_sysadmin_refused_per_mode(result, "sysadmin PATCH on root target");
 
     db.teardown().await;
 }
@@ -1691,7 +1699,7 @@ async fn delete_sysadmin_on_root_target_returns_403() {
         .remove_member(&ws.slug, root_target.id.0)
         .await;
 
-    assert_forbidden(result, "sysadmin DELETE on root target");
+    assert_sysadmin_refused_per_mode(result, "sysadmin DELETE on root target");
 
     db.teardown().await;
 }
@@ -1716,7 +1724,7 @@ async fn add_member_sysadmin_on_root_target_returns_403() {
         .add_member(&ws.slug, root_target.id.0, "member")
         .await;
 
-    assert_forbidden(result, "sysadmin ADD of a root target");
+    assert_sysadmin_refused_per_mode(result, "sysadmin ADD of a root target");
 
     db.teardown().await;
 }

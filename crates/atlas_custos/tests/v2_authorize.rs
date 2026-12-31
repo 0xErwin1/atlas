@@ -341,6 +341,7 @@ fn actor(principal: PrincipalId) -> ActorContext {
         is_root: false,
         ceiling: Ceiling::Unrestricted,
         limit: None,
+        full_authority: false,
     }
 }
 
@@ -1229,6 +1230,7 @@ fn actor_with_limit(principal: PrincipalId, limit: LimitingPrincipal) -> ActorCo
         is_root: false,
         ceiling: Ceiling::Unrestricted,
         limit: Some(limit),
+        full_authority: false,
     }
 }
 

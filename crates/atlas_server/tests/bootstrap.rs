@@ -129,7 +129,7 @@ async fn dev_seeder_is_idempotent() {
                 workspaces.first().expect("workspace").id.0
             )),
             role_name: Some("editor".to_string()),
-            role_version: Some(1),
+            role_version: Some(2),
             created_by: root.id.0,
         }],
         "the Sandbox visibility is mirrored once as a members-set grant"

@@ -562,7 +562,17 @@ async fn non_admin_rejected_on_automation_rule_endpoints() {
             req = req.json(&b);
         }
         let resp = req.send().await.unwrap();
-        assert_eq!(resp.status(), 404, "non-admin {method} must be 404");
+        let expected = if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On
+        {
+            if path.ends_with(&rule_id) { 404 } else { 403 }
+        } else {
+            404
+        };
+        assert_eq!(
+            resp.status(),
+            expected,
+            "non-admin {method} must be rejected"
+        );
     }
 
     db.teardown().await;

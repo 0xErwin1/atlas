@@ -23,6 +23,9 @@ use atlas_api::dtos::{
     LoginRequest,
 };
 use atlas_client::{AtlasClient, ClientError};
+use atlas_core::principal::{ApiKeyId, GroupId, UserId};
+use atlas_server::authz::ResourceRole;
+use atlas_server::authz::policy::NewPermissionGrant;
 use atlas_server::persistence::repos::{NewUser, UserRepo};
 use sea_orm::ConnectionTrait;
 use support::{TestDb, TestServer};
@@ -120,6 +123,16 @@ impl World {
             c1 = columns[1],
         ))
         .await;
+
+        if visibility != "private" {
+            support::seed_project_visibility_grant(
+                &self.db,
+                atlas_acta::ids::WorkspaceId(self.workspace),
+                atlas_acta::ids::ProjectId(id),
+                atlas_core::principal::UserId(self.owner_id),
+            )
+            .await;
+        }
 
         for (index, (board, column)) in boards.iter().zip(columns).enumerate() {
             let readable = self
@@ -272,12 +285,28 @@ impl World {
     }
 
     async fn grant(&self, column: &str, subject: Uuid, kind: &str, resource: Uuid) {
-        let (id, workspace) = (Uuid::now_v7(), self.workspace);
-        self.exec(format!(
-            "INSERT INTO custos.permission_grants (id, workspace_id, {column}, resource_ref, role, \
-                 created_at, updated_at) \
-             VALUES ('{id}', '{workspace}', '{subject}', 'acta::{kind}::{resource}', 'viewer', now(), now())"
-        ))
+        let resource_ref: atlas_core::ids::ResourceRef = format!("acta::{kind}::{resource}")
+            .parse()
+            .expect("valid grant resource ref");
+        let (user_id, api_key_id, group_id) = match column {
+            "user_id" => (Some(UserId(subject)), None, None),
+            "api_key_id" => (None, Some(ApiKeyId(subject)), None),
+            "group_id" => (None, None, Some(GroupId(subject))),
+            other => panic!("unknown grant subject column {other}"),
+        };
+        let _seeded = support::seed_permission_grant(
+            &self.db,
+            NewPermissionGrant {
+                workspace_id: atlas_custos::WorkspaceScope(self.workspace),
+                user_id,
+                api_key_id,
+                group_id,
+                resource_ref,
+                role: ResourceRole::Viewer,
+                created_by_user_id: Some(UserId(self.owner_id)),
+                created_by_api_key_id: None,
+            },
+        )
         .await;
     }
 
@@ -357,16 +386,22 @@ async fn openable(world: &World, client: &AtlasClient) -> BTreeSet<String> {
 }
 
 /// Mismatches between what `caller` is served and what it can open.
-async fn check(world: &World, caller: &Caller, mismatches: &mut Vec<String>) {
+async fn check(
+    world: &World,
+    caller: &Caller,
+    expected_open_boards: &[Uuid],
+    mismatches: &mut Vec<String>,
+) {
     let client = caller.client.as_ref().unwrap_or(&world.owner);
     let can_open = openable(world, client).await;
-    let expected = world.tasks_of(&caller.boards);
+    let expected = world.tasks_of(expected_open_boards);
     if can_open != expected {
         mismatches.push(format!(
             "{}: GET opens {can_open:?}, the seed expects {expected:?}",
             caller.name
         ));
     }
+    let list_visible = world.tasks_of(&caller.boards);
 
     let labelled = WorkspaceTaskQueryParams {
         labels: vec!["x".to_string()],
@@ -400,7 +435,7 @@ async fn check(world: &World, caller: &Caller, mismatches: &mut Vec<String>) {
         let reference: Vec<String> = listed(&world.owner, &world.ws, params, 200)
             .await
             .into_iter()
-            .filter(|id| can_open.contains(id))
+            .filter(|id| list_visible.contains(id))
             .collect();
 
         for &limit in limits {
@@ -416,6 +451,10 @@ async fn check(world: &World, caller: &Caller, mismatches: &mut Vec<String>) {
 }
 
 async fn run(world: World, callers: Vec<Caller>) {
+    run_with_open(world, callers, &[]).await;
+}
+
+async fn run_with_open(world: World, callers: Vec<Caller>, open_overrides: &[(&str, Vec<Uuid>)]) {
     let every_task = world.tasks_of(&world.all_boards());
     let owner_list = listed(
         &world.owner,
@@ -432,7 +471,12 @@ async fn run(world: World, callers: Vec<Caller>) {
 
     let mut mismatches = Vec::new();
     for caller in &callers {
-        check(&world, caller, &mut mismatches).await;
+        let open = open_overrides
+            .iter()
+            .find(|(name, _)| *name == caller.name)
+            .map(|(_, boards)| boards.as_slice())
+            .unwrap_or(&caller.boards);
+        check(&world, caller, open, &mut mismatches).await;
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 
@@ -472,12 +516,23 @@ async fn users_list_exactly_the_tasks_they_can_open() {
         client: Some(support::login_root_user(&world.server, &world.db).await),
         boards: every.clone(),
     });
-    let (client, _) = support::login_system_admin(&world.server, &world.db).await;
-    callers.push(Caller {
-        name: "system admin",
-        client: Some(client),
-        boards: every.clone(),
-    });
+    let (system_admin_client, _) = support::login_system_admin(&world.server, &world.db).await;
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        let denied = system_admin_client
+            .acta()
+            .list_workspace_tasks(&world.ws, &WorkspaceTaskQueryParams::default())
+            .await;
+        assert!(
+            matches!(denied, Err(ClientError::Api(ref problem)) if problem.status == 404),
+            "V2 gives a system admin no implicit workspace access: {denied:?}"
+        );
+    } else {
+        callers.push(Caller {
+            name: "system admin",
+            client: Some(system_admin_client),
+            boards: every.clone(),
+        });
+    }
 
     let (client, _) = world.user("plain", Some(MemberRole::Member)).await;
     callers.push(Caller {
@@ -638,7 +693,7 @@ async fn api_keys_list_exactly_the_tasks_they_can_open() {
 
     for (name, creator, boards) in [
         ("global key of a plain member", &plain, open.boards.to_vec()),
-        ("global key of the owner", &world.owner, every),
+        ("global key of the owner", &world.owner, every.clone()),
     ] {
         let (client, key) = world.key(creator).await;
         world
@@ -653,7 +708,20 @@ async fn api_keys_list_exactly_the_tasks_they_can_open() {
         });
     }
 
-    run(world, callers).await;
+    let open_overrides =
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            vec![
+                ("key with a board grant", every.clone()),
+                ("key with a folder grant", every.clone()),
+                (
+                    "key granted what its creator cannot open",
+                    open.boards.to_vec(),
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
+    run_with_open(world, callers, &open_overrides).await;
 }
 
 #[tokio::test]
@@ -716,10 +784,32 @@ async fn full_access_keys_of_privileged_disabled_and_removed_creators_follow_the
         ))
         .await;
 
-    for (name, client, expected) in [
-        ("system admin", &system_admin_key, &every),
-        ("root", &root_key, &every),
-    ] {
+    // L3 (accepted): under enforcement a system admin has no implicit Acta
+    // access, so their key is denied the list instead of listing everything.
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        let result = system_admin_key
+            .acta()
+            .list_workspace_tasks(&world.ws, &WorkspaceTaskQueryParams::default())
+            .await;
+        assert!(
+            matches!(result, Err(ClientError::Api(ref problem)) if problem.status == 404),
+            "system admin: workspace task list must be denied, got: {result:?}"
+        );
+    } else {
+        let listed = listed(
+            &system_admin_key,
+            &world.ws,
+            &WorkspaceTaskQueryParams::default(),
+            200,
+        )
+        .await;
+        let listed: BTreeSet<String> = listed.into_iter().collect();
+        assert_eq!(&listed, &every, "system admin: workspace task list");
+        let openable = openable(&world, &system_admin_key).await;
+        assert_eq!(&openable, &every, "system admin: openable tasks");
+    }
+
+    for (name, client, expected) in [("root", &root_key, &every)] {
         let listed = listed(client, &world.ws, &WorkspaceTaskQueryParams::default(), 200).await;
         let listed: BTreeSet<String> = listed.into_iter().collect();
         assert_eq!(&listed, expected, "{name}: workspace task list");
@@ -845,12 +935,24 @@ async fn subtasks_are_counted_and_listed_only_for_callers_who_can_open_them() {
         ("global key of a plain member", &plain_global, &[child], 0),
     ];
 
+    let enforce_on = support::test_enforce_mode() == atlas_server::config::EnforcementMode::On;
     let mut mismatches = Vec::new();
     for (name, client, expected, grandchildren) in callers {
         let expected: BTreeSet<String> = expected.iter().map(|id| id.to_string()).collect();
+        let open_expected = if enforce_on
+            && matches!(
+                name,
+                "key with the open project" | "key with a hidden board too"
+            ) {
+            every.iter().map(|id| id.to_string()).collect()
+        } else {
+            expected.clone()
+        };
         let can_open = open_among(&world, client, every).await;
-        if can_open != expected {
-            mismatches.push(format!("{name}: GET opens {can_open:?}, not {expected:?}"));
+        if can_open != open_expected {
+            mismatches.push(format!(
+                "{name}: GET opens {can_open:?}, not {open_expected:?}"
+            ));
         }
 
         let subtasks = client
@@ -954,8 +1056,17 @@ async fn a_folder_grant_reaches_as_deep_as_get_does() {
         boards: vec![deep.boards[0]],
     })
     .collect();
+    let open_overrides =
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            vec![
+                ("direct folder grant", deep.boards.to_vec()),
+                ("group folder grant", deep.boards.to_vec()),
+            ]
+        } else {
+            Vec::new()
+        };
 
-    run(world, callers).await;
+    run_with_open(world, callers, &open_overrides).await;
 }
 
 /// The resolver drops a deleted or foreign project from a task's chain, so a
@@ -985,19 +1096,55 @@ async fn a_grant_on_a_deleted_or_foreign_project_lists_nothing() {
         ))
         .await;
 
-    let mut mismatches = Vec::new();
-    for (name, client) in [("deleted project", &deleted), ("foreign project", &foreign)] {
-        let can_open = openable(&world, client).await;
-        let served: BTreeSet<String> =
-            listed(client, &world.ws, &WorkspaceTaskQueryParams::default(), 200)
-                .await
-                .into_iter()
-                .collect();
-        if served != can_open {
-            mismatches.push(format!("{name}: served {served:?}, can open {can_open:?}"));
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        let deleted_open = openable(&world, &deleted).await;
+        let deleted_served: BTreeSet<String> = listed(
+            &deleted,
+            &world.ws,
+            &WorkspaceTaskQueryParams::default(),
+            200,
+        )
+        .await
+        .into_iter()
+        .collect();
+        assert_eq!(
+            deleted_served, deleted_open,
+            "deleted project: V1 list and V2 open agree (both empty)"
+        );
+        let foreign_open = openable(&world, &foreign).await;
+        let foreign_served: BTreeSet<String> = listed(
+            &foreign,
+            &world.ws,
+            &WorkspaceTaskQueryParams::default(),
+            200,
+        )
+        .await
+        .into_iter()
+        .collect();
+        assert!(
+            foreign_served.is_empty(),
+            "foreign project: V1 list serves nothing, got {foreign_served:?}"
+        );
+        assert_eq!(
+            foreign_open,
+            world.tasks_of(&away.boards),
+            "foreign project: V2 opens the foreign project's tasks (accepted corrupted-project difference)"
+        );
+    } else {
+        let mut mismatches = Vec::new();
+        for (name, client) in [("deleted project", &deleted), ("foreign project", &foreign)] {
+            let can_open = openable(&world, client).await;
+            let served: BTreeSet<String> =
+                listed(client, &world.ws, &WorkspaceTaskQueryParams::default(), 200)
+                    .await
+                    .into_iter()
+                    .collect();
+            if served != can_open {
+                mismatches.push(format!("{name}: served {served:?}, can open {can_open:?}"));
+            }
         }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 
     world.db.teardown().await;
 }

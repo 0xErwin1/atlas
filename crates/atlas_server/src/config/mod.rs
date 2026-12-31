@@ -27,7 +27,7 @@ mod search;
 mod storage;
 
 pub use acta::ActaConfig;
-pub use custos::{CustosConfig, DenyModeConfig, ShadowMode};
+pub use custos::{CustosConfig, DenyModeConfig, EnforcementMode, ShadowMode};
 pub use platform::{MetricsConfig, PlatformConfig};
 pub use search::{SearchLexicalConfig, SearchSemanticConfig};
 pub use storage::StorageConfig;
@@ -563,6 +563,7 @@ mod tests {
             explicit_deny_mode: DenyModeConfig::Disabled,
             authorize_timeout: std::time::Duration::from_millis(2000),
             shadow_authorize: ShadowMode::Off,
+            enforce_authorize: EnforcementMode::Off,
         };
 
         let output = format!("{config:?}");

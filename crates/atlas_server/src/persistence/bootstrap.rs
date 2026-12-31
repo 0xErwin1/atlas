@@ -13,9 +13,7 @@ use sea_orm::{DatabaseConnection, TransactionTrait};
 use crate::auth::password;
 use crate::authz::v2_access;
 use crate::persistence::repos::{PgProjectRepo, ProjectRepo, UserRepo};
-use atlas_acta_postgres::repos::identity::{
-    MembershipRepo, PgMembershipRepo, PgWorkspaceRepo, WorkspaceRepo,
-};
+use atlas_acta_postgres::repos::identity::{PgMembershipRepo, PgWorkspaceRepo, WorkspaceRepo};
 use atlas_custos_postgres::repos::identity::PgUserRepo;
 
 pub struct BootstrapConfig {
@@ -24,8 +22,6 @@ pub struct BootstrapConfig {
 
 pub async fn run_bootstrap(cfg: &BootstrapConfig, conn: &DatabaseConnection) -> Result<(), String> {
     let user_repo = PgUserRepo { conn: conn.clone() };
-    let ws_repo = PgWorkspaceRepo { conn: conn.clone() };
-    let membership_repo = PgMembershipRepo { conn: conn.clone() };
 
     if user_repo
         .find_root()
@@ -67,23 +63,29 @@ pub async fn run_bootstrap(cfg: &BootstrapConfig, conn: &DatabaseConnection) -> 
         .await
         .map_err(|e| e.to_string())?;
 
-    let ws = ws_repo
-        .create(NewWorkspace {
+    let txn = conn.begin().await.map_err(|e| e.to_string())?;
+    let ws = PgWorkspaceRepo::create_in(
+        &txn,
+        NewWorkspace {
             id: workspace_id,
             name: "Atlas".to_string(),
             slug: "atlas".to_string(),
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     let ctx = WorkspaceCtx::new(
         ws.id,
         Actor::User(atlas_acta::actor::UserAttributionId(root.id.0)),
     );
-    membership_repo
-        .add(&ctx, root.id, MemberRole::Owner)
+    PgMembershipRepo::add_in(&txn, &ctx, root.id, MemberRole::Owner)
         .await
         .map_err(|e| e.to_string())?;
+    v2_access::workspace_members_grant_written(&txn, ws.id, PrincipalId::from(root.id))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    txn.commit().await.map_err(|e| e.to_string())?;
 
     let _ = root_user_id;
 

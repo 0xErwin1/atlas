@@ -1198,13 +1198,21 @@ async fn create_user_api_key_default_scopes_grant_read_but_not_write() {
     match create_err {
         atlas_client::ClientError::Api(p) => {
             assert_eq!(p.status, 403);
-            assert!(
-                p.detail
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("lacks required scope"),
-                "must be a scope denial, got: {p:?}"
-            );
+            if support::test_enforce_mode() == atlas_server::config::EnforcementMode::Off {
+                assert!(
+                    p.detail
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("lacks required scope"),
+                    "must be a scope denial, got: {p:?}"
+                );
+            } else {
+                assert_eq!(
+                    p.detail.as_deref(),
+                    Some("insufficient permissions for this resource"),
+                    "V2 reports the denied decision, got: {p:?}"
+                );
+            }
         }
         other => panic!("unexpected error: {other:?}"),
     }

@@ -64,16 +64,17 @@ use atlas_custos::capability::CapabilityAction;
 use crate::{
     authz::{
         Authorized, DocsCreate, DocsDelete, DocsRead, DocsUpdate, EditorMin, MinRole, ViewerMin,
-        WorkspaceMember, authorize_folder_destination,
+        WorkspaceMember, acta_core_action, acta_core_ref, authorize_folder_action,
+        authorize_secondary,
         authorized::{
             DocumentCompactRes, DocumentSlugRes, ProjectRes, ResolvedResource, WorkspaceRes,
-            resolve_effective_role,
         },
         batch_authorization::{
             PROJECTION_AUTH_CHUNK_SIZE, ProjectionSubject, authorize_projection_subjects,
         },
-        resolve_folder_ancestry,
+        may_moderate_comment, resolve_folder_ancestry,
     },
+    config::EnforcementMode,
     error::ApiError,
     persistence::repos::{AttachmentRepo, PgAttachmentLifecycle, PgAttachmentRepo},
     routes::comments::{
@@ -190,6 +191,19 @@ pub(crate) async fn create_document(
             return Err(ApiError::InvalidInput {
                 message: "target folder does not exist in this workspace".to_string(),
             });
+        }
+        if state.enforce_authorize == EnforcementMode::On {
+            let action = acta_core_action("document", "create")?;
+            authorize_folder_action(
+                &state,
+                &auth.principal,
+                auth.membership.clone(),
+                &auth.workspace,
+                fid,
+                &action,
+                EditorMin::ROLE,
+            )
+            .await?;
         }
     }
 
@@ -866,12 +880,14 @@ pub(crate) async fn update_document(
 
     let doc = if body.folder_id.is_some() {
         if let Some(fid) = body.folder_id {
-            authorize_folder_destination(
-                &state.db,
+            let action = acta_core_action("document", "move")?;
+            authorize_folder_action(
+                &state,
                 &auth.principal,
                 auth.membership.clone(),
                 &auth.workspace,
                 FolderId(fid),
+                &action,
                 EditorMin::ROLE,
             )
             .await?;
@@ -1696,10 +1712,8 @@ pub(crate) async fn upload_comment_attachment(
         .get_for_owner(&ctx, owner, CommentId(path.comment_id))
         .await
         .map_err(ApiError::Domain)?;
-    let can_moderate = matches!(
-        auth.membership,
-        Some(MemberRole::Owner) | Some(MemberRole::Admin)
-    );
+    let can_moderate =
+        may_moderate_comment(&state, &auth.principal, auth.membership, comment.id).await?;
     if comment.created_by != ctx.actor && !can_moderate {
         return Err(ApiError::Domain(
             atlas_core::error::DomainError::Forbidden {
@@ -2012,10 +2026,8 @@ pub(crate) async fn delete_comment_attachment(
         .get_for_owner(&ctx, CommentOwner::Document(auth.resource.0.id), comment_id)
         .await
         .map_err(ApiError::Domain)?;
-    let can_moderate = matches!(
-        auth.membership,
-        Some(MemberRole::Owner) | Some(MemberRole::Admin)
-    );
+    let can_moderate =
+        may_moderate_comment(&state, &auth.principal, auth.membership, comment.id).await?;
     if comment.created_by != ctx.actor && !can_moderate {
         return Err(ApiError::Domain(
             atlas_core::error::DomainError::Forbidden {
@@ -2082,12 +2094,14 @@ pub(crate) async fn move_document(
     let doc_svc = state.document_service();
 
     if let Some(fid) = body.folder_id {
-        authorize_folder_destination(
-            &state.db,
+        let action = acta_core_action("document", "move")?;
+        authorize_folder_action(
+            &state,
             &auth.principal,
             auth.membership.clone(),
             &auth.workspace,
             FolderId(fid),
+            &action,
             EditorMin::ROLE,
         )
         .await?;
@@ -2154,22 +2168,29 @@ async fn move_document_batch_item(
     params.insert("slug".to_string(), source_document.to_string());
 
     let (source, chain) = DocumentSlugRes::resolve(&state.db, workspace, params).await?;
-    let effective_role =
-        resolve_effective_role(&state.db, principal, membership.clone(), workspace, &chain)
-            .await?
-            .ok_or(ApiError::NotFound)?;
-
-    if effective_role < ResourceRole::Editor {
-        return Err(ApiError::NotFound);
-    }
+    let source_target = acta_core_ref("document", source.0.id.0)?;
+    let source_action = acta_core_action("document", "read")?;
+    authorize_secondary(
+        state,
+        principal,
+        membership.clone(),
+        workspace,
+        &chain,
+        &source_target,
+        &source_action,
+        ResourceRole::Editor,
+    )
+    .await?;
 
     if let Some(folder_id) = folder_id {
-        authorize_folder_destination(
-            &state.db,
+        let action = acta_core_action("document", "move")?;
+        authorize_folder_action(
+            state,
             principal,
             membership,
             workspace,
             FolderId(folder_id),
+            &action,
             EditorMin::ROLE,
         )
         .await
@@ -2237,12 +2258,28 @@ async fn authorize_document_root_destination(
         chain
     };
 
-    let role = resolve_effective_role(&state.db, principal, membership, workspace, &chain)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    if role < ResourceRole::Editor {
-        return Err(ApiError::NotFound);
-    }
+    let (target, action) = if let Some(project_id) = project_id {
+        (
+            acta_core_ref("project", project_id.0)?,
+            acta_core_action("project", "read")?,
+        )
+    } else {
+        (
+            acta_core_ref("workspace", workspace.id.0)?,
+            acta_core_action("workspace", "read")?,
+        )
+    };
+    authorize_secondary(
+        state,
+        principal,
+        membership,
+        workspace,
+        &chain,
+        &target,
+        &action,
+        ResourceRole::Editor,
+    )
+    .await?;
 
     Ok(())
 }
@@ -2331,12 +2368,14 @@ pub(crate) async fn copy_document(
     };
 
     if let Some(fid) = body.folder_id {
-        authorize_folder_destination(
-            &state.db,
+        let action = acta_core_action("document", "copy")?;
+        authorize_folder_action(
+            &state,
             &auth.principal,
             auth.membership.clone(),
             &auth.workspace,
             FolderId(fid),
+            &action,
             EditorMin::ROLE,
         )
         .await?;
@@ -2932,19 +2971,13 @@ pub(crate) async fn delete_comment(
 ) -> Result<StatusCode, ApiError> {
     let ctx = WorkspaceCtx::new(auth.workspace.id, principal_to_actor(&auth.principal));
 
-    let can_moderate = matches!(
-        auth.membership,
-        Some(MemberRole::Owner) | Some(MemberRole::Admin)
-    );
+    let comment_id = CommentId(p.comment_id);
+    let can_moderate =
+        may_moderate_comment(&state, &auth.principal, auth.membership, comment_id).await?;
 
     state
         .document_service()
-        .remove_comment(
-            &ctx,
-            auth.resource.0.id,
-            CommentId(p.comment_id),
-            can_moderate,
-        )
+        .remove_comment(&ctx, auth.resource.0.id, comment_id, can_moderate)
         .await
         .map_err(ApiError::Domain)?;
 

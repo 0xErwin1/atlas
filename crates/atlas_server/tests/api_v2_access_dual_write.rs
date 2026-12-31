@@ -78,7 +78,7 @@ struct OwnerRow {
 }
 
 /// Every V2 grant on `target`, oldest first.
-async fn grants_on(db: &TestDb, target: &str) -> Vec<GrantRow> {
+async fn all_grants_on(db: &TestDb, target: &str) -> Vec<GrantRow> {
     GrantRow::find_by_statement(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         "SELECT id, subject_kind, subject_principal_id, subject_group_id, subject_principal_set, \
@@ -89,6 +89,33 @@ async fn grants_on(db: &TestDb, target: &str) -> Vec<GrantRow> {
     .all(db.conn())
     .await
     .expect("query grants")
+}
+
+/// Ordinary V2 grants on `target`: everything except the workspace's own
+/// internal `members` base grant and the baseline owner-role membership grant
+/// seeded with a test workspace, which tests that need assert separately
+/// through [`all_grants_on`].
+async fn grants_on(db: &TestDb, target: &str) -> Vec<GrantRow> {
+    let rows = all_grants_on(db, target).await;
+    let members_set = format!("{target}::members");
+    let owner_role_id = owner_role(db).await.map(|role| role.id);
+    rows.into_iter()
+        .filter(|row| {
+            if row.subject_kind == "principal_set"
+                && row.subject_principal_set.as_deref() == Some(members_set.as_str())
+            {
+                return false;
+            }
+            if target.starts_with("acta::workspace::")
+                && row.authority_kind == "custom"
+                && owner_role_id.is_some()
+                && row.role_id == owner_role_id
+            {
+                return false;
+            }
+            true
+        })
+        .collect()
 }
 
 async fn members_of(db: &TestDb, workspace_id: uuid::Uuid) -> Vec<MemberRow> {
@@ -257,13 +284,24 @@ async fn creating_a_workspace_writes_owner_metadata_role_grant_and_projection() 
         );
     }
 
-    let grants = grants_on(&db, &workspace_target(workspace.id)).await;
-    assert_eq!(grants.len(), 1);
+    let grants = all_grants_on(&db, &workspace_target(workspace.id)).await;
+    assert_eq!(grants.len(), 2, "owner grant and members base grant");
     assert_eq!(grants[0].subject_kind, "principal");
     assert_eq!(grants[0].subject_principal_id, Some(user.id.0));
     assert_eq!(grants[0].authority_kind, "custom");
     assert_eq!(grants[0].role_id, Some(role.id));
     assert_eq!(grants[0].created_by, user.id.0);
+    assert_eq!(grants[1].subject_kind, "principal_set");
+    assert_eq!(
+        grants[1].subject_principal_set,
+        Some(format!("acta::workspace::{}::members", workspace.id))
+    );
+    assert_eq!(grants[1].authority_kind, "custom");
+    let member_role = role_named(&db, "acta:workspace-member")
+        .await
+        .expect("member role");
+    assert_eq!(grants[1].role_id, Some(member_role.id));
+    assert_eq!(grants[1].created_by, user.id.0);
 
     let general = project_named(&db, workspace.id, "general").await;
     let grants = grants_on(&db, &project_target(general)).await;
@@ -277,7 +315,7 @@ async fn creating_a_workspace_writes_owner_metadata_role_grant_and_projection() 
         grants[0].subject_principal_set,
         Some(format!("acta::workspace::{}::members", workspace.id))
     );
-    assert_eq!(builtin(&grants[0]), ("builtin", Some("editor"), Some(1)));
+    assert_eq!(builtin(&grants[0]), ("builtin", Some("editor"), Some(2)));
     assert_eq!(grants[0].created_by, user.id.0);
 
     assert_eq!(
@@ -299,7 +337,10 @@ async fn creating_a_workspace_writes_owner_metadata_role_grant_and_projection() 
         again.id, role.id,
         "the owner role is created once per product"
     );
-    assert_eq!(grants_on(&db, &workspace_target(second.id)).await.len(), 1);
+    assert_eq!(
+        all_grants_on(&db, &workspace_target(second.id)).await.len(),
+        2
+    );
 
     db.teardown().await;
 }
@@ -315,11 +356,19 @@ async fn membership_writes_replace_the_role_grant_and_the_projection() {
     let (_, member) = login_user(&server, &db, "dual-member").await;
     let target = workspace_target(ws.id.0);
 
-    assert_eq!(
-        owner_of(&db, ws.id.0).await,
-        None,
-        "a workspace seeded through the repository carries no owner metadata"
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert_eq!(
+            owner_of(&db, ws.id.0).await,
+            Some(owner.id.0),
+            "the enforced test seed dual-writes the owner membership"
+        );
+    } else {
+        assert_eq!(
+            owner_of(&db, ws.id.0).await,
+            None,
+            "a workspace seeded through the repository carries no owner metadata"
+        );
+    }
 
     let added = owner_client
         .acta()
@@ -361,8 +410,13 @@ async fn membership_writes_replace_the_role_grant_and_the_projection() {
     assert_eq!(grants[0].authority_kind, "custom");
     assert_eq!(grants[0].role_id, Some(admin.id));
     assert_eq!(grants[0].created_by, owner.id.0);
+    let projections: Vec<MemberRow> = members_of(&db, ws.id.0)
+        .await
+        .into_iter()
+        .filter(|row| row.principal_id == member.id.0)
+        .collect();
     assert_eq!(
-        members_of(&db, ws.id.0).await,
+        projections,
         vec![MemberRow {
             principal_id: member.id.0,
             role: "admin".to_string(),
@@ -379,14 +433,26 @@ async fn membership_writes_replace_the_role_grant_and_the_projection() {
         grants_on(&db, &target).await.is_empty(),
         "a plain member holds no workspace role grant"
     );
-    assert_eq!(members_of(&db, ws.id.0).await[0].role, "member");
+    assert_eq!(
+        members_of(&db, ws.id.0)
+            .await
+            .into_iter()
+            .filter(|row| row.principal_id == member.id.0)
+            .collect::<Vec<_>>()[0]
+            .role,
+        "member"
+    );
 
     owner_client
         .acta()
         .update_member_role(&ws.slug, member.id.0, "owner")
         .await
         .expect("promote to owner");
-    let grants = grants_on(&db, &target).await;
+    let grants: Vec<GrantRow> = all_grants_on(&db, &target)
+        .await
+        .into_iter()
+        .filter(|grant| grant.subject_principal_id == Some(member.id.0))
+        .collect();
     assert_eq!(grants.len(), 1);
     assert_eq!(grants[0].authority_kind, "custom");
     assert_eq!(
@@ -394,7 +460,15 @@ async fn membership_writes_replace_the_role_grant_and_the_projection() {
         Some(owner_role(&db).await.expect("owner role").id)
     );
     assert_eq!(owner_of(&db, ws.id.0).await, Some(member.id.0));
-    assert_eq!(members_of(&db, ws.id.0).await[0].role, "owner");
+    assert_eq!(
+        members_of(&db, ws.id.0)
+            .await
+            .into_iter()
+            .find(|row| row.principal_id == member.id.0)
+            .expect("member projection")
+            .role,
+        "owner"
+    );
 
     owner_client
         .acta()
@@ -402,7 +476,19 @@ async fn membership_writes_replace_the_role_grant_and_the_projection() {
         .await
         .expect("remove member");
     assert!(grants_on(&db, &target).await.is_empty());
-    assert!(members_of(&db, ws.id.0).await.is_empty());
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert_eq!(
+            members_of(&db, ws.id.0).await,
+            vec![MemberRow {
+                principal_id: owner.id.0,
+                role: "owner".to_string(),
+                source: "membership".to_string(),
+            }],
+            "only the seeded owner projection remains"
+        );
+    } else {
+        assert!(members_of(&db, ws.id.0).await.is_empty());
+    }
     assert_eq!(
         owner_of(&db, ws.id.0).await,
         Some(owner.id.0),
@@ -419,8 +505,13 @@ async fn inviting_an_admin_writes_the_same_v2_rows_as_the_members_route() {
     let db = TestDb::create().await.expect("TestDb::create");
     let server = TestServer::spawn(&db).await;
     let (sysadmin, sysadmin_user) = support::login_system_admin(&server, &db).await;
-    let (_, invited_ws, _) = login_user_with_workspace(&server, &db, "invite-admin-ws").await;
-    let (_, added_ws, _) = login_user_with_workspace(&server, &db, "add-admin-ws").await;
+    let (_, invited_ws, invited_owner) =
+        login_user_with_workspace(&server, &db, "invite-admin-ws").await;
+    let added_ws = sysadmin
+        .acta()
+        .create_workspace("Added Admin Ws")
+        .await
+        .expect("create added workspace as sysadmin");
     let (_, added_user) = login_user(&server, &db, "added-admin").await;
 
     let invited = sysadmin
@@ -444,7 +535,7 @@ async fn inviting_an_admin_writes_the_same_v2_rows_as_the_members_route() {
 
     let role = admin_role(&db).await.expect("admin role");
     let invited_grants = grants_on(&db, &workspace_target(invited_ws.id.0)).await;
-    let added_grants = grants_on(&db, &workspace_target(added_ws.id.0)).await;
+    let added_grants = grants_on(&db, &workspace_target(added_ws.id)).await;
     assert_eq!(invited_grants.len(), 1, "{invited_grants:?}");
     assert_eq!(added_grants.len(), 1, "{added_grants:?}");
     assert_eq!(invited_grants[0].subject_kind, added_grants[0].subject_kind);
@@ -465,23 +556,39 @@ async fn inviting_an_admin_writes_the_same_v2_rows_as_the_members_route() {
     assert_eq!(invited_grants[0].created_by, added_grants[0].created_by);
     assert_eq!(invited_grants[0].created_by, sysadmin_user.id.0);
 
+    let invited_projections: Vec<MemberRow> = members_of(&db, invited_ws.id.0)
+        .await
+        .into_iter()
+        .filter(|row| row.role == "admin")
+        .collect();
     assert_eq!(
-        members_of(&db, invited_ws.id.0).await,
+        invited_projections,
         vec![MemberRow {
             principal_id: invited_id,
             role: "admin".to_string(),
             source: "membership".to_string(),
         }]
     );
+    let added_projections: Vec<MemberRow> = members_of(&db, added_ws.id)
+        .await
+        .into_iter()
+        .filter(|row| row.role == "admin")
+        .collect();
     assert_eq!(
-        members_of(&db, added_ws.id.0).await,
+        added_projections,
         vec![MemberRow {
             principal_id: added_user.id.0,
             role: "admin".to_string(),
             source: "membership".to_string(),
         }]
     );
-    assert_eq!(owner_of(&db, invited_ws.id.0).await, None);
+    let expected_invited_owner =
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            Some(invited_owner.id.0)
+        } else {
+            None
+        };
+    assert_eq!(owner_of(&db, invited_ws.id.0).await, expected_invited_owner);
 
     db.teardown().await;
 }
@@ -492,9 +599,14 @@ async fn inviting_an_admin_writes_the_same_v2_rows_as_the_members_route() {
 async fn inviting_a_member_writes_the_same_v2_projection_as_the_members_route() {
     let db = TestDb::create().await.expect("TestDb::create");
     let server = TestServer::spawn(&db).await;
-    let (sysadmin, _) = support::login_system_admin(&server, &db).await;
-    let (_, invited_ws, _) = login_user_with_workspace(&server, &db, "invite-member-ws").await;
-    let (_, added_ws, _) = login_user_with_workspace(&server, &db, "add-member-ws").await;
+    let (sysadmin, _sysadmin_user) = support::login_system_admin(&server, &db).await;
+    let (_, invited_ws, invited_owner) =
+        login_user_with_workspace(&server, &db, "invite-member-ws").await;
+    let added_ws = sysadmin
+        .acta()
+        .create_workspace("Added Member Ws")
+        .await
+        .expect("create added workspace as sysadmin");
     let (_, added_user) = login_user(&server, &db, "added-member").await;
 
     let invited = sysadmin
@@ -523,13 +635,17 @@ async fn inviting_a_member_writes_the_same_v2_projection_as_the_members_route() 
         "a plain member holds no workspace role grant"
     );
     assert!(
-        grants_on(&db, &workspace_target(added_ws.id.0))
+        grants_on(&db, &workspace_target(added_ws.id))
             .await
             .is_empty(),
         "the members route also leaves no grant for a plain member"
     );
     assert_eq!(
-        members_of(&db, invited_ws.id.0).await,
+        members_of(&db, invited_ws.id.0)
+            .await
+            .into_iter()
+            .filter(|row| row.role == "member")
+            .collect::<Vec<_>>(),
         vec![MemberRow {
             principal_id: invited_id,
             role: "member".to_string(),
@@ -537,14 +653,24 @@ async fn inviting_a_member_writes_the_same_v2_projection_as_the_members_route() 
         }]
     );
     assert_eq!(
-        members_of(&db, added_ws.id.0).await,
+        members_of(&db, added_ws.id)
+            .await
+            .into_iter()
+            .filter(|row| row.role == "member")
+            .collect::<Vec<_>>(),
         vec![MemberRow {
             principal_id: added_user.id.0,
             role: "member".to_string(),
             source: "membership".to_string(),
         }]
     );
-    assert_eq!(owner_of(&db, invited_ws.id.0).await, None);
+    let expected_invited_owner =
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            Some(invited_owner.id.0)
+        } else {
+            None
+        };
+    assert_eq!(owner_of(&db, invited_ws.id.0).await, expected_invited_owner);
 
     db.teardown().await;
 }
@@ -555,7 +681,8 @@ async fn inviting_an_owner_is_refused_without_v2_rows() {
     let db = TestDb::create().await.expect("TestDb::create");
     let server = TestServer::spawn(&db).await;
     let (sysadmin, _) = support::login_system_admin(&server, &db).await;
-    let (_, ws, _) = login_user_with_workspace(&server, &db, "invite-owner-ws").await;
+    let (_owner_client, ws, owner_user) =
+        login_user_with_workspace(&server, &db, "invite-owner-ws").await;
 
     let result = sysadmin
         .custos()
@@ -572,10 +699,30 @@ async fn inviting_an_owner_is_refused_without_v2_rows() {
         matches!(result, Err(atlas_client::ClientError::Api(ref p)) if p.status == 422),
         "role=owner must return 422, got {result:?}"
     );
-    assert!(grants_on(&db, &workspace_target(ws.id.0)).await.is_empty());
-    assert!(members_of(&db, ws.id.0).await.is_empty());
+    assert!(
+        grants_on(&db, &workspace_target(ws.id.0)).await.is_empty(),
+        "no role or share grant was created for the refused owner invite"
+    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert_eq!(
+            members_of(&db, ws.id.0).await,
+            vec![MemberRow {
+                principal_id: owner_user.id.0,
+                role: "owner".to_string(),
+                source: "membership".to_string(),
+            }],
+            "only the seeded owner projection is present"
+        );
+        assert_eq!(
+            owner_of(&db, ws.id.0).await,
+            Some(owner_user.id.0),
+            "the seeded owner metadata is unchanged"
+        );
+    } else {
+        assert!(members_of(&db, ws.id.0).await.is_empty());
+        assert_eq!(owner_of(&db, ws.id.0).await, None);
+    }
     assert_eq!(v1_memberships_for_username(&db, "invited-owner").await, 0);
-    assert_eq!(owner_of(&db, ws.id.0).await, None);
 
     db.teardown().await;
 }
@@ -589,6 +736,7 @@ async fn a_failed_v2_write_leaves_no_v1_membership_from_an_invite() {
     let (sysadmin, _) = support::login_system_admin(&server, &db).await;
     let (_, ws, _) = login_user_with_workspace(&server, &db, "invite-fail-ws").await;
     let before = v1_member_count(&db, ws.id.0).await;
+    let before_projection = members_of(&db, ws.id.0).await;
 
     db.conn()
         .execute_unprepared(
@@ -638,8 +786,9 @@ async fn a_failed_v2_write_leaves_no_v1_membership_from_an_invite() {
         grants_on(&db, &workspace_target(ws.id.0)).await.is_empty(),
         "no V2 grant may stay behind"
     );
-    assert!(
-        members_of(&db, ws.id.0).await.is_empty(),
+    assert_eq!(
+        members_of(&db, ws.id.0).await,
+        before_projection,
         "no projection row may stay behind"
     );
 
@@ -686,13 +835,13 @@ async fn project_grants_and_visibility_are_mirrored_and_revoked() {
         "creator grant and members visibility grant"
     );
     assert_eq!(grants[0].subject_principal_id, Some(owner.id.0));
-    assert_eq!(builtin(&grants[0]), ("builtin", Some("admin"), Some(1)));
+    assert_eq!(builtin(&grants[0]), ("builtin", Some("admin"), Some(2)));
     assert_eq!(grants[1].subject_kind, "principal_set");
     assert_eq!(
         grants[1].subject_principal_set.as_deref(),
         Some(members_set.as_str())
     );
-    assert_eq!(builtin(&grants[1]), ("builtin", Some("editor"), Some(1)));
+    assert_eq!(builtin(&grants[1]), ("builtin", Some("editor"), Some(2)));
 
     let shared = owner_client
         .custos()
@@ -707,7 +856,7 @@ async fn project_grants_and_visibility_are_mirrored_and_revoked() {
     let grants = grants_on(&db, &target).await;
     assert_eq!(grants.len(), 3);
     assert_eq!(grants[2].subject_principal_id, Some(viewer.id.0));
-    assert_eq!(builtin(&grants[2]), ("builtin", Some("viewer"), Some(1)));
+    assert_eq!(builtin(&grants[2]), ("builtin", Some("viewer"), Some(2)));
     assert_eq!(grants[2].created_by, owner.id.0);
 
     owner_client
@@ -721,7 +870,7 @@ async fn project_grants_and_visibility_are_mirrored_and_revoked() {
         .expect("re-share as editor");
     let grants = grants_on(&db, &target).await;
     assert_eq!(grants.len(), 3, "a repeated V1 upsert replaces the V2 row");
-    assert_eq!(builtin(&grants[2]), ("builtin", Some("editor"), Some(1)));
+    assert_eq!(builtin(&grants[2]), ("builtin", Some("editor"), Some(2)));
 
     owner_client
         .acta()
@@ -761,7 +910,7 @@ async fn project_grants_and_visibility_are_mirrored_and_revoked() {
         .iter()
         .find(|g| g.subject_kind == "principal_set")
         .expect("members set grant");
-    assert_eq!(builtin(set_grant), ("builtin", Some("viewer"), Some(1)));
+    assert_eq!(builtin(set_grant), ("builtin", Some("viewer"), Some(2)));
 
     owner_client
         .custos()
@@ -823,7 +972,7 @@ async fn a_workspace_share_never_touches_the_admin_membership_grant() {
         .find(|row| row.authority_kind == "builtin")
         .expect("the share is a built-in grant");
     assert_eq!(shared.subject_principal_id, Some(user.id.0));
-    assert_eq!(builtin(shared), ("builtin", Some("viewer"), Some(1)));
+    assert_eq!(builtin(shared), ("builtin", Some("viewer"), Some(2)));
 
     owner_client
         .custos()
@@ -950,7 +1099,7 @@ async fn a_personal_key_project_grant_leaves_the_users_v2_grant() {
     let key = personal_key(&client, "personal-proj-key").await;
     let before = grants_on(&db, &target).await;
     assert_eq!(before.len(), 1, "{before:?}");
-    assert_eq!(builtin(&before[0]), ("builtin", Some("admin"), Some(1)));
+    assert_eq!(builtin(&before[0]), ("builtin", Some("admin"), Some(2)));
 
     let shared = client
         .custos()
@@ -1088,7 +1237,7 @@ async fn an_agent_key_grant_is_mirrored_on_the_agent_principal() {
     let grants = grants_on(&db, &target).await;
     assert_eq!(grants.len(), 1, "{grants:?}");
     assert_eq!(grants[0].subject_principal_id, Some(agent.id));
-    assert_eq!(builtin(&grants[0]), ("builtin", Some("editor"), Some(1)));
+    assert_eq!(builtin(&grants[0]), ("builtin", Some("editor"), Some(2)));
     assert_eq!(grants[0].created_by, user.id.0);
 
     client
@@ -1212,12 +1361,52 @@ fn assert_role_has_sharing_actions(role: &RoleRow, context: &str) {
     );
 }
 
-fn acta_only_actions(role: &RoleRow) -> Vec<String> {
-    role.actions
+const RELEASED_ADMIN_V1: [(&str, &str); 14] = [
+    ("attachment", "delete read rename share_link"),
+    ("automation_rule", "create delete read update"),
+    (
+        "board",
+        "archive create delete manage_columns move presence read update",
+    ),
+    ("comment", "delete_own moderate update_own"),
+    (
+        "document",
+        "attach comment copy create delete move presence purge read read_history restore share_link update update_content",
+    ),
+    (
+        "folder",
+        "copy create delete move purge read restore update",
+    ),
+    ("integration_config", "create delete read update"),
+    (
+        "project",
+        "create delete manage_access purge read restore update",
+    ),
+    ("saved_search", "create delete read update"),
+    ("share_link", "create read revoke"),
+    (
+        "task",
+        "assign attach comment create delete manage_checklist move read read_activity reference update",
+    ),
+    ("task_view", "create delete read update"),
+    ("webhook", "create delete read read_deliveries update"),
+    (
+        "workspace",
+        "export import manage_access manage_config manage_members read read_activity subscribe_events update",
+    ),
+];
+
+fn released_admin_v1_acta_actions() -> Vec<String> {
+    let mut actions: Vec<String> = RELEASED_ADMIN_V1
         .iter()
-        .filter(|action| action.starts_with("acta::"))
-        .cloned()
-        .collect()
+        .flat_map(|(kind, names)| {
+            names
+                .split(' ')
+                .map(move |name| format!("acta::{kind}::{name}"))
+        })
+        .collect();
+    actions.sort();
+    actions
 }
 
 /// A membership role row written before the sharing exception is upgraded
@@ -1235,7 +1424,11 @@ async fn original_membership_role_rows_are_upgraded_by_startup_not_by_routes() {
         .await
         .expect("create workspace");
     let owner = owner_role(&db).await.expect("owner role");
-    set_role_actions(&db, owner.id, acta_only_actions(&owner)).await;
+    let mut legacy_owner_actions = released_admin_v1_acta_actions();
+    legacy_owner_actions
+        .extend(["acta::workspace::transfer", "acta::workspace::delete"].map(String::from));
+    legacy_owner_actions.sort();
+    set_role_actions(&db, owner.id, legacy_owner_actions).await;
     let legacy_owner = owner_role(&db).await.expect("owner role");
     assert!(role_custos_actions(&legacy_owner).is_empty());
 
@@ -1264,7 +1457,7 @@ async fn original_membership_role_rows_are_upgraded_by_startup_not_by_routes() {
         .await
         .expect("add admin");
     let admin = admin_role(&db).await.expect("admin role");
-    set_role_actions(&db, admin.id, acta_only_actions(&admin)).await;
+    set_role_actions(&db, admin.id, released_admin_v1_acta_actions()).await;
     let legacy_admin = admin_role(&db).await.expect("admin role");
 
     let (_, second_admin) = login_user(&server, &db, "legacy-admin-two").await;
@@ -1394,30 +1587,54 @@ async fn a_reserved_role_with_an_eighth_custos_action_fails_closed_for_its_holde
         .await
         .expect("the admin's V2 sharing still works");
 
-    owner_client
-        .acta()
-        .list_projects(&ws.slug, None, None)
-        .await
-        .expect("the owner's V1 read keeps working");
-    owner_client
-        .acta()
-        .create_project(
-            &ws.slug,
-            CreateProjectRequest {
-                name: "V1 Still Works".to_string(),
-                slug: "v1-still-works".to_string(),
-                task_prefix: "V1W".to_string(),
-                visibility: Some("private".to_string()),
-                visibility_role: None,
-            },
-        )
-        .await
-        .expect("the owner's V1 write keeps working");
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        let read = owner_client
+            .acta()
+            .list_projects(&ws.slug, None, None)
+            .await
+            .expect_err("the corrupted owner role is unavailable under V2");
+        assert_eq!(problem_of(read).status, 503);
+        let write = owner_client
+            .acta()
+            .create_project(
+                &ws.slug,
+                CreateProjectRequest {
+                    name: "V1 Still Works".to_string(),
+                    slug: "v1-still-works".to_string(),
+                    task_prefix: "V1W".to_string(),
+                    visibility: Some("private".to_string()),
+                    visibility_role: None,
+                },
+            )
+            .await
+            .expect_err("the corrupted owner role is unavailable under V2");
+        assert_eq!(problem_of(write).status, 503);
+    } else {
+        owner_client
+            .acta()
+            .list_projects(&ws.slug, None, None)
+            .await
+            .expect("the owner's V1 read keeps working");
+        owner_client
+            .acta()
+            .create_project(
+                &ws.slug,
+                CreateProjectRequest {
+                    name: "V1 Still Works".to_string(),
+                    slug: "v1-still-works".to_string(),
+                    task_prefix: "V1W".to_string(),
+                    visibility: Some("private".to_string()),
+                    visibility_role: None,
+                },
+            )
+            .await
+            .expect("the owner's V1 write keeps working");
+    }
     admin_client
         .acta()
         .list_projects(&ws.slug, None, None)
         .await
-        .expect("the admin's V1 read keeps working");
+        .expect("the admin's read keeps working");
 
     run_startup_membership_upgrade(&db).await;
     assert_eq!(
@@ -1790,7 +2007,7 @@ async fn membership_grant_id(
     principal: uuid::Uuid,
     role_id: uuid::Uuid,
 ) -> uuid::Uuid {
-    grants_on(db, target)
+    all_grants_on(db, target)
         .await
         .into_iter()
         .find(|row| {
@@ -2256,7 +2473,7 @@ async fn an_admin_share_coexists_with_an_admin_membership() {
     assert!(
         grants
             .iter()
-            .any(|g| builtin(g) == ("builtin", Some("admin"), Some(1)))
+            .any(|g| builtin(g) == ("builtin", Some("admin"), Some(2)))
     );
 
     owner_client
@@ -2270,7 +2487,7 @@ async fn an_admin_share_coexists_with_an_admin_membership() {
         1,
         "the share outlives the membership: {grants:?}"
     );
-    assert_eq!(builtin(&grants[0]), ("builtin", Some("admin"), Some(1)));
+    assert_eq!(builtin(&grants[0]), ("builtin", Some("admin"), Some(2)));
 
     owner_client
         .custos()
@@ -2304,7 +2521,7 @@ async fn re_roling_a_member_keeps_their_share() {
         .expect("share the workspace as editor");
     let only_share = |rows: &[GrantRow]| {
         rows.iter()
-            .filter(|g| builtin(g) == ("builtin", Some("editor"), Some(1)))
+            .filter(|g| builtin(g) == ("builtin", Some("editor"), Some(2)))
             .count()
     };
     assert_eq!(grants_on(&db, &target).await.len(), 1);
@@ -2315,7 +2532,11 @@ async fn re_roling_a_member_keeps_their_share() {
         .await
         .expect("promote to admin");
     let admin = admin_role(&db).await.expect("admin role");
-    let grants = grants_on(&db, &target).await;
+    let grants: Vec<GrantRow> = all_grants_on(&db, &target)
+        .await
+        .into_iter()
+        .filter(|g| g.subject_principal_id == Some(user.id.0))
+        .collect();
     assert_eq!(grants.len(), 2, "{grants:?}");
     assert_eq!(only_share(&grants), 1);
     assert!(grants.iter().any(|g| g.role_id == Some(admin.id)));
@@ -2326,7 +2547,11 @@ async fn re_roling_a_member_keeps_their_share() {
         .await
         .expect("promote to owner");
     let owner = owner_role(&db).await.expect("owner role");
-    let grants = grants_on(&db, &target).await;
+    let grants: Vec<GrantRow> = all_grants_on(&db, &target)
+        .await
+        .into_iter()
+        .filter(|g| g.subject_principal_id == Some(user.id.0))
+        .collect();
     assert_eq!(grants.len(), 2, "{grants:?}");
     assert_eq!(only_share(&grants), 1);
     assert!(grants.iter().any(|g| g.role_id == Some(owner.id)));
@@ -2523,7 +2748,7 @@ async fn an_agent_keys_initial_grant_is_mirrored() {
     let v2 = grants_on(&db, &workspace_target(ws.id.0)).await;
     assert_eq!(v2.len(), 1, "{v2:?}");
     assert_eq!(v2[0].subject_principal_id, Some(agent.id));
-    assert_eq!(builtin(&v2[0]), ("builtin", Some("editor"), Some(1)));
+    assert_eq!(builtin(&v2[0]), ("builtin", Some("editor"), Some(2)));
     assert_eq!(v2[0].created_by, user.id.0);
 
     db.teardown().await;
@@ -2925,7 +3150,7 @@ async fn acta_grants_refuse_admin_for_agents_by_every_authority_and_caller() {
             name: "recipient-admin-role".to_string(),
             actions: vec![
                 "acta::document::read".to_string(),
-                "acta::workspace::update".to_string(),
+                "acta::project::manage_access".to_string(),
             ],
         })
         .await
@@ -2964,7 +3189,7 @@ async fn acta_grants_refuse_admin_for_agents_by_every_authority_and_caller() {
                 (
                     "explicit admin action",
                     AuthorityDto::Actions {
-                        actions: vec!["acta::workspace::update".to_string()],
+                        actions: vec!["acta::project::manage_access".to_string()],
                     },
                 ),
             ] {
@@ -3976,7 +4201,7 @@ async fn root_follows_the_acta_recipient_rules() {
         ),
         (
             SubjectDto::Principal { id: agent_id },
-            "acta::project::update",
+            "acta::project::manage_access",
             403,
             agent_admin_message(),
         ),
@@ -4057,6 +4282,388 @@ async fn a_non_canonical_workspace_id_is_refused_in_every_target_form() {
             );
         }
     }
+
+    db.teardown().await;
+}
+
+/// The S10 base grant is a grant of the reserved custom role
+/// `acta:workspace-member`, refused on create and revoke like the owner and
+/// admin membership roles.
+#[tokio::test]
+async fn workspace_members_base_grant_is_a_reserved_member_role() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (client, owner) = login_user(&server, &db, "member-role-owner").await;
+    let ws = client
+        .acta()
+        .create_workspace("Member Role Base")
+        .await
+        .expect("create workspace");
+    let target = workspace_target(ws.id);
+    let members_id = format!("acta::workspace::{}::members", ws.id);
+
+    let member_role = role_named(&db, "acta:workspace-member")
+        .await
+        .expect("workspace creation creates the reserved member role");
+    assert!(
+        role_custos_actions(&member_role).is_empty(),
+        "the member role holds only its Acta actions"
+    );
+    for action in [
+        "acta::workspace::read",
+        "acta::workspace::read_activity",
+        "acta::workspace::update",
+        "acta::workspace::subscribe_events",
+        "acta::saved_search::read",
+        "acta::saved_search::create",
+        "acta::saved_search::update",
+        "acta::saved_search::delete",
+        "acta::task_view::read",
+        "acta::task_view::create",
+        "acta::task_view::update",
+        "acta::task_view::delete",
+    ] {
+        assert!(
+            member_role.actions.iter().any(|held| held == action),
+            "member role missing {action}"
+        );
+    }
+    assert_eq!(
+        member_role.actions.len(),
+        12,
+        "the member role holds exactly the S10 actions"
+    );
+
+    let base = all_grants_on(&db, &target)
+        .await
+        .into_iter()
+        .find(|row| {
+            row.subject_kind == "principal_set"
+                && row.subject_principal_set.as_deref() == Some(members_id.as_str())
+        })
+        .expect("base members grant");
+    assert_eq!(base.authority_kind, "custom");
+    assert_eq!(base.role_id, Some(member_role.id));
+
+    let (admin_client, admin_user) = login_user(&server, &db, "member-role-admin").await;
+    client
+        .acta()
+        .add_member(&ws.slug, admin_user.id.0, "admin")
+        .await
+        .expect("add workspace admin");
+    let owner_role = role_named(&db, "acta:workspace-owner")
+        .await
+        .expect("owner role");
+    let admin_role = role_named(&db, "acta:workspace-admin")
+        .await
+        .expect("admin role");
+    let workspace_grants = all_grants_on(&db, &target).await;
+    let owner_grant = workspace_grants
+        .iter()
+        .find(|row| {
+            row.role_id == Some(owner_role.id) && row.subject_principal_id == Some(owner.id.0)
+        })
+        .expect("owner membership grant");
+    let admin_grant = workspace_grants
+        .iter()
+        .find(|row| {
+            row.role_id == Some(admin_role.id) && row.subject_principal_id == Some(admin_user.id.0)
+        })
+        .expect("admin membership grant");
+
+    let (platform_admin, _) = support::login_system_admin(&server, &db).await;
+    let listed = platform_admin
+        .custos()
+        .list_grants_v2("acta")
+        .await
+        .expect("list grants");
+    for (label, id) in [
+        ("owner", owner_grant.id),
+        ("admin", admin_grant.id),
+        ("base", base.id),
+    ] {
+        assert!(
+            listed.iter().any(|grant| grant.id == id),
+            "platform admin must see the {label} membership grant"
+        );
+    }
+    let created = platform_admin
+        .custos()
+        .create_grant_v2(CreateGrantV2Request {
+            subject: SubjectDto::PrincipalSet {
+                id: members_id.clone(),
+            },
+            target: TargetDto::Ref {
+                value: target.clone(),
+            },
+            authority: AuthorityDto::Custom {
+                role_id: member_role.id,
+            },
+        })
+        .await;
+    assert_eq!(
+        problem_of(created.expect_err("base grant creation refused")).status,
+        422
+    );
+    let deleted = platform_admin.custos().delete_grant_v2(base.id).await;
+    assert_eq!(
+        problem_of(deleted.expect_err("base grant revoke refused")).status,
+        422
+    );
+    assert!(
+        all_grants_on(&db, &target)
+            .await
+            .iter()
+            .any(|row| row.id == base.id),
+        "the refused revoke left the base grant in place"
+    );
+
+    let (member, member_user) = login_user(&server, &db, "member-role-plain").await;
+    client
+        .acta()
+        .add_member(&ws.slug, member_user.id.0, "member")
+        .await
+        .expect("add plain member");
+    let audited = grant_audit_count(&db).await;
+    let refused = member
+        .custos()
+        .create_grant_v2(CreateGrantV2Request {
+            subject: SubjectDto::PrincipalSet { id: members_id },
+            target: TargetDto::Ref { value: target },
+            authority: AuthorityDto::Custom {
+                role_id: member_role.id,
+            },
+        })
+        .await;
+    let problem = problem_of(refused.expect_err("without authority"));
+    assert_eq!(problem.status, 403);
+    assert_eq!(
+        grant_audit_count(&db).await,
+        audited + 1,
+        "the refusal without authority is audited before the reserved-role check"
+    );
+    let _ = (owner, admin_client);
+
+    db.teardown().await;
+}
+
+/// Any `members` set share that is not the base grant stays an ordinary share.
+#[tokio::test]
+async fn members_set_shares_stay_creatable_listable_and_revocable() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, ws, _) = login_user_with_workspace(&server, &db, "members-share-owner").await;
+    let project = owner
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "Members Share".to_string(),
+                slug: "members-share".to_string(),
+                task_prefix: "MSH".to_string(),
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("create project");
+    let (platform_admin, _) = support::login_system_admin(&server, &db).await;
+    let members_id = format!("acta::workspace::{}::members", ws.id.0);
+
+    for target in [project_target(project.id), workspace_target(ws.id.0)] {
+        let created = platform_admin
+            .custos()
+            .create_grant_v2(CreateGrantV2Request {
+                subject: SubjectDto::PrincipalSet {
+                    id: members_id.clone(),
+                },
+                target: TargetDto::Ref {
+                    value: target.clone(),
+                },
+                authority: AuthorityDto::Builtin {
+                    name: "viewer".to_string(),
+                    version: 1,
+                },
+            })
+            .await
+            .unwrap_or_else(|error| panic!("members share on {target}: {error:?}"));
+        assert_eq!(
+            created.subject,
+            SubjectDto::PrincipalSet {
+                id: members_id.clone()
+            }
+        );
+        let listed = platform_admin
+            .custos()
+            .list_grants_v2("acta")
+            .await
+            .expect("list grants");
+        assert!(
+            listed.iter().any(|grant| grant.id == created.id),
+            "members share on {target} must be listable"
+        );
+        platform_admin
+            .custos()
+            .delete_grant_v2(created.id)
+            .await
+            .unwrap_or_else(|error| panic!("members share revoke on {target}: {error:?}"));
+        let listed = platform_admin
+            .custos()
+            .list_grants_v2("acta")
+            .await
+            .expect("list grants");
+        assert!(
+            !listed.iter().any(|grant| grant.id == created.id),
+            "revoked members share on {target} must leave the list"
+        );
+    }
+
+    db.teardown().await;
+}
+
+/// Visibility dual-write and a workspace-level V1 share never touch the base
+/// members grant.
+#[tokio::test]
+async fn visibility_and_workspace_shares_leave_the_members_base_grant_untouched() {
+    let db = TestDb::create().await.expect("TestDb::create");
+    let server = TestServer::spawn(&db).await;
+    let (owner, ws, _) = login_user_with_workspace(&server, &db, "base-untouched-owner").await;
+    let project = owner
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "Visibility".to_string(),
+                slug: "visibility".to_string(),
+                task_prefix: "VIS".to_string(),
+                visibility: Some("workspace".to_string()),
+                visibility_role: Some("viewer".to_string()),
+            },
+        )
+        .await
+        .expect("create project");
+    let target = workspace_target(ws.id.0);
+    let members_id = format!("acta::workspace::{}::members", ws.id.0);
+    let base_before = all_grants_on(&db, &target)
+        .await
+        .into_iter()
+        .find(|row| {
+            row.subject_kind == "principal_set"
+                && row.subject_principal_set.as_deref() == Some(members_id.as_str())
+        })
+        .expect("base members grant");
+    let role = role_named(&db, "acta:workspace-member")
+        .await
+        .expect("member role");
+    assert_eq!(base_before.authority_kind, "custom");
+    assert_eq!(base_before.role_id, Some(role.id));
+
+    owner
+        .acta()
+        .update_project(
+            &ws.slug,
+            &project.slug,
+            UpdateProjectRequest {
+                name: None,
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+                task_prefix: None,
+            },
+        )
+        .await
+        .expect("make private");
+    owner
+        .acta()
+        .update_project(
+            &ws.slug,
+            &project.slug,
+            UpdateProjectRequest {
+                name: None,
+                visibility: Some("workspace".to_string()),
+                visibility_role: Some("editor".to_string()),
+                task_prefix: None,
+            },
+        )
+        .await
+        .expect("make workspace visible");
+    let (_, member) = login_user(&server, &db, "base-untouched-member").await;
+    owner
+        .acta()
+        .add_member(&ws.slug, member.id.0, "member")
+        .await
+        .expect("add member");
+    let share = owner
+        .custos()
+        .create_workspace_grant(&ws.slug, user_grant_req(member.id.0, "viewer"))
+        .await
+        .expect("workspace-level V1 share");
+    owner
+        .custos()
+        .delete_workspace_grant(&ws.slug, share.id)
+        .await
+        .expect("revoke workspace-level V1 share");
+
+    let base_after = all_grants_on(&db, &target)
+        .await
+        .into_iter()
+        .find(|row| {
+            row.subject_kind == "principal_set"
+                && row.subject_principal_set.as_deref() == Some(members_id.as_str())
+        })
+        .expect("base members grant after writes");
+    assert_eq!(base_after, base_before);
+
+    db.teardown().await;
+}
+
+/// The share-recipient editor cap uses the same role lookup and also fails
+/// closed as 503 when the registry declares no Acta editor role.
+#[tokio::test]
+async fn a_missing_editor_role_is_503_for_the_share_recipient_cap() {
+    use atlas_core::registry::build;
+    use atlas_server::reg5::{StorageBackend, reg5_component_entries};
+
+    let db = TestDb::create().await.expect("TestDb::create");
+    let mut entries = reg5_component_entries(StorageBackend::Filesystem);
+    for entry in &mut entries {
+        if entry.identity.stable_id.as_str() == "acta" {
+            entry
+                .authorization
+                .role_definitions_v2
+                .retain(|role| role.name != "editor");
+        }
+    }
+    let registry = build(entries).expect("registry without editor");
+    let mut state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test");
+    state.registry = Arc::new(registry);
+    let server = TestServer::spawn_with_state(state).await;
+    let (owner, ws, _) =
+        login_user_with_workspace(&server, &db, "missing-editor-share-owner").await;
+    let agent = owner
+        .custos()
+        .create_agent(CreateAgentRequest {
+            display_name: "missing-editor-agent".to_string(),
+        })
+        .await
+        .expect("create agent");
+    let (platform_admin, _) = support::login_system_admin(&server, &db).await;
+    let result = platform_admin
+        .custos()
+        .create_grant_v2(CreateGrantV2Request {
+            subject: SubjectDto::Principal { id: agent.id },
+            target: TargetDto::Ref {
+                value: workspace_target(ws.id.0),
+            },
+            authority: AuthorityDto::Actions {
+                actions: vec!["acta::workspace::read".to_string()],
+            },
+        })
+        .await;
+    let problem = problem_of(result.expect_err("missing editor cap is unavailable"));
+    assert_eq!(problem.status, 503);
+    assert_eq!(problem.r#type, "urn:atlas:error:authorization-unavailable");
 
     db.teardown().await;
 }

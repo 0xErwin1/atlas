@@ -1163,14 +1163,18 @@ const V2_VARS: &[VarCase] = &[
         name: "ATLAS_CUSTOS_SHADOW_AUTHORIZE",
         check: check_custos_shadow_authorize,
     },
+    VarCase {
+        name: "ATLAS_CUSTOS_ENFORCE_AUTHORIZE",
+        check: check_custos_enforce_authorize,
+    },
 ];
 
 #[test]
-fn enumerates_all_3_v2_variables_by_name() {
+fn enumerates_all_4_v2_variables_by_name() {
     assert_eq!(
         V2_VARS.len(),
-        3,
-        "the by-name V2 enumeration must cover exactly 3 variables; got {}",
+        4,
+        "the by-name V2 enumeration must cover exactly 4 variables; got {}",
         V2_VARS.len()
     );
 }
@@ -1228,6 +1232,30 @@ fn check_custos_authorize_timeout_ms() -> Result<(), String> {
             "expected 2000ms when unset, got {:?}",
             unset.authorize_timeout
         ));
+    }
+
+    Ok(())
+}
+
+fn check_custos_enforce_authorize() -> Result<(), String> {
+    use atlas_server::config::{CustosConfig, EnforcementMode};
+
+    let set = CustosConfig::from_env(&env(&[("ATLAS_CUSTOS_ENFORCE_AUTHORIZE", "off")]))
+        .map_err(|e| e.to_string())?;
+    if set.enforce_authorize != EnforcementMode::Off {
+        return Err(format!("expected Off, got {:?}", set.enforce_authorize));
+    }
+
+    let unset = CustosConfig::from_env(&empty()).map_err(|e| e.to_string())?;
+    if unset.enforce_authorize != EnforcementMode::Off {
+        return Err(format!(
+            "expected Off when unset, got {:?}",
+            unset.enforce_authorize
+        ));
+    }
+
+    if CustosConfig::from_env(&env(&[("ATLAS_CUSTOS_ENFORCE_AUTHORIZE", "on")])).is_ok() {
+        return Err("expected 'on' to be refused until slice F".to_string());
     }
 
     Ok(())

@@ -25,10 +25,9 @@ use atlas_api::dtos::{
 use atlas_api::problem::ProblemDetails;
 use atlas_client::ClientError;
 use atlas_core::principal::UserId;
-use atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo;
 use atlas_server::authz::ResourceRole;
 use atlas_server::authz::policy::NewPermissionGrant;
-use atlas_server::persistence::repos::{NewUser, PermissionGrantRepo, UserRepo};
+use atlas_server::persistence::repos::{NewUser, UserRepo};
 
 fn project_req(slug: &str, prefix: &str) -> CreateProjectRequest {
     CreateProjectRequest {
@@ -1132,24 +1131,23 @@ async fn reference_batch_conceals_inaccessible_and_cross_tenant_targets() {
         MemberRole::Member,
     )
     .await;
-    PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    }
-    .upsert(NewPermissionGrant {
-        workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
-        user_id: Some(viewer_user.id),
-        api_key_id: None,
-        group_id: None,
-        resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
-            &atlas_acta::permissions::ResourceRef::Board(BoardId(source_board.id)),
-            ws.id,
-        ),
-        role: ResourceRole::Viewer,
-        created_by_user_id: None,
-        created_by_api_key_id: None,
-    })
-    .await
-    .expect("grant viewer source-board access");
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
+            workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
+            user_id: Some(viewer_user.id),
+            api_key_id: None,
+            group_id: None,
+            resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
+                &atlas_acta::permissions::ResourceRef::Board(BoardId(source_board.id)),
+                ws.id,
+            ),
+            role: ResourceRole::Viewer,
+            created_by_user_id: None,
+            created_by_api_key_id: None,
+        },
+    )
+    .await;
     let viewer_response = reqwest::Client::new()
         .post(support::path::api_url(server.base_url(), "acta", &format!("/workspaces/{}/tasks/{}/references/batch", ws.slug, source.readable_id)))
         .bearer_auth(viewer.token().expect("viewer token"))
@@ -3678,16 +3676,14 @@ async fn reference_read_and_delete_enforce_viewer_and_editor_boundaries() {
         add_member(&db, &server, ws.id, "reference-viewer", MemberRole::Member).await;
     let (editor, editor_user) =
         add_member(&db, &server, ws.id, "reference-editor", MemberRole::Member).await;
-    let grant_repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
 
     for (user_id, role) in [
         (viewer_user.id, ResourceRole::Viewer),
         (editor_user.id, ResourceRole::Editor),
     ] {
-        grant_repo
-            .upsert(NewPermissionGrant {
+        support::seed_permission_grant(
+            &db,
+            NewPermissionGrant {
                 workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
                 user_id: Some(user_id),
                 api_key_id: None,
@@ -3699,9 +3695,9 @@ async fn reference_read_and_delete_enforce_viewer_and_editor_boundaries() {
                 role,
                 created_by_user_id: None,
                 created_by_api_key_id: None,
-            })
-            .await
-            .expect("upsert board grant");
+            },
+        )
+        .await;
     }
 
     let viewer_refs = viewer
@@ -5167,11 +5163,9 @@ async fn grant_board_editor(
     user_id: UserId,
     board_id: uuid::Uuid,
 ) {
-    let grant_repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws_id).0),
             user_id: Some(user_id),
             api_key_id: None,
@@ -5183,9 +5177,9 @@ async fn grant_board_editor(
             role: ResourceRole::Editor,
             created_by_user_id: None,
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("upsert board grant");
+        },
+    )
+    .await;
 }
 
 struct IdorFixture {
@@ -5716,11 +5710,9 @@ async fn board_scoped_grant_is_honored_by_resolution() {
     );
 
     // Insert a board-scoped grant directly — no HTTP route exists for board grants yet.
-    let grant_repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: Some(grantee_user.id),
             api_key_id: None,
@@ -5732,9 +5724,9 @@ async fn board_scoped_grant_is_honored_by_resolution() {
             role: ResourceRole::Viewer,
             created_by_user_id: None,
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("upsert board grant");
+        },
+    )
+    .await;
 
     // After the board grant: the grantee can read the board.
     let after = grantee.acta().get_board(&ws.slug, board.id).await;
@@ -5833,11 +5825,9 @@ async fn board_scoped_grant_grants_task_access() {
         "task must be denied before board grant, got: {before:?}"
     );
 
-    let grant_repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: Some(grantee_user.id),
             api_key_id: None,
@@ -5849,9 +5839,9 @@ async fn board_scoped_grant_grants_task_access() {
             role: ResourceRole::Viewer,
             created_by_user_id: None,
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("upsert board grant");
+        },
+    )
+    .await;
 
     // After the board grant: the task on that board becomes accessible.
     let after = grantee.acta().get_task(&ws.slug, &task.readable_id).await;

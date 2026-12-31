@@ -1366,6 +1366,7 @@ async fn reachable_workspaces_matches_per_resource_evaluation_over_seeded_worlds
         is_root,
         ceiling: Ceiling::Unrestricted,
         limit: None,
+        full_authority: false,
     };
     let active_limit = |user: Uuid| {
         Some(LimitingPrincipal::Active {
@@ -1452,6 +1453,7 @@ async fn reachable_workspaces_matches_per_resource_evaluation_over_seeded_worlds
                 is_root: false,
                 ceiling: key_ceiling.clone(),
                 limit: active_limit(key_creator),
+                full_authority: false,
             },
             Principal::ApiKey(disjoint_key),
         ),
@@ -1462,6 +1464,7 @@ async fn reachable_workspaces_matches_per_resource_evaluation_over_seeded_worlds
                 is_root: false,
                 ceiling: key_ceiling,
                 limit: active_limit(shared_creator),
+                full_authority: false,
             },
             Principal::ApiKey(shared_key),
         ),
@@ -1765,6 +1768,7 @@ async fn assert_listed_iff_readable(
         is_root: false,
         ceiling: Ceiling::Unrestricted,
         limit: None,
+        full_authority: false,
     };
     let resource: ResourceRef = target.parse().expect("resource ref");
     let decision = AuthorizationService::authorize(
@@ -1894,11 +1898,11 @@ async fn v1_parity_names_the_api_key_differences() {
     add_member(&db, ws, creator, "member").await;
     let cases = [
         (
-            "global_agent_loses_creator_membership",
+            "global_agent_keeps_creator_membership",
             ApiKeyKind::Agent,
             true,
             vec![ws],
-            vec![],
+            vec![ws],
         ),
         (
             "agent_without_grants",

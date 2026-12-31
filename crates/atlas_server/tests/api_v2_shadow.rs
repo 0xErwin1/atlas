@@ -22,6 +22,7 @@ mod support;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -39,12 +40,10 @@ use atlas_api::dtos::documents::CreateDocumentRequest;
 use atlas_custos::capability::Capability;
 use atlas_custos::entities::identity::{ApiKeyType, NewApiKey};
 use atlas_custos_postgres::repos::identity::{ApiKeyRepo, PgApiKeyRepo};
-use atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo;
 use atlas_server::auth::tokens::{generate_api_key, hash_token};
 use atlas_server::authz::policy::NewPermissionGrant;
 use atlas_server::authz::v2_shadow::{SHADOW_TOTAL, ShadowProbe};
 use atlas_server::config::ShadowMode;
-use atlas_server::persistence::repos::PermissionGrantRepo;
 use atlas_server::state::AppState;
 
 /// One request of the matrix: the bearer token to present and the relative
@@ -87,7 +86,8 @@ async fn spawn(db: &support::TestDb, mode: ShadowMode) -> support::TestServer {
     let state = AppState::for_test(db.conn().clone())
         .await
         .expect("AppState::for_test")
-        .with_shadow_mode(mode);
+        .with_shadow_mode(mode)
+        .with_shadow_budget(Duration::from_secs(10));
 
     support::TestServer::spawn_with_state(state).await
 }
@@ -140,24 +140,23 @@ async fn matrix(server: &support::TestServer, db: &support::TestDb) -> Vec<Probe
     // A workspace-scoped agent key reaches the workspace only through a
     // grant there; without one V1 conceals the workspace (404) before the
     // scope check could refuse it (403).
-    PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    }
-    .upsert(NewPermissionGrant {
-        workspace_id: atlas_custos::WorkspaceScope(ws.id.0),
-        user_id: None,
-        api_key_id: Some(key.id),
-        group_id: None,
-        resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
-            &atlas_acta::permissions::ResourceRef::Workspace,
-            ws.id,
-        ),
-        role: atlas_server::authz::ResourceRole::Viewer,
-        created_by_user_id: Some(owner.id),
-        created_by_api_key_id: None,
-    })
-    .await
-    .expect("grant the key the workspace");
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
+            workspace_id: atlas_custos::WorkspaceScope(ws.id.0),
+            user_id: None,
+            api_key_id: Some(key.id),
+            group_id: None,
+            resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(
+                &atlas_acta::permissions::ResourceRef::Workspace,
+                ws.id,
+            ),
+            role: atlas_server::authz::ResourceRole::Viewer,
+            created_by_user_id: Some(owner.id),
+            created_by_api_key_id: None,
+        },
+    )
+    .await;
 
     let owner_token = owner_client.token().expect("owner token").to_string();
     let outsider_token = outsider_client.token().expect("outsider token").to_string();
@@ -384,7 +383,8 @@ async fn a_v1_allow_without_a_v2_grant_is_counted_and_logged_as_a_mismatch() {
     let state = AppState::for_test(db.conn().clone())
         .await
         .expect("AppState::for_test")
-        .with_shadow_mode(ShadowMode::Metrics);
+        .with_shadow_mode(ShadowMode::Metrics)
+        .with_shadow_budget(Duration::from_secs(10));
     let app = atlas_server::app(state);
     let document_path = format!("/workspaces/{}/documents/{slug}", ws.slug);
 
@@ -460,6 +460,71 @@ async fn a_v1_allow_without_a_v2_grant_is_counted_and_logged_as_a_mismatch() {
     assert_eq!(
         mismatch.get("v2").map(String::as_str),
         Some("\"not_found\"")
+    );
+
+    db.teardown().await;
+}
+
+/// A shadow that runs past its budget is counted unavailable and still never
+/// changes the V1 answer.
+#[tokio::test]
+async fn a_shadow_that_exceeds_its_budget_counts_unavailable() {
+    let db = support::TestDb::create().await.expect("TestDb::create");
+    let setup = spawn(&db, ShadowMode::Off).await;
+    let (owner_client, ws, _owner) =
+        support::login_user_with_workspace(&setup, &db, "shadow-budget").await;
+    let project = owner_client
+        .acta()
+        .create_project(
+            &ws.slug,
+            CreateProjectRequest {
+                name: "Budget Project".to_string(),
+                slug: "budget-project".to_string(),
+                task_prefix: "BUD".to_string(),
+                visibility: None,
+                visibility_role: None,
+            },
+        )
+        .await
+        .expect("create project");
+    let document = owner_client
+        .acta()
+        .create_document(
+            &ws.slug,
+            &project.slug,
+            CreateDocumentRequest {
+                title: "Budgeted".to_string(),
+                folder_id: None,
+                content: None,
+            },
+        )
+        .await
+        .expect("create document");
+    let slug = document.slug.expect("a created document has a slug");
+    let token = owner_client.token().expect("owner token").to_string();
+
+    let state = AppState::for_test(db.conn().clone())
+        .await
+        .expect("AppState::for_test")
+        .with_shadow_mode(ShadowMode::Metrics)
+        .with_shadow_budget(Duration::ZERO);
+    let app = atlas_server::app(state);
+    let bookkeeping = PrometheusBuilder::new().build_recorder();
+    let bookkeeping_handle = bookkeeping.handle();
+    let _recorder = metrics::set_default_local_recorder(&bookkeeping);
+
+    let status = get_on_thread(
+        app,
+        &token,
+        &format!("/workspaces/{}/documents/{slug}", ws.slug),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "V1 still decides the response");
+
+    let rendered = bookkeeping_handle.render();
+    assert!(
+        series(&rendered, "get_document", "v2_unavailable"),
+        "expected the exhausted budget to count unavailable, got:\n{rendered}"
     );
 
     db.teardown().await;

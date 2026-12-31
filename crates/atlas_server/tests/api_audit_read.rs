@@ -209,11 +209,16 @@ async fn workspace_audit_non_member_forbidden() {
         .custos()
         .list_workspace_audit(&ws.slug, None, None, None, None, None)
         .await
-        .expect_err("should be 403");
+        .expect_err("should be refused");
 
+    let expected = if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        404
+    } else {
+        403
+    };
     match err {
-        atlas_client::ClientError::Api(p) => assert_eq!(p.status, 403),
-        other => panic!("expected 403 Api error, got {other:?}"),
+        atlas_client::ClientError::Api(p) => assert_eq!(p.status, expected),
+        other => panic!("expected {expected} Api error, got {other:?}"),
     }
 
     db.teardown().await;

@@ -362,12 +362,10 @@ async fn viewer_cannot_update_project() {
     )
     .await;
 
-    let grant_repo = atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
     use atlas_server::authz::policy::NewPermissionGrant;
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: Some(viewer_user.id),
             api_key_id: None,
@@ -379,9 +377,9 @@ async fn viewer_cannot_update_project() {
             role: atlas_server::authz::ResourceRole::Viewer,
             created_by_user_id: Some(owner_user.id),
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("seed viewer grant");
+        },
+    )
+    .await;
 
     let result = viewer
         .acta()
@@ -556,10 +554,17 @@ async fn agent_without_grant_cannot_see_workspace_visibility_project() {
         .acta()
         .list_projects(&ws.slug, None, None)
         .await;
-    assert!(
-        matches!(result, Err(atlas_client::ClientError::Api(ref p)) if p.status == 404),
-        "agent with no grant must be denied at the workspace gate (404), got: {result:?}"
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert!(
+            result.is_ok(),
+            "personal key acts as its user on the V2 switch, got: {result:?}"
+        );
+    } else {
+        assert!(
+            matches!(result, Err(atlas_client::ClientError::Api(ref p)) if p.status == 404),
+            "agent with no grant must be denied at the workspace gate (404), got: {result:?}"
+        );
+    }
 
     db.teardown().await;
 }

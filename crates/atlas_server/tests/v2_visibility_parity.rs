@@ -100,6 +100,7 @@ use atlas_custos_postgres::repos::identity::{ApiKeyRepo, PgApiKeyRepo};
 use atlas_custos_postgres::repos::permissions::PgGroupRepo;
 use atlas_server::auth::tokens::{generate_api_key, hash_token};
 use atlas_server::authz::v2_service::{TokioSleeper, validation_catalog};
+use atlas_server::config::EnforcementMode;
 use atlas_server::persistence::repos::PgProjectRepo;
 use atlas_server::state::AppState;
 use sea_orm::{ConnectionTrait, DatabaseBackend, FromQueryResult, Statement};
@@ -197,6 +198,7 @@ fn user_actor(user: &atlas_server::persistence::repos::User) -> ActorContext {
         is_root: false,
         ceiling: Ceiling::Unrestricted,
         limit: None,
+        full_authority: false,
     }
 }
 
@@ -499,10 +501,13 @@ fn owner_authority(catalog: &Catalog) -> GrantAuthority {
 
 async fn seed_world() -> World {
     let db = support::TestDb::create().await.expect("TestDb::create");
-    let server = support::TestServer::spawn(&db).await;
     let state = AppState::for_test(db.conn().clone())
         .await
         .expect("AppState::for_test");
+    // The HTTP side of this harness is the V1 reference: it must keep
+    // deciding with V1 even when the surrounding suite runs the switch on.
+    let v1_state = state.clone().with_enforce_mode(EnforcementMode::Off);
+    let server = support::TestServer::spawn_with_state(v1_state).await;
     let catalog = validation_catalog(&state.registry).expect("catalog");
 
     let (owner_client, ws, owner) =
@@ -678,6 +683,7 @@ async fn seed_world() -> World {
                 is_root: true,
                 ceiling: Ceiling::Unrestricted,
                 limit: None,
+                full_authority: false,
             },
         },
         Actor2 {
@@ -691,6 +697,7 @@ async fn seed_world() -> World {
                     principal: PrincipalId::from(owner.id),
                     is_root: false,
                 }),
+                full_authority: false,
             },
         },
     ];

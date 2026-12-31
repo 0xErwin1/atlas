@@ -95,6 +95,9 @@ pub const WORKSPACE_OWNER_ROLE: &str = "acta:workspace-owner";
 /// The reserved admin membership role of product `acta`.
 pub const WORKSPACE_ADMIN_ROLE: &str = "acta:workspace-admin";
 
+/// The reserved plain-member membership role of product `acta`.
+pub const WORKSPACE_MEMBER_ROLE: &str = "acta:workspace-member";
+
 /// The exactly seven Custos actions the reserved workspace membership roles
 /// may hold: the Custos actions Acta's built-in `admin@1` declares.
 pub const SHARING_CUSTOS_ACTIONS: [&str; 7] = [
@@ -289,6 +292,25 @@ impl Catalog {
             .find(|role| role.name == name && role.version == version)
     }
 
+    /// Every declared action, grouped by product and ascending within each
+    /// product. A full-authority actor uses these as its synthetic grant basis.
+    pub fn actions_by_product(&self) -> Vec<(String, Vec<ActionId>)> {
+        let mut products: Vec<&String> = self.products.keys().collect();
+        products.sort();
+        products
+            .into_iter()
+            .map(|product| {
+                let mut actions: Vec<ActionId> = self
+                    .products
+                    .get(product)
+                    .map(|entry| entry.actions.iter().cloned().collect())
+                    .unwrap_or_default();
+                actions.sort();
+                (product.clone(), actions)
+            })
+            .collect()
+    }
+
     /// Every declared principal set as `(product, set name)`, in ascending
     /// order.
     pub fn declared_principal_sets(&self) -> Vec<(&str, &str)> {
@@ -464,8 +486,19 @@ impl Catalog {
     }
 }
 
+/// Whether `product`/`name` is one of the three reserved workspace membership
+/// roles: the owner/admin pair the Custos sharing exception covers, and the
+/// plain-member role.
+pub fn is_membership_role(product: &str, name: &str) -> bool {
+    product == ACTA_PRODUCT
+        && matches!(
+            name,
+            WORKSPACE_OWNER_ROLE | WORKSPACE_ADMIN_ROLE | WORKSPACE_MEMBER_ROLE
+        )
+}
+
 /// Whether `product`/`name` is one of the two reserved workspace membership
-/// roles the sharing exception covers.
+/// roles the Custos sharing exception covers.
 pub fn is_sharing_role(product: &str, name: &str) -> bool {
     product == ACTA_PRODUCT && matches!(name, WORKSPACE_OWNER_ROLE | WORKSPACE_ADMIN_ROLE)
 }

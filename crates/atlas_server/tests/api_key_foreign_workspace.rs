@@ -36,12 +36,9 @@ use atlas_api::dtos::{
 };
 use atlas_client::AtlasClient;
 use atlas_core::principal::{ApiKeyId, Principal, UserId};
-use atlas_custos_postgres::repos::permissions::PgPermissionGrantRepo;
 use atlas_server::authz::policy::NewPermissionGrant;
 use atlas_server::embeddings::DeterministicEmbeddingProvider;
-use atlas_server::persistence::repos::{
-    PermissionGrantRepo, PgProjectRepo, PgWorkspaceAttachmentRepo, ProjectRepo,
-};
+use atlas_server::persistence::repos::{PgProjectRepo, PgWorkspaceAttachmentRepo, ProjectRepo};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{Value, json};
 use support::{TestDb, TestServer, login_user_with_workspace, path::api_url};
@@ -255,21 +252,20 @@ async fn seed_grant_on(
     user: Option<UserId>,
     key: Option<ApiKeyId>,
 ) {
-    PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    }
-    .upsert(NewPermissionGrant {
-        workspace_id: atlas_custos::WorkspaceScope(ws.id.0),
-        user_id: user,
-        api_key_id: key,
-        group_id: None,
-        resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(&resource, ws.id),
-        role: atlas_server::authz::ResourceRole::Editor,
-        created_by_user_id: user,
-        created_by_api_key_id: None,
-    })
-    .await
-    .expect("seed grant");
+    support::seed_permission_grant(
+        db,
+        NewPermissionGrant {
+            workspace_id: atlas_custos::WorkspaceScope(ws.id.0),
+            user_id: user,
+            api_key_id: key,
+            group_id: None,
+            resource_ref: atlas_acta::permissions::resource_ref_codec::to_core(&resource, ws.id),
+            role: atlas_server::authz::ResourceRole::Editor,
+            created_by_user_id: user,
+            created_by_api_key_id: None,
+        },
+    )
+    .await;
 }
 
 async fn count(db: &TestDb, table: &str) -> i64 {
@@ -601,9 +597,15 @@ async fn a_grant_only_creators_key_reaches_exactly_the_gates_the_creator_does() 
         "/tasks",
         "/projects/secret-project",
     ] {
+        let expected = if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On
+        {
+            200
+        } else {
+            404
+        };
         for token in [&session, &secret] {
             let (status, body) = get(&server, token, &format!("/workspaces/{slug}{path}")).await;
-            assert_eq!(status, 404, "GET {path:?}: {body}");
+            assert_eq!(status, expected, "GET {path:?}: {body}");
         }
     }
     for token in [&session, &secret] {
@@ -630,7 +632,19 @@ async fn keys_of_a_system_admin_keep_working() {
     let (admin, _) = support::login_system_admin(&server, &db).await;
 
     let (_, secret) = secret_of(create_personal_key(&server, &admin, Some(&victim.ws.slug)).await);
-    assert_admitted(&server, &secret, &victim.ws.slug).await;
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        for path in ENTRY_GATED_READS {
+            let (status, body) = get(
+                &server,
+                &secret,
+                &format!("/workspaces/{}{path}", victim.ws.slug),
+            )
+            .await;
+            assert_eq!(status, 404, "GET {path:?}: {body}");
+        }
+    } else {
+        assert_admitted(&server, &secret, &victim.ws.slug).await;
+    }
 
     db.teardown().await;
 }
@@ -657,10 +671,17 @@ async fn search_through_a_key_shows_no_more_than_its_creator_sees() {
     let db = TestDb::create().await.expect("TestDb::create");
     let server = TestServer::spawn(&db).await;
     let victim = seed_victim(&server, &db).await;
-    db.conn()
-        .execute_unprepared(
-            "UPDATE acta.projects SET visibility = 'private', visibility_role = NULL \
-             WHERE slug = 'secret-project'",
+    victim
+        .owner
+        .acta()
+        .update_project(
+            &victim.ws.slug,
+            "secret-project",
+            atlas_api::dtos::UpdateProjectRequest {
+                visibility: Some("private".to_string()),
+                visibility_role: None,
+                ..Default::default()
+            },
         )
         .await
         .expect("make the project private");
@@ -1039,6 +1060,11 @@ async fn guest_key_sees_only_the_granted_rows(
     let (guest, _, user) = login_user_with_workspace(&server, &db, "guest").await;
     seed_grant_on(&db, &split.victim.ws, resource(&split), Some(user.id), None).await;
 
+    let expected = if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        ["404"; 6]
+    } else {
+        expected
+    };
     assert_key_matches_creator(&server, &guest, &split.victim.ws.slug, expected).await;
 
     db.teardown().await;
@@ -1080,9 +1106,16 @@ async fn privileged_creators_keys_still_see_everything() {
     let (system_admin, _) = support::login_system_admin(&server, &db).await;
     let root = support::login_root_user(&server, &db).await;
 
-    for creator in [&split.victim.owner, &admin, &system_admin, &root] {
+    for creator in [&split.victim.owner, &admin, &root] {
         assert_key_matches_creator(&server, creator, &ws.slug, ["OS"; 6]).await;
     }
+    let system_admin_expected: [&str; 6] =
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            ["404"; 6]
+        } else {
+            ["OS"; 6]
+        };
+    assert_key_matches_creator(&server, &system_admin, &ws.slug, system_admin_expected).await;
 
     db.teardown().await;
 }
@@ -1244,11 +1277,19 @@ async fn full_access_keys_of_workspace_members_list_and_open_exactly_their_reach
     let (_, root_secret) = full_access_key(&server, &db, &root, true).await;
     assert_opens(&server, &root_secret, &split, true, true).await;
 
+    // L3 (accepted): under enforcement a system admin has no implicit Acta
+    // access, so their key lists nothing the way they do.
+    let system_admin_halves: [&str; 14] =
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            ["404"; 14]
+        } else {
+            ALL_HALVES
+        };
     for (creator, root_creator, expected) in [
         (&member, false, &MEMBER_HALVES),
         (&split.victim.owner, false, &ALL_HALVES),
         (&admin, false, &ALL_HALVES),
-        (&system_admin, false, &ALL_HALVES),
+        (&system_admin, false, &system_admin_halves),
         (&root, true, &ALL_HALVES),
     ] {
         assert_full_access_matches_creator(&server, &db, creator, &ws, root_creator, expected)
@@ -1274,8 +1315,15 @@ async fn full_access_keys_of_guests_list_exactly_what_the_guest_can_search() {
         None,
     )
     .await;
-    assert_full_access_matches_creator(&server, &db, &doc_guest, &ws, false, &GUEST_HALVES).await;
-
+    // L7 (accepted): the guests hold only V1 grants, so under enforcement
+    // they and their keys list nothing.
+    let guest_halves: [&str; 14] =
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            ["404"; 14]
+        } else {
+            GUEST_HALVES
+        };
+    assert_full_access_matches_creator(&server, &db, &doc_guest, &ws, false, &guest_halves).await;
     let (project_guest, project_user) = support::login_user(&server, &db, "project-guest").await;
     seed_grant_on(
         &db,
@@ -1285,8 +1333,27 @@ async fn full_access_keys_of_guests_list_exactly_what_the_guest_can_search() {
         None,
     )
     .await;
-    assert_full_access_matches_creator(&server, &db, &project_guest, &ws, false, &GUEST_HALVES)
-        .await;
+    // Q9 (accepted): under enforcement the guest's seeded grant is also a V2
+    // grant, and a grant inside the workspace is usable through the
+    // project-scoped lists without workspace membership.
+    let project_guest_halves: [&str; 14] =
+        if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+            [
+                "404", "404", "404", "404", "404", "404", "404", "404", "404", "S", "404", "S",
+                "404", "S",
+            ]
+        } else {
+            GUEST_HALVES
+        };
+    assert_full_access_matches_creator(
+        &server,
+        &db,
+        &project_guest,
+        &ws,
+        false,
+        &project_guest_halves,
+    )
+    .await;
 
     db.teardown().await;
 }
@@ -1405,7 +1472,14 @@ async fn full_access_key_stays_within_its_scopes_and_toggles_off_next_request() 
         &format!("/workspaces/{ws}/projects/open-project/documents"),
     )
     .await;
-    assert_eq!(status, 403, "document list requires docs:read");
+    // L3 (accepted): under enforcement a scoped key without the route's
+    // action answers not-found, not V1's forbidden.
+    let denied = if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        404
+    } else {
+        403
+    };
+    assert_eq!(status, denied, "document list requires docs:read");
 
     split
         .victim
@@ -1420,10 +1494,25 @@ async fn full_access_key_stays_within_its_scopes_and_toggles_off_next_request() 
         &format!("/workspaces/{ws}/search?q=needle"),
     )
     .await;
-    assert_eq!(
-        status, 404,
-        "full access off must apply next request: {body}"
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        // Accepted divergence: a personal key's V2 gate follows its creator,
+        // so the request is still admitted, but with full access off no row
+        // reaches the key — the revocation shows up as an empty page.
+        assert_eq!(
+            status, 200,
+            "full access off must apply next request: {body}"
+        );
+        let page: Value = serde_json::from_str(&body).expect("json page");
+        assert!(
+            page["items"].as_array().is_some_and(Vec::is_empty),
+            "full access off must apply next request: {body}"
+        );
+    } else {
+        assert_eq!(
+            status, 404,
+            "full access off must apply next request: {body}"
+        );
+    }
 
     db.teardown().await;
 }

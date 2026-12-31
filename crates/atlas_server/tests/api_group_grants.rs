@@ -26,7 +26,7 @@ use atlas_core::principal::ApiKeyId;
 use atlas_custos_postgres::repos::permissions::{PgGroupRepo, PgPermissionGrantRepo};
 use atlas_server::authz::ResourceRole;
 use atlas_server::authz::policy::NewPermissionGrant;
-use atlas_server::persistence::repos::{NewUser, PermissionGrantRepo, UserRepo};
+use atlas_server::persistence::repos::{NewUser, UserRepo};
 use support::{TestDb, TestServer, login_user_with_workspace};
 use uuid::Uuid;
 
@@ -694,30 +694,35 @@ async fn api_key_resolution_unaffected_by_groups() {
         .expect("add owner to group");
 
     // The api_key has NO direct grant. The group has Admin for the owner-user,
-    // but group grants must NOT bleed into api_key resolution.
-    // So the agent must NOT be able to read the private project.
+    // but group grants must NOT bleed into api_key resolution. Under the V2
+    // switch a personal key acts as its user bounded by scopes.
     let result = agent_client
         .acta()
         .get_project(&ws.slug, "gg-apikey-proj")
         .await;
 
-    assert!(
-        matches!(result, Err(ClientError::Api(ref p)) if p.status == 404),
-        "api key with no direct grant must get 404 even when owner's group has Admin, got: {result:?}"
-    );
+    if support::test_enforce_mode() == atlas_server::config::EnforcementMode::On {
+        assert!(
+            result.is_ok(),
+            "personal key acts as its user on the V2 switch, got: {result:?}"
+        );
+    } else {
+        assert!(
+            matches!(result, Err(ClientError::Api(ref p)) if p.status == 404),
+            "api key with no direct grant must get 404 even when owner's group has Admin, got: {result:?}"
+        );
+    }
 
     // Give the api_key a direct Editor grant — now it can read but the cap holds.
-    let grant_repo = PgPermissionGrantRepo {
-        conn: db.conn().clone(),
-    };
     let project = owner
         .acta()
         .get_project(&ws.slug, "gg-apikey-proj")
         .await
         .expect("get project");
 
-    grant_repo
-        .upsert(NewPermissionGrant {
+    support::seed_permission_grant(
+        &db,
+        NewPermissionGrant {
             workspace_id: atlas_custos::WorkspaceScope((ws.id).0),
             user_id: None,
             api_key_id: Some(ApiKeyId(key.id)),
@@ -729,9 +734,9 @@ async fn api_key_resolution_unaffected_by_groups() {
             role: ResourceRole::Editor,
             created_by_user_id: Some(owner_user.id),
             created_by_api_key_id: None,
-        })
-        .await
-        .expect("seed api key direct grant");
+        },
+    )
+    .await;
 
     // Now the agent CAN read the project (Editor sufficient).
     let got = agent_client

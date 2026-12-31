@@ -57,8 +57,9 @@ pub mod desktop_gate_support {
         MembershipRepo, NewWorkspace, PgMembershipRepo, PgWorkspaceRepo, WorkspaceRepo,
     };
     use atlas_core::principal::UserId;
+    use atlas_custos::ids::PrincipalId;
     use atlas_custos_postgres::repos::identity::{PgSessionRepo, PgUserRepo};
-    use sea_orm::{ConnectionTrait, DatabaseConnection};
+    use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
 
     pub use crate::app;
     pub use crate::state::AppState;
@@ -106,21 +107,29 @@ pub mod desktop_gate_support {
         .await?;
 
         let workspace_slug = format!("ws-{suffix}");
-        let workspace = PgWorkspaceRepo { conn: db.clone() }
-            .create(NewWorkspace {
+        let txn = db.begin().await?;
+        let workspace = PgWorkspaceRepo::create_in(
+            &txn,
+            NewWorkspace {
                 id: WorkspaceId::new(),
                 name: format!("Workspace {suffix}"),
                 slug: workspace_slug.clone(),
-            })
-            .await?;
+            },
+        )
+        .await?;
         let ctx = WorkspaceCtx::new(
             workspace.id,
             Actor::User(atlas_acta::actor::UserAttributionId(user.id.0)),
         );
 
-        PgMembershipRepo { conn: db.clone() }
-            .add(&ctx, user.id, MemberRole::Owner)
-            .await?;
+        PgMembershipRepo::add_in(&txn, &ctx, user.id, MemberRole::Owner).await?;
+        crate::authz::v2_access::workspace_members_grant_written(
+            &txn,
+            workspace.id,
+            PrincipalId::from(user.id),
+        )
+        .await?;
+        txn.commit().await?;
 
         Ok(EphemeralIdentity {
             user_id: user.id,

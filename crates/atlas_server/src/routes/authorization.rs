@@ -52,6 +52,7 @@
 //!   row it changes (CUSTOS-DB-1).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use axum::{
     Extension, Json,
@@ -86,7 +87,7 @@ use atlas_custos::entities::principals::PrincipalKind;
 use atlas_custos::entities::security_audit::{NewSecurityAuditEvent, SecurityAction};
 use atlas_custos::eval::{
     ACTA_PRODUCT, ActionSet, Catalog, CatalogError, Ceiling, DelegationRefused, GrantSpec,
-    GrantTarget, Subject, can_delegate, is_sharing_role,
+    GrantTarget, Subject, can_delegate, is_membership_role as is_reserved_membership_role,
 };
 use atlas_custos::ids::{GroupId, PrincipalId};
 use atlas_custos::ports::principals::PrincipalRepo;
@@ -99,7 +100,9 @@ use crate::{
     authz::policy::authorize_agent_grant,
     authz::v2_access::{MEMBERSHIP_ROLE_PREFIX, members_set, workspace_ref},
     authz::v2_caller::{Caller, actor_of, caller, unavailable},
-    authz::v2_service::{product_specs, resolve_grant_actions, validation_catalog},
+    authz::v2_service::{
+        agent_editor_cap, product_specs, resolve_grant_actions, validation_catalog,
+    },
     config::DenyModeConfig,
     error::{ApiError, custos_conflict},
     routes::grants::{require_group_in_workspace, require_user_member, share_denied_to_api_error},
@@ -203,11 +206,11 @@ fn reserved_membership_grant() -> ApiError {
     ApiError::MembershipGrantReserved
 }
 
-/// Refuses a grant whose authority is a custom role stored as one of the two
-/// reserved workspace membership roles: those rows belong to the workspace
-/// members and invite routes, for every caller including platform admins.
-/// Checked after the caller's authority, so a caller without it gets the
-/// audited 403 and learns nothing about the role.
+/// Refuses a grant whose authority is a custom role stored as one of the
+/// three reserved workspace membership roles: those rows belong to the
+/// workspace members and invite routes, for every caller including platform
+/// admins. Checked after the caller's authority, so a caller without it gets
+/// the audited 403 and learns nothing about the role.
 async fn refuse_membership_authority(
     state: &AppState,
     authority: &GrantAuthority,
@@ -222,7 +225,7 @@ async fn refuse_membership_authority(
         return Ok(());
     };
 
-    if is_sharing_role(&role.product, &role.name) {
+    if is_reserved_membership_role(&role.product, &role.name) {
         return Err(reserved_membership_grant());
     }
 
@@ -264,7 +267,7 @@ async fn check_share_recipient(
 
             if principal.is_some_and(|principal| principal.kind == PrincipalKind::Agent) {
                 let editor_cap = validation.agent_editor_cap()?;
-                authorize_agent_grant(granted, editor_cap).map_err(share_denied_to_api_error)?;
+                authorize_agent_grant(granted, &editor_cap).map_err(share_denied_to_api_error)?;
             } else if let ActaTargetScope::Confined(workspace) = scope {
                 require_user_member(state.db.as_ref(), workspace, UserId(principal_id.0)).await?;
             }
@@ -442,19 +445,24 @@ mod role_name_tests {
 struct Validation {
     catalog: Catalog,
     published: HashSet<String>,
+    registry: Arc<Registry>,
 }
 
 impl Validation {
-    fn new(registry: &Registry) -> Result<Self, ApiError> {
-        let published = product_specs(registry)
+    fn new(registry: Arc<Registry>) -> Result<Self, ApiError> {
+        let published = product_specs(&registry)
             .into_iter()
             .map(|spec| spec.product)
             .collect();
-        let catalog = validation_catalog(registry).map_err(|e| ApiError::Internal {
+        let catalog = validation_catalog(&registry).map_err(|e| ApiError::Internal {
             message: format!("registry authorization declarations do not form a catalog: {e}"),
         })?;
 
-        Ok(Self { catalog, published })
+        Ok(Self {
+            catalog,
+            published,
+            registry,
+        })
     }
 
     fn not_published(product: &str) -> ApiError {
@@ -506,14 +514,9 @@ impl Validation {
             .map_err(Self::catalog_error)
     }
 
-    /// The action set of Acta's built-in `editor@1` role: the agent cap.
-    fn agent_editor_cap(&self) -> Result<&ActionSet, ApiError> {
-        self.catalog
-            .builtin_role(ACTA_PRODUCT, "editor", 1)
-            .map(|role| role.actions())
-            .ok_or_else(|| ApiError::Internal {
-                message: "acta declares no editor@1 built-in role".into(),
-            })
+    /// The action set of Acta's built-in editor role: the agent cap.
+    fn agent_editor_cap(&self) -> Result<ActionSet, ApiError> {
+        agent_editor_cap(&self.registry)
     }
 
     /// A custom role of `product`: the product has published its catalog,
@@ -1079,7 +1082,11 @@ pub(crate) async fn create_role(
 
     let name = role_name(&body.name)?;
     let actions = parse_actions(&body.actions)?;
-    Validation::new(&state.registry)?.validate_custom_role(&body.product, &name, &actions)?;
+    Validation::new(state.registry.clone())?.validate_custom_role(
+        &body.product,
+        &name,
+        &actions,
+    )?;
 
     let txn = begin(&state).await?;
     let role = PgRoleRepo::create_in(
@@ -1144,7 +1151,7 @@ pub(crate) async fn update_role(
     let name = body.name.as_deref().map(role_name).transpose()?;
     let actions = body.actions.as_deref().map(parse_actions).transpose()?;
     if let Some(actions) = &actions {
-        Validation::new(&state.registry)?.validate_custom_role(
+        Validation::new(state.registry.clone())?.validate_custom_role(
             &existing.product,
             &existing.name,
             actions,
@@ -1297,7 +1304,7 @@ pub(crate) async fn create_grant_v2(
         created_by,
         created_at: Utc::now(),
     };
-    let validation = Validation::new(&state.registry)?;
+    let validation = Validation::new(state.registry.clone())?;
     let granted = validation
         .validate_grant(&candidate, &role_repo(&state))
         .await?;
@@ -1467,7 +1474,7 @@ pub(crate) async fn create_deny(
         created_by: PrincipalId::from(admin.id),
         created_at: Utc::now(),
     };
-    Validation::new(&state.registry)?.validate_deny(&candidate)?;
+    Validation::new(state.registry.clone())?.validate_deny(&candidate)?;
 
     let txn = begin(&state).await?;
     let deny = PgDenyRuleRepo::create_in(

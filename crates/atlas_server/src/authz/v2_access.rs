@@ -74,7 +74,8 @@ pub const MEMBERSHIP_ROLE_PREFIX: &str = "acta:workspace-";
 /// (Custos D1): admin@1's Acta actions, the seven sharing Custos actions,
 /// transfer and delete.
 pub use atlas_custos::eval::{
-    WORKSPACE_ADMIN_ROLE as ADMIN_ROLE_NAME, WORKSPACE_OWNER_ROLE as OWNER_ROLE_NAME,
+    WORKSPACE_ADMIN_ROLE as ADMIN_ROLE_NAME, WORKSPACE_MEMBER_ROLE as MEMBER_ROLE_NAME,
+    WORKSPACE_OWNER_ROLE as OWNER_ROLE_NAME,
 };
 
 /// The owner-only Acta actions of `acta:workspace-owner`.
@@ -89,7 +90,6 @@ pub const WOULD_REFUSE_TOTAL: &str = "atlas_v2_access_would_refuse_total";
 const AUDIT_TIMEOUT: Duration = Duration::from_millis(100);
 
 const PRODUCT: &str = "acta";
-const BUILTIN_VERSION: u32 = 1;
 const SOURCE_MEMBERSHIP: &str = "membership";
 
 /// `acta::workspace::<id>`.
@@ -109,17 +109,52 @@ pub fn members_set(workspace: WorkspaceId) -> Result<PrincipalSetId, ApiError> {
     })
 }
 
+/// The workspace-level actions a plain workspace member keeps in V2: every
+/// V1 `WorkspaceMember` workspace-level route a member can call (read the
+/// workspace and its members, read workspace activity, rename the workspace,
+/// stream live events, manage their own saved searches and task views). It
+/// carries no action on any resource inside the workspace, so a private
+/// project stays NotFound.
+pub const MEMBERS_GRANT_ACTIONS: [&str; 12] = [
+    "acta::workspace::read",
+    "acta::workspace::read_activity",
+    "acta::workspace::update",
+    "acta::workspace::subscribe_events",
+    "acta::saved_search::read",
+    "acta::saved_search::create",
+    "acta::saved_search::update",
+    "acta::saved_search::delete",
+    "acta::task_view::read",
+    "acta::task_view::create",
+    "acta::task_view::update",
+    "acta::task_view::delete",
+];
+
+/// The sorted action list of the workspace `members` grant.
+pub fn members_grant_actions() -> Result<Vec<ActionId>, ApiError> {
+    let actions: BTreeSet<ActionId> = MEMBERS_GRANT_ACTIONS
+        .iter()
+        .map(|raw| {
+            raw.parse::<ActionId>().map_err(|_| ApiError::Internal {
+                message: format!("`{raw}` is not a valid action id"),
+            })
+        })
+        .collect::<Result<_, _>>()?;
+
+    Ok(actions.into_iter().collect())
+}
+
 /// The built-in role a V1 resource role stands for.
 pub fn builtin_authority(role: ResourceRole) -> GrantAuthority {
-    let name = match role {
-        ResourceRole::Viewer => "viewer",
-        ResourceRole::Editor => "editor",
-        ResourceRole::Admin => "admin",
+    let (name, version) = match role {
+        ResourceRole::Viewer => ("viewer", 2),
+        ResourceRole::Editor => ("editor", 2),
+        ResourceRole::Admin => ("admin", 2),
     };
 
     GrantAuthority::Builtin {
         name: name.to_string(),
-        version: BUILTIN_VERSION,
+        version,
     }
 }
 
@@ -135,10 +170,124 @@ pub fn visibility_authority(visibility: &Visibility) -> Option<GrantAuthority> {
     }
 }
 
-/// The original pre-exception actions of `acta:workspace-admin`: admin@1's
-/// Acta actions only, sorted and deduplicated.
-fn legacy_admin_role_actions(registry: &Registry) -> Result<Vec<ActionId>, ApiError> {
-    Ok(admin_acta_actions(registry)?.into_iter().collect())
+/// The Acta actions of `admin@1` as every release up to main wrote them.
+/// Frozen: never derive this from the current registry.
+const RELEASED_ADMIN_V1_ACTA_ACTIONS: [&str; 88] = [
+    "acta::workspace::read",
+    "acta::workspace::read_activity",
+    "acta::project::read",
+    "acta::folder::read",
+    "acta::document::read",
+    "acta::document::read_history",
+    "acta::document::presence",
+    "acta::board::read",
+    "acta::board::presence",
+    "acta::task::read",
+    "acta::task::read_activity",
+    "acta::attachment::read",
+    "acta::saved_search::read",
+    "acta::task_view::read",
+    "acta::share_link::read",
+    "acta::webhook::read",
+    "acta::webhook::read_deliveries",
+    "acta::automation_rule::read",
+    "acta::integration_config::read",
+    "acta::workspace::update",
+    "acta::project::create",
+    "acta::project::update",
+    "acta::project::delete",
+    "acta::folder::create",
+    "acta::folder::update",
+    "acta::folder::move",
+    "acta::folder::copy",
+    "acta::folder::delete",
+    "acta::document::create",
+    "acta::document::update",
+    "acta::document::update_content",
+    "acta::document::move",
+    "acta::document::copy",
+    "acta::document::delete",
+    "acta::document::comment",
+    "acta::document::attach",
+    "acta::board::create",
+    "acta::board::update",
+    "acta::board::move",
+    "acta::board::archive",
+    "acta::board::delete",
+    "acta::board::manage_columns",
+    "acta::task::create",
+    "acta::task::update",
+    "acta::task::move",
+    "acta::task::delete",
+    "acta::task::assign",
+    "acta::task::reference",
+    "acta::task::comment",
+    "acta::task::attach",
+    "acta::task::manage_checklist",
+    "acta::attachment::delete",
+    "acta::saved_search::create",
+    "acta::saved_search::update",
+    "acta::saved_search::delete",
+    "acta::task_view::create",
+    "acta::task_view::update",
+    "acta::task_view::delete",
+    "acta::share_link::create",
+    "acta::comment::update_own",
+    "acta::comment::delete_own",
+    "acta::workspace::manage_access",
+    "acta::workspace::manage_members",
+    "acta::workspace::manage_config",
+    "acta::workspace::subscribe_events",
+    "acta::workspace::export",
+    "acta::workspace::import",
+    "acta::project::restore",
+    "acta::project::purge",
+    "acta::project::manage_access",
+    "acta::folder::restore",
+    "acta::folder::purge",
+    "acta::document::restore",
+    "acta::document::purge",
+    "acta::document::share_link",
+    "acta::comment::moderate",
+    "acta::attachment::rename",
+    "acta::attachment::share_link",
+    "acta::share_link::revoke",
+    "acta::webhook::create",
+    "acta::webhook::update",
+    "acta::webhook::delete",
+    "acta::automation_rule::create",
+    "acta::automation_rule::update",
+    "acta::automation_rule::delete",
+    "acta::integration_config::create",
+    "acta::integration_config::update",
+    "acta::integration_config::delete",
+];
+
+fn released_admin_actions(extra: &[&str], with_sharing: bool) -> Result<Vec<ActionId>, ApiError> {
+    let mut actions: BTreeSet<ActionId> = RELEASED_ADMIN_V1_ACTA_ACTIONS
+        .iter()
+        .map(|raw| {
+            raw.parse().map_err(|_| ApiError::Internal {
+                message: format!("`{raw}` is not a valid action id"),
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    if with_sharing {
+        insert_actions(&mut actions, &SHARING_CUSTOS_ACTIONS)?;
+    }
+    insert_actions(&mut actions, extra)?;
+
+    Ok(actions.into_iter().collect())
+}
+
+/// The legacy pre-current actions of `acta:workspace-admin`: the frozen
+/// released admin row, with and without the seven sharing actions main wrote
+/// since #169, sorted and deduplicated.
+fn legacy_admin_role_actions() -> Result<Vec<Vec<ActionId>>, ApiError> {
+    Ok(vec![
+        released_admin_actions(&[], false)?,
+        released_admin_actions(&[], true)?,
+    ])
 }
 
 /// The actions of `acta:workspace-admin`: admin@1's Acta actions plus the
@@ -150,14 +299,14 @@ pub fn admin_role_actions(registry: &Registry) -> Result<Vec<ActionId>, ApiError
     Ok(actions.into_iter().collect())
 }
 
-/// The original pre-exception actions of `acta:workspace-owner`: admin@1's
-/// Acta actions plus `workspace::transfer` and `workspace::delete`, sorted
-/// and deduplicated.
-fn legacy_owner_role_actions(registry: &Registry) -> Result<Vec<ActionId>, ApiError> {
-    let mut actions = admin_acta_actions(registry)?;
-    insert_actions(&mut actions, &OWNER_ONLY_ACTIONS)?;
-
-    Ok(actions.into_iter().collect())
+/// The legacy pre-current actions of `acta:workspace-owner`: the frozen
+/// released admin row with the owner-only actions, with and without the
+/// seven sharing actions, sorted and deduplicated.
+fn legacy_owner_role_actions() -> Result<Vec<Vec<ActionId>>, ApiError> {
+    Ok(vec![
+        released_admin_actions(&OWNER_ONLY_ACTIONS, false)?,
+        released_admin_actions(&OWNER_ONLY_ACTIONS, true)?,
+    ])
 }
 
 /// The actions of `acta:workspace-owner`: admin@1's Acta actions plus the
@@ -184,7 +333,7 @@ fn insert_actions(actions: &mut BTreeSet<ActionId>, extras: &[&str]) -> Result<(
 async fn upgrade_role_if_legacy<C: ConnectionTrait>(
     conn: &C,
     name: &str,
-    legacy: &[ActionId],
+    legacy: &[Vec<ActionId>],
     upgraded: Vec<ActionId>,
 ) -> Result<(), ApiError> {
     let Some(role) = PgRoleRepo::find_by_name_for_update_in(conn, PRODUCT, name)
@@ -194,7 +343,10 @@ async fn upgrade_role_if_legacy<C: ConnectionTrait>(
         return Ok(());
     };
 
-    if role.actions.as_slice() == legacy {
+    if role.actions == upgraded {
+        return Ok(());
+    }
+    if legacy.iter().any(|set| role.actions.as_slice() == set) {
         PgRoleRepo::update_in(conn, role.id, None, Some(upgraded))
             .await
             .map_err(ApiError::Domain)?;
@@ -210,7 +362,7 @@ async fn upgrade_role_if_legacy<C: ConnectionTrait>(
     Ok(())
 }
 
-/// Brings both membership role rows up to date at startup, in one transaction.
+/// Brings the membership role rows up to date at startup, in one transaction.
 /// They are locked `FOR UPDATE`, so concurrent server starts settle on
 /// the same result, and a row whose actions are exactly the pre-exception set
 /// is upgraded once; any other reserved-name row is left as it is and logged.
@@ -225,13 +377,18 @@ pub async fn upgrade_membership_roles(
     for (name, legacy, upgraded) in [
         (
             ADMIN_ROLE_NAME,
-            legacy_admin_role_actions(registry)?,
+            legacy_admin_role_actions()?,
             admin_role_actions(registry)?,
         ),
         (
             OWNER_ROLE_NAME,
-            legacy_owner_role_actions(registry)?,
+            legacy_owner_role_actions()?,
             owner_role_actions(registry)?,
+        ),
+        (
+            MEMBER_ROLE_NAME,
+            vec![members_grant_actions()?],
+            members_grant_actions()?,
         ),
     ] {
         upgrade_role_if_legacy(&txn, name, &legacy, upgraded).await?;
@@ -251,23 +408,31 @@ pub async fn upgrade_membership_roles_at_startup(conn: &DatabaseConnection, regi
 }
 
 fn admin_acta_actions(registry: &Registry) -> Result<BTreeSet<ActionId>, ApiError> {
+    builtin_acta_actions(registry, "admin", None)
+}
+
+fn builtin_acta_actions(
+    registry: &Registry,
+    role_name: &str,
+    version: Option<u32>,
+) -> Result<BTreeSet<ActionId>, ApiError> {
     let acta = ComponentId::new(PRODUCT)
         .ok()
         .and_then(|id| registry.get(&id))
         .ok_or_else(|| ApiError::Internal {
             message: "the registry declares no acta component".into(),
         })?;
-    let admin = acta
+    let role = acta
         .authorization
         .role_definitions_v2
         .iter()
-        .filter(|role| role.name == "admin")
+        .filter(|role| role.name == role_name && version.is_none_or(|v| role.version == v))
         .max_by_key(|role| role.version)
         .ok_or_else(|| ApiError::Internal {
-            message: "acta declares no versioned admin role".into(),
+            message: format!("acta declares no versioned {role_name} role"),
         })?;
 
-    Ok(admin
+    Ok(role
         .actions
         .iter()
         .filter(|action| action.product() == PRODUCT)
@@ -388,7 +553,7 @@ async fn membership_authority<C: ConnectionTrait>(
 /// yet has no grant to revoke.
 async fn membership_role_ids<C: ConnectionTrait>(conn: &C) -> Result<Vec<RoleId>, ApiError> {
     let mut ids = Vec::new();
-    for name in [OWNER_ROLE_NAME, ADMIN_ROLE_NAME] {
+    for name in [OWNER_ROLE_NAME, ADMIN_ROLE_NAME, MEMBER_ROLE_NAME] {
         if let Some(role) = PgRoleRepo::find_by_name_in(conn, PRODUCT, name)
             .await
             .map_err(ApiError::Domain)?
@@ -446,7 +611,8 @@ async fn revoke_grants<C: ConnectionTrait>(
 }
 
 /// Whether `authority` is one of the membership roles (`membership_roles`,
-/// the ids of `acta:workspace-owner` and `acta:workspace-admin`). Only those
+/// the ids of `acta:workspace-owner`, `acta:workspace-admin` and
+/// `acta:workspace-member`). Only those
 /// are touched by membership writes; built-in grants made through the share
 /// routes on the workspace stay.
 fn is_membership_authority(authority: &GrantAuthority, membership_roles: &[RoleId]) -> bool {
@@ -598,6 +764,33 @@ fn is_builtin(authority: &GrantAuthority) -> bool {
     matches!(authority, GrantAuthority::Builtin { .. })
 }
 
+/// Writes the workspace's own `members` set grant on the workspace when the
+/// workspace is created, in the caller's transaction. Idempotent: an existing
+/// identical grant is left in place rather than duplicated.
+pub async fn workspace_members_grant_written<C: ConnectionTrait>(
+    conn: &C,
+    workspace: WorkspaceId,
+    created_by: PrincipalId,
+) -> Result<GrantRecord, ApiError> {
+    let subject = SubjectRecord::PrincipalSet(members_set(workspace)?);
+    let target = workspace_ref(workspace)?;
+    let role =
+        membership_role(conn, MEMBER_ROLE_NAME, members_grant_actions()?, created_by).await?;
+    let authority = GrantAuthority::CustomRole(role.id);
+
+    if let Some(existing) =
+        PgGrantV2Repo::find_matching_in(conn, &subject, &TargetRecord::Ref(target.clone()))
+            .await
+            .map_err(ApiError::Domain)?
+            .into_iter()
+            .find(|grant| grant.authority == authority)
+    {
+        return Ok(existing);
+    }
+
+    create_grant(conn, subject, target, authority, created_by).await
+}
+
 /// After a project's visibility was written: the `members` set of the
 /// workspace holds `role@1` on the project for `workspace(role)`, and
 /// nothing otherwise.
@@ -744,20 +937,21 @@ mod tests {
     fn membership_role_names_share_the_reserved_prefix() {
         assert!(OWNER_ROLE_NAME.starts_with(MEMBERSHIP_ROLE_PREFIX));
         assert!(ADMIN_ROLE_NAME.starts_with(MEMBERSHIP_ROLE_PREFIX));
+        assert!(MEMBER_ROLE_NAME.starts_with(MEMBERSHIP_ROLE_PREFIX));
     }
 
     #[test]
-    fn resource_roles_map_to_version_one_builtins() {
-        for (role, name) in [
-            (ResourceRole::Viewer, "viewer"),
-            (ResourceRole::Editor, "editor"),
-            (ResourceRole::Admin, "admin"),
+    fn resource_roles_map_to_the_current_builtin_versions() {
+        for (role, name, version) in [
+            (ResourceRole::Viewer, "viewer", 2),
+            (ResourceRole::Editor, "editor", 2),
+            (ResourceRole::Admin, "admin", 2),
         ] {
             assert_eq!(
                 builtin_authority(role),
                 GrantAuthority::Builtin {
                     name: name.to_string(),
-                    version: 1
+                    version
                 }
             );
         }
@@ -845,6 +1039,156 @@ mod tests {
             crate::reg5::StorageBackend::Filesystem,
         ))
         .expect("REG-5 entries build")
+    }
+
+    const RELEASED_VIEWER_V1: [&str; 19] = [
+        "acta::workspace::read",
+        "acta::workspace::read_activity",
+        "acta::project::read",
+        "acta::folder::read",
+        "acta::document::read",
+        "acta::document::read_history",
+        "acta::document::presence",
+        "acta::board::read",
+        "acta::board::presence",
+        "acta::task::read",
+        "acta::task::read_activity",
+        "acta::attachment::read",
+        "acta::saved_search::read",
+        "acta::task_view::read",
+        "acta::share_link::read",
+        "acta::webhook::read",
+        "acta::webhook::read_deliveries",
+        "acta::automation_rule::read",
+        "acta::integration_config::read",
+    ];
+
+    const RELEASED_EDITOR_V1: [&str; 59] = [
+        "acta::workspace::read",
+        "acta::workspace::read_activity",
+        "acta::project::read",
+        "acta::folder::read",
+        "acta::document::read",
+        "acta::document::read_history",
+        "acta::document::presence",
+        "acta::board::read",
+        "acta::board::presence",
+        "acta::task::read",
+        "acta::task::read_activity",
+        "acta::attachment::read",
+        "acta::saved_search::read",
+        "acta::task_view::read",
+        "acta::share_link::read",
+        "acta::webhook::read",
+        "acta::webhook::read_deliveries",
+        "acta::automation_rule::read",
+        "acta::integration_config::read",
+        "acta::folder::create",
+        "acta::folder::update",
+        "acta::folder::move",
+        "acta::folder::copy",
+        "acta::folder::delete",
+        "acta::document::create",
+        "acta::document::update",
+        "acta::document::update_content",
+        "acta::document::move",
+        "acta::document::copy",
+        "acta::document::delete",
+        "acta::document::comment",
+        "acta::document::attach",
+        "acta::board::create",
+        "acta::board::update",
+        "acta::board::move",
+        "acta::board::archive",
+        "acta::board::delete",
+        "acta::board::manage_columns",
+        "acta::task::create",
+        "acta::task::update",
+        "acta::task::move",
+        "acta::task::delete",
+        "acta::task::assign",
+        "acta::task::reference",
+        "acta::task::comment",
+        "acta::task::attach",
+        "acta::task::manage_checklist",
+        "acta::attachment::delete",
+        "acta::saved_search::create",
+        "acta::saved_search::update",
+        "acta::saved_search::delete",
+        "acta::task_view::create",
+        "acta::task_view::update",
+        "acta::task_view::delete",
+        "acta::share_link::create",
+        "acta::comment::update_own",
+        "acta::comment::delete_own",
+        "acta::attachment::rename",
+        "custos::grant::create",
+    ];
+
+    fn role_actions(registry: &Registry, name: &str, version: u32) -> Vec<ActionId> {
+        let acta = ComponentId::new("acta")
+            .ok()
+            .and_then(|id| registry.get(&id))
+            .expect("acta component");
+        let role = acta
+            .authorization
+            .role_definitions_v2
+            .iter()
+            .find(|role| role.name == name && role.version == version)
+            .unwrap_or_else(|| panic!("acta declares {name}@{version}"));
+        let mut actions = role.actions.clone();
+        actions.sort();
+        actions
+    }
+
+    fn parsed(raw: &[&str]) -> Vec<ActionId> {
+        let mut actions: Vec<ActionId> = raw
+            .iter()
+            .map(|action| action.parse().expect("valid action"))
+            .collect();
+        actions.sort();
+        actions
+    }
+
+    #[test]
+    fn released_builtin_versions_and_legacy_sets_are_frozen() {
+        let registry = registry();
+
+        assert_eq!(
+            role_actions(&registry, "viewer", 1),
+            parsed(&RELEASED_VIEWER_V1)
+        );
+        assert_eq!(
+            role_actions(&registry, "editor", 1),
+            parsed(&RELEASED_EDITOR_V1)
+        );
+        let released_admin: Vec<&str> = RELEASED_ADMIN_V1_ACTA_ACTIONS
+            .iter()
+            .copied()
+            .chain(SHARING_ACTIONS)
+            .collect();
+        assert_eq!(role_actions(&registry, "admin", 1), parsed(&released_admin));
+        assert!(
+            role_actions(&registry, "viewer", 2)
+                .iter()
+                .any(|action| action.to_string() == "acta::comment::update_own")
+        );
+
+        let legacy_admin = legacy_admin_role_actions().expect("legacy admin sets");
+        assert_eq!(legacy_admin.len(), 2);
+        assert_eq!(
+            legacy_admin.first(),
+            Some(&parsed(&RELEASED_ADMIN_V1_ACTA_ACTIONS))
+        );
+        assert_eq!(legacy_admin.get(1), Some(&parsed(&released_admin)));
+        let legacy_owner = legacy_owner_role_actions().expect("legacy owner sets");
+        assert_eq!(legacy_owner.len(), 2);
+        for set in &legacy_admin {
+            assert!(
+                !set.iter()
+                    .any(|action| action.to_string() == "acta::workspace::read_config")
+            );
+        }
     }
 
     #[test]
